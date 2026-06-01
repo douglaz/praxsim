@@ -5,12 +5,14 @@ Crusoe model — one acting man, scarce means, ordinal wants, labor/leisure, sav
 capital formation — and grows from there. The full theory and roadmap live in the parent
 directory's `plan.md`; this repository is the executable kernel.
 
-## M0 scope
+## Milestones
 
-This milestone is the Crusoe/autarky kernel only: one agent, ordinal value scales,
-labor/leisure choice, saving, capital formation, project completion, project abandonment,
-and physical capital consumption. No markets, no prices, no money. The M0 implementation
-spec is `impl-01.md` (kept in the parent directory).
+- M0 is the Crusoe/autarky kernel: one agent, ordinal value scales, labor/leisure
+  choice, saving, capital formation, project completion, project abandonment, and
+  physical capital consumption.
+- M1 adds a designated-gold spot market society: multiple agents, per-good order
+  books for non-money goods, ordinal reservation bids/asks, adaptive posting
+  beliefs, market records, and trade tape output.
 
 ## Commands
 
@@ -18,4 +20,7 @@ spec is `impl-01.md` (kept in the parent directory).
 cargo test
 cargo run -p praxsim -- run crusoe-capital
 cargo run -p praxsim -- run crusoe-abandon -f csv
+cargo run -p praxsim -- run market-barterish-gold -f table
+cargo run -p praxsim -- run market-price-discovery --tape
+cargo run -p praxsim -- run market-no-mutual-benefit -f csv
 ```

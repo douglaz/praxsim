@@ -2,9 +2,12 @@ use std::env;
 use std::fs;
 use std::process;
 
-use praxsim_core::report::{render, OutputFormat};
-use praxsim_core::scenario::{builtin_scenario, scenario_infos, ScenarioName};
+use praxsim_core::report::{render, render_market, render_tape, OutputFormat};
+use praxsim_core::scenario::{
+    builtin_market_scenario, builtin_scenario, scenario_infos, ScenarioKind, ScenarioName,
+};
 use praxsim_core::sim::World;
+use praxsim_core::society::Society;
 
 fn main() {
     if let Err(message) = run_cli(env::args().skip(1).collect()) {
@@ -45,25 +48,31 @@ fn run_scenario(args: &[String]) -> Result<(), String> {
     };
     let scenario_name =
         ScenarioName::parse(name).ok_or_else(|| format!("unknown scenario '{name}'"))?;
-    let mut scenario = builtin_scenario(scenario_name);
     let mut format = OutputFormat::Table;
     let mut output_file = None;
+    let mut tape = false;
+    let mut periods = None;
+    let mut seed = None;
 
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "-p" => {
                 let value = take_value(args, i, "-p", false)?;
-                scenario.periods = value
-                    .parse::<u64>()
-                    .map_err(|_| "invalid period count".to_string())?;
+                periods = Some(
+                    value
+                        .parse::<u64>()
+                        .map_err(|_| "invalid period count".to_string())?,
+                );
                 i += 2;
             }
             "-s" => {
                 let value = take_value(args, i, "-s", false)?;
-                scenario.seed = value
-                    .parse::<u64>()
-                    .map_err(|_| "invalid seed".to_string())?;
+                seed = Some(
+                    value
+                        .parse::<u64>()
+                        .map_err(|_| "invalid seed".to_string())?,
+                );
                 i += 2;
             }
             "-f" => {
@@ -79,14 +88,49 @@ fn run_scenario(args: &[String]) -> Result<(), String> {
                 output_file = Some(take_value(args, i, "-o", true)?.clone());
                 i += 2;
             }
+            "--tape" => {
+                tape = true;
+                i += 1;
+            }
             flag => return Err(format!("unknown flag '{flag}'")),
         }
     }
 
-    let periods = scenario.periods;
-    let mut world = World::from_scenario(scenario);
-    world.run(periods);
-    let rendered = render(&world.records, format);
+    let rendered = match scenario_name.kind() {
+        ScenarioKind::AutarkyM0 => {
+            if tape {
+                return Err("--tape is only available for M1 market scenarios".to_string());
+            }
+            let mut scenario = builtin_scenario(scenario_name);
+            if let Some(periods) = periods {
+                scenario.periods = periods;
+            }
+            if let Some(seed) = seed {
+                scenario.seed = seed;
+            }
+            let periods = scenario.periods;
+            let mut world = World::from_scenario(scenario);
+            world.run(periods);
+            render(&world.records, format)
+        }
+        ScenarioKind::MarketM1 => {
+            let mut scenario = builtin_market_scenario(scenario_name);
+            if let Some(periods) = periods {
+                scenario.periods = periods;
+            }
+            if let Some(seed) = seed {
+                scenario.seed = seed;
+            }
+            let periods = scenario.periods;
+            let mut society = Society::from_scenario(scenario);
+            society.run(periods);
+            if tape {
+                render_tape(&society.trades)
+            } else {
+                render_market(&society.records, format)
+            }
+        }
+    };
 
     if let Some(path) = output_file {
         fs::write(path, rendered).map_err(|err| err.to_string())?;
@@ -117,13 +161,14 @@ fn help_text() -> String {
         "prax commands:",
         "  prax help",
         "  prax scenarios",
-        "  prax run <scenario> [-p PERIODS] [-s SEED] [-f table|csv] [-o FILE]",
-        "  note: M0 built-ins do not draw random numbers; -s is accepted for seed plumbing.",
+        "  prax run <scenario> [-p PERIODS] [-s SEED] [-f table|csv] [--tape] [-o FILE]",
+        "  note: built-ins do not draw random numbers; -s is accepted for seed plumbing.",
         "",
         "examples:",
         "  prax run crusoe-survival",
         "  prax run crusoe-capital -f table",
         "  prax run crusoe-abandon -f csv",
+        "  prax run market-price-discovery --tape",
         "",
     ]
     .join("\n")

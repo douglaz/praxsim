@@ -3,9 +3,47 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct GoodId(pub u16);
 
+pub const GOLD: GoodId = GoodId(0);
 pub const FOOD: GoodId = GoodId(1);
 pub const WOOD: GoodId = GoodId(2);
 pub const NET: GoodId = GoodId(3);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Gold(pub u64);
+
+impl Gold {
+    pub const ZERO: Gold = Gold(0);
+
+    pub fn checked_add(self, other: Gold) -> Option<Gold> {
+        self.0.checked_add(other.0).map(Gold)
+    }
+
+    pub fn checked_sub(self, other: Gold) -> Option<Gold> {
+        self.0.checked_sub(other.0).map(Gold)
+    }
+
+    pub fn saturating_add(self, other: Gold) -> Gold {
+        Gold(self.0.saturating_add(other.0))
+    }
+
+    pub fn saturating_sub(self, other: Gold) -> Gold {
+        Gold(self.0.saturating_sub(other.0))
+    }
+
+    pub fn mul_qty(self, qty: u32) -> Option<Gold> {
+        self.0.checked_mul(u64::from(qty)).map(Gold)
+    }
+}
+
+pub fn good_name(good: GoodId) -> &'static str {
+    match good {
+        GOLD => "gold",
+        FOOD => "food",
+        WOOD => "wood",
+        NET => "net",
+        _ => "unknown",
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Horizon {
@@ -64,7 +102,17 @@ impl Stock {
 
 #[cfg(test)]
 mod tests {
-    use super::{Stock, FOOD};
+    use super::{Gold, Stock, FOOD};
+
+    #[test]
+    fn gold_checked_arithmetic_is_safe() {
+        assert_eq!(Gold(2).checked_add(Gold(3)), Some(Gold(5)));
+        assert_eq!(Gold(u64::MAX).checked_add(Gold(1)), None);
+        assert_eq!(Gold(5).checked_sub(Gold(3)), Some(Gold(2)));
+        assert_eq!(Gold(3).checked_sub(Gold(5)), None);
+        assert_eq!(Gold(4).mul_qty(3), Some(Gold(12)));
+        assert_eq!(Gold(u64::MAX).mul_qty(2), None);
+    }
 
     #[test]
     fn stock_remove_is_atomic() {

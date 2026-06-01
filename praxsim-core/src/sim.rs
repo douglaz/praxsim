@@ -28,6 +28,20 @@ pub struct RankedCandidate {
     pub tie_break: u8,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DirectRecipeAction {
+    GatherFood,
+    CutWood,
+    FishWithNet,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DirectRecipeCandidate {
+    pub(crate) action: DirectRecipeAction,
+    pub(crate) rank: usize,
+    pub(crate) tie_break: u8,
+}
+
 const TIE_DIRECT_CAPITAL_OUTPUT: u8 = 0;
 const TIE_DIRECT_HAND_OUTPUT: u8 = 1;
 const TIE_CONTINUE_CAPITAL: u8 = 2;
@@ -245,40 +259,23 @@ impl World {
     ) -> Vec<RankedCandidate> {
         let mut candidates = Vec::new();
 
-        if let Some(recipe) = self.recipe_can_run_base(RecipeId::GatherFood, remaining_labor) {
-            if let Some(rank) = first_provisionable_good_in_reach(
-                &self.agent,
-                recipe.output_good,
-                recipe_reach(recipe),
-                recipe.output_qty,
-                provisions,
-            )
-            .filter(|rank| recipe_inputs_available_for_rank(&self.agent, recipe, provisions, *rank))
-            {
-                candidates.push(RankedCandidate {
-                    action: CandidateAction::GatherFood,
-                    rank,
-                    tie_break: TIE_DIRECT_HAND_OUTPUT,
-                });
-            }
-        }
-
-        if let Some(recipe) = self.recipe_can_run_base(RecipeId::FishWithNet, remaining_labor) {
-            if let Some(rank) = first_provisionable_good_in_reach(
-                &self.agent,
-                recipe.output_good,
-                recipe_reach(recipe),
-                recipe.output_qty,
-                provisions,
-            )
-            .filter(|rank| recipe_inputs_available_for_rank(&self.agent, recipe, provisions, *rank))
-            {
-                candidates.push(RankedCandidate {
-                    action: CandidateAction::FishWithNet,
-                    rank,
-                    tie_break: TIE_DIRECT_CAPITAL_OUTPUT,
-                });
-            }
+        for candidate in direct_recipe_candidates(
+            &self.agent,
+            &self.recipes,
+            remaining_labor,
+            provisions,
+            false,
+        ) {
+            let action = match candidate.action {
+                DirectRecipeAction::GatherFood => CandidateAction::GatherFood,
+                DirectRecipeAction::FishWithNet => CandidateAction::FishWithNet,
+                DirectRecipeAction::CutWood => continue,
+            };
+            candidates.push(RankedCandidate {
+                action,
+                rank: candidate.rank,
+                tie_break: candidate.tie_break,
+            });
         }
 
         for project in &self.projects {
@@ -540,16 +537,7 @@ impl World {
     }
 
     fn recipe_can_run_base(&self, recipe_id: RecipeId, remaining_labor: u32) -> Option<&Recipe> {
-        let recipe = self.recipes.iter().find(|recipe| recipe.id == recipe_id)?;
-        if !recipe.enabled || recipe.labor == 0 || recipe.labor > remaining_labor {
-            return None;
-        }
-        if let Some(tool) = recipe.required_tool {
-            if !self.agent.stock.can_remove(tool, 1) {
-                return None;
-            }
-        }
-        Some(recipe)
+        recipe_can_run_base_for(&self.agent, &self.recipes, recipe_id, remaining_labor)
     }
 
     fn has_forming_project(&self, template_id: ProjectTemplateId) -> bool {
@@ -562,6 +550,104 @@ impl World {
         self.projects
             .retain(|project| project.state == ProjectState::Forming);
     }
+}
+
+pub(crate) fn direct_recipe_candidates(
+    agent: &Agent,
+    recipes: &[Recipe],
+    remaining_labor: u32,
+    provisions: &TickProvisions,
+    include_cut_wood: bool,
+) -> Vec<DirectRecipeCandidate> {
+    let mut candidates = Vec::new();
+    for (recipe_id, action, tie_break) in [
+        (
+            RecipeId::GatherFood,
+            DirectRecipeAction::GatherFood,
+            TIE_DIRECT_HAND_OUTPUT,
+        ),
+        (
+            RecipeId::FishWithNet,
+            DirectRecipeAction::FishWithNet,
+            TIE_DIRECT_CAPITAL_OUTPUT,
+        ),
+        (
+            RecipeId::CutWood,
+            DirectRecipeAction::CutWood,
+            TIE_DIRECT_HAND_OUTPUT,
+        ),
+    ] {
+        if !include_cut_wood && recipe_id == RecipeId::CutWood {
+            continue;
+        }
+        let Some(recipe) = recipe_can_run_base_for(agent, recipes, recipe_id, remaining_labor)
+        else {
+            continue;
+        };
+        if let Some(rank) = first_provisionable_good_in_reach(
+            agent,
+            recipe.output_good,
+            recipe_reach(recipe),
+            recipe.output_qty,
+            provisions,
+        )
+        .filter(|rank| recipe_inputs_available_for_rank(agent, recipe, provisions, *rank))
+        {
+            candidates.push(DirectRecipeCandidate {
+                action,
+                rank,
+                tie_break,
+            });
+        }
+    }
+    candidates.sort_by_key(|candidate| (candidate.rank, candidate.tie_break));
+    candidates
+}
+
+pub(crate) fn execute_direct_recipe_for_agent(
+    agent: &mut Agent,
+    recipes: &[Recipe],
+    recipe_id: RecipeId,
+    rank: usize,
+    provisions: &mut TickProvisions,
+) -> Option<u32> {
+    let recipe = recipe_can_run_base_for(agent, recipes, recipe_id, agent.labor_capacity)?.clone();
+    if let Some((good, qty)) = recipe.input_good {
+        if available_after_current_provisions_before_rank(agent, provisions, good, rank) < qty {
+            return None;
+        }
+        if !agent.stock.remove(good, qty) {
+            return None;
+        }
+    }
+
+    agent.stock.add(recipe.output_good, recipe.output_qty);
+    provide_output(
+        agent,
+        recipe.output_good,
+        recipe.output_qty,
+        recipe_reach(&recipe),
+        provisions,
+    );
+    Some(recipe.labor)
+}
+
+fn recipe_can_run_base_for<'a>(
+    agent: &Agent,
+    recipes: &'a [Recipe],
+    recipe_id: RecipeId,
+    remaining_labor: u32,
+) -> Option<&'a Recipe> {
+    let recipe = recipes.iter().find(|recipe| recipe.id == recipe_id)?;
+    if !recipe.enabled || recipe.labor == 0 || recipe.labor > remaining_labor {
+        return None;
+    }
+    if let Some(tool) = recipe.required_tool {
+        if !agent.stock.can_remove(tool, 1) {
+            return None;
+        }
+    }
+    Some(recipe)
 }
 
 pub fn instrumental_rank_for_net(agent: &Agent, recipes: &[Recipe]) -> Option<usize> {
@@ -866,6 +952,9 @@ mod tests {
             stock,
             labor_capacity: 3,
             hunger_deficit: 0,
+            gold: crate::good::Gold::ZERO,
+            roles: vec![crate::agent::Role::Household],
+            expect: Vec::new(),
         };
         let scenario = Scenario {
             name: "test",
@@ -921,6 +1010,9 @@ mod tests {
             stock,
             labor_capacity: 3,
             hunger_deficit: 0,
+            gold: crate::good::Gold::ZERO,
+            roles: vec![crate::agent::Role::Household],
+            expect: Vec::new(),
         };
         let mut recipes = builtin_recipes();
         recipes
@@ -977,6 +1069,9 @@ mod tests {
             stock: Stock::new(3),
             labor_capacity: 3,
             hunger_deficit: 0,
+            gold: crate::good::Gold::ZERO,
+            roles: vec![crate::agent::Role::Household],
+            expect: Vec::new(),
         };
         let mut recipes = builtin_recipes();
         recipes
@@ -1030,6 +1125,9 @@ mod tests {
             stock: Stock::new(3),
             labor_capacity: 2,
             hunger_deficit: 0,
+            gold: crate::good::Gold::ZERO,
+            roles: vec![crate::agent::Role::Household],
+            expect: Vec::new(),
         };
         let scenario = Scenario {
             name: "test",
@@ -1073,6 +1171,9 @@ mod tests {
             stock: Stock::new(3),
             labor_capacity: 2,
             hunger_deficit: 0,
+            gold: crate::good::Gold::ZERO,
+            roles: vec![crate::agent::Role::Household],
+            expect: Vec::new(),
         };
         let scenario = Scenario {
             name: "test",
@@ -1108,6 +1209,9 @@ mod tests {
             stock: Stock::new(3),
             labor_capacity: 2,
             hunger_deficit: 0,
+            gold: crate::good::Gold::ZERO,
+            roles: vec![crate::agent::Role::Household],
+            expect: Vec::new(),
         };
         let scenario = Scenario {
             name: "test",
@@ -1153,6 +1257,9 @@ mod tests {
             stock,
             labor_capacity: 2,
             hunger_deficit: 0,
+            gold: crate::good::Gold::ZERO,
+            roles: vec![crate::agent::Role::Household],
+            expect: Vec::new(),
         };
         let scenario = Scenario {
             name: "test",
@@ -1197,6 +1304,9 @@ mod tests {
             stock: Stock::new(3),
             labor_capacity: 2,
             hunger_deficit: 0,
+            gold: crate::good::Gold::ZERO,
+            roles: vec![crate::agent::Role::Household],
+            expect: Vec::new(),
         };
         let mut recipes = builtin_recipes();
         recipes
@@ -1244,6 +1354,9 @@ mod tests {
             stock: Stock::new(3),
             labor_capacity: 1,
             hunger_deficit: 0,
+            gold: crate::good::Gold::ZERO,
+            roles: vec![crate::agent::Role::Household],
+            expect: Vec::new(),
         };
         let scenario = Scenario {
             name: "test",
@@ -1294,6 +1407,9 @@ mod tests {
             stock: Stock::new(3),
             labor_capacity: 1,
             hunger_deficit: 0,
+            gold: crate::good::Gold::ZERO,
+            roles: vec![crate::agent::Role::Household],
+            expect: Vec::new(),
         };
         let scenario = Scenario {
             name: "test",
@@ -1342,6 +1458,9 @@ mod tests {
             stock: Stock::new(3),
             labor_capacity: 1,
             hunger_deficit: 0,
+            gold: crate::good::Gold::ZERO,
+            roles: vec![crate::agent::Role::Household],
+            expect: Vec::new(),
         };
         let scenario = Scenario {
             name: "test",
@@ -1380,6 +1499,9 @@ mod tests {
             stock,
             labor_capacity: 1,
             hunger_deficit: 0,
+            gold: crate::good::Gold::ZERO,
+            roles: vec![crate::agent::Role::Household],
+            expect: Vec::new(),
         };
         let scenario = Scenario {
             name: "test",
@@ -1421,6 +1543,9 @@ mod tests {
             stock: Stock::new(3),
             labor_capacity: 3,
             hunger_deficit: 0,
+            gold: crate::good::Gold::ZERO,
+            roles: vec![crate::agent::Role::Household],
+            expect: Vec::new(),
         };
         let scenario = Scenario {
             name: "test",
@@ -1465,6 +1590,9 @@ mod tests {
             stock,
             labor_capacity: 1,
             hunger_deficit: 0,
+            gold: crate::good::Gold::ZERO,
+            roles: vec![crate::agent::Role::Household],
+            expect: Vec::new(),
         };
         let scenario = Scenario {
             name: "test",
@@ -1509,6 +1637,9 @@ mod tests {
             stock,
             labor_capacity: 1,
             hunger_deficit: 0,
+            gold: crate::good::Gold::ZERO,
+            roles: vec![crate::agent::Role::Household],
+            expect: Vec::new(),
         };
         let scenario = Scenario {
             name: "test",
@@ -1552,6 +1683,9 @@ mod tests {
             stock,
             labor_capacity: 1,
             hunger_deficit: 0,
+            gold: crate::good::Gold::ZERO,
+            roles: vec![crate::agent::Role::Household],
+            expect: Vec::new(),
         };
         let scenario = Scenario {
             name: "test",
@@ -1596,6 +1730,9 @@ mod tests {
             stock,
             labor_capacity: 1,
             hunger_deficit: 0,
+            gold: crate::good::Gold::ZERO,
+            roles: vec![crate::agent::Role::Household],
+            expect: Vec::new(),
         };
         let mut recipes = builtin_recipes();
         let gather = recipes
@@ -1646,6 +1783,9 @@ mod tests {
             stock,
             labor_capacity: 1,
             hunger_deficit: 0,
+            gold: crate::good::Gold::ZERO,
+            roles: vec![crate::agent::Role::Household],
+            expect: Vec::new(),
         };
         let mut recipes = builtin_recipes();
         let gather = recipes
@@ -1694,6 +1834,9 @@ mod tests {
             stock: Stock::new(3),
             labor_capacity: 3,
             hunger_deficit: 0,
+            gold: crate::good::Gold::ZERO,
+            roles: vec![crate::agent::Role::Household],
+            expect: Vec::new(),
         };
         let scenario = Scenario {
             name: "test",
@@ -1739,6 +1882,9 @@ mod tests {
             stock,
             labor_capacity: 1,
             hunger_deficit: 0,
+            gold: crate::good::Gold::ZERO,
+            roles: vec![crate::agent::Role::Household],
+            expect: Vec::new(),
         };
         let scenario = Scenario {
             name: "test",
@@ -1788,6 +1934,9 @@ mod tests {
             stock,
             labor_capacity: 2,
             hunger_deficit: 0,
+            gold: crate::good::Gold::ZERO,
+            roles: vec![crate::agent::Role::Household],
+            expect: Vec::new(),
         };
         let mut recipes = builtin_recipes();
         recipes
@@ -1840,6 +1989,9 @@ mod tests {
             stock: Stock::new(3),
             labor_capacity: 1,
             hunger_deficit: 0,
+            gold: crate::good::Gold::ZERO,
+            roles: vec![crate::agent::Role::Household],
+            expect: Vec::new(),
         };
         let mut recipes = builtin_recipes();
         recipes
@@ -1882,6 +2034,9 @@ mod tests {
             stock,
             labor_capacity: 1,
             hunger_deficit: 0,
+            gold: crate::good::Gold::ZERO,
+            roles: vec![crate::agent::Role::Household],
+            expect: Vec::new(),
         };
         let scenario = Scenario {
             name: "test",
@@ -1936,6 +2091,9 @@ mod tests {
             stock,
             labor_capacity: 1,
             hunger_deficit: 0,
+            gold: crate::good::Gold::ZERO,
+            roles: vec![crate::agent::Role::Household],
+            expect: Vec::new(),
         };
         let scenario = Scenario {
             name: "test",
@@ -1981,6 +2139,9 @@ mod tests {
             stock: Stock::new(3),
             labor_capacity: 0,
             hunger_deficit: 0,
+            gold: crate::good::Gold::ZERO,
+            roles: vec![crate::agent::Role::Household],
+            expect: Vec::new(),
         };
         let scenario = Scenario {
             name: "test",
@@ -2034,6 +2195,9 @@ mod tests {
             stock: Stock::new(3),
             labor_capacity: 0,
             hunger_deficit: 0,
+            gold: crate::good::Gold::ZERO,
+            roles: vec![crate::agent::Role::Household],
+            expect: Vec::new(),
         };
         let scenario = Scenario {
             name: "test",
@@ -2093,6 +2257,9 @@ mod tests {
             stock: Stock::new(3),
             labor_capacity: 1,
             hunger_deficit: 0,
+            gold: crate::good::Gold::ZERO,
+            roles: vec![crate::agent::Role::Household],
+            expect: Vec::new(),
         };
         let scenario = Scenario {
             name: "test",
@@ -2150,6 +2317,9 @@ mod tests {
             stock: Stock::new(3),
             labor_capacity: 0,
             hunger_deficit: 0,
+            gold: crate::good::Gold::ZERO,
+            roles: vec![crate::agent::Role::Household],
+            expect: Vec::new(),
         };
 
         assert_eq!(
@@ -2179,6 +2349,9 @@ mod tests {
             stock: Stock::new(3),
             labor_capacity: 1,
             hunger_deficit: 0,
+            gold: crate::good::Gold::ZERO,
+            roles: vec![crate::agent::Role::Household],
+            expect: Vec::new(),
         };
         let mut recipes = builtin_recipes();
         recipes
@@ -2220,6 +2393,9 @@ mod tests {
             stock: Stock::new(3),
             labor_capacity: 0,
             hunger_deficit: 0,
+            gold: crate::good::Gold::ZERO,
+            roles: vec![crate::agent::Role::Household],
+            expect: Vec::new(),
         };
         let mut recipes = builtin_recipes();
         recipes

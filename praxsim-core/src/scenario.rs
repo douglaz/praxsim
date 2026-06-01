@@ -1,7 +1,9 @@
-//! Built-in M0 scenarios.
+//! Built-in scenarios.
 
-use crate::agent::{Agent, AgentId, Want, WantKind};
-use crate::good::{Horizon, Stock, FOOD, NET, WOOD};
+use crate::agent::{Agent, AgentId, Role, Want, WantKind};
+use crate::expect::PriceBelief;
+use crate::good::{Gold, Horizon, Stock, FOOD, GOLD, NET, WOOD};
+use crate::money::DesignatedMoney;
 use crate::project::{
     build_net_template, builtin_project_templates, builtin_recipes, Project, ProjectId,
     ProjectState, ProjectTemplate, Recipe, RecipeId, Tick,
@@ -12,6 +14,15 @@ pub enum ScenarioName {
     CrusoeSurvival,
     CrusoeCapital,
     CrusoeAbandon,
+    MarketBarterishGold,
+    MarketPriceDiscovery,
+    MarketNoMutualBenefit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScenarioKind {
+    AutarkyM0,
+    MarketM1,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +48,21 @@ pub const BUILTIN_SCENARIOS: &[ScenarioInfo] = &[
         scenario: ScenarioName::CrusoeAbandon,
         description: "abandonment and physical capital loss",
     },
+    ScenarioInfo {
+        name: "market-barterish-gold",
+        scenario: ScenarioName::MarketBarterishGold,
+        description: "designated-gold exchange across food and wood",
+    },
+    ScenarioInfo {
+        name: "market-price-discovery",
+        scenario: ScenarioName::MarketPriceDiscovery,
+        description: "CDA price discovery with no-fill belief updates",
+    },
+    ScenarioInfo {
+        name: "market-no-mutual-benefit",
+        scenario: ScenarioName::MarketNoMutualBenefit,
+        description: "no trade without compatible marginal wants",
+    },
 ];
 
 #[derive(Clone, Debug)]
@@ -49,6 +75,17 @@ pub struct Scenario {
     pub project_templates: Vec<ProjectTemplate>,
     pub initial_projects: Vec<Project>,
     pub events: Vec<Event>,
+}
+
+#[derive(Clone, Debug)]
+pub struct MarketScenario {
+    pub name: &'static str,
+    pub seed: u64,
+    pub periods: u64,
+    pub agents: Vec<Agent>,
+    pub recipes: Vec<Recipe>,
+    pub events: Vec<Event>,
+    pub money: DesignatedMoney,
 }
 
 #[derive(Clone, Debug)]
@@ -69,6 +106,17 @@ impl ScenarioName {
             .find(|info| info.name == name)
             .map(|info| info.scenario)
     }
+
+    pub fn kind(self) -> ScenarioKind {
+        match self {
+            ScenarioName::CrusoeSurvival
+            | ScenarioName::CrusoeCapital
+            | ScenarioName::CrusoeAbandon => ScenarioKind::AutarkyM0,
+            ScenarioName::MarketBarterishGold
+            | ScenarioName::MarketPriceDiscovery
+            | ScenarioName::MarketNoMutualBenefit => ScenarioKind::MarketM1,
+        }
+    }
 }
 
 pub fn scenario_infos() -> &'static [ScenarioInfo] {
@@ -88,6 +136,24 @@ pub fn builtin_scenario(name: ScenarioName) -> Scenario {
         ScenarioName::CrusoeSurvival => crusoe_survival(),
         ScenarioName::CrusoeCapital => crusoe_capital(),
         ScenarioName::CrusoeAbandon => crusoe_abandon(),
+        ScenarioName::MarketBarterishGold
+        | ScenarioName::MarketPriceDiscovery
+        | ScenarioName::MarketNoMutualBenefit => {
+            panic!("market scenarios use builtin_market_scenario")
+        }
+    }
+}
+
+pub fn builtin_market_scenario(name: ScenarioName) -> MarketScenario {
+    match name {
+        ScenarioName::MarketBarterishGold => market_barterish_gold(),
+        ScenarioName::MarketPriceDiscovery => market_price_discovery(),
+        ScenarioName::MarketNoMutualBenefit => market_no_mutual_benefit(),
+        ScenarioName::CrusoeSurvival
+        | ScenarioName::CrusoeCapital
+        | ScenarioName::CrusoeAbandon => {
+            panic!("M0 scenarios use builtin_scenario")
+        }
     }
 }
 
@@ -126,8 +192,11 @@ fn base_agent(scale: Vec<Want>, stock: Stock, labor_capacity: u32) -> Agent {
         id: AgentId(1),
         scale,
         stock,
+        gold: Gold::ZERO,
         labor_capacity,
         hunger_deficit: 0,
+        roles: vec![Role::Household],
+        expect: Vec::new(),
     }
 }
 
@@ -202,5 +271,239 @@ fn crusoe_abandon() -> Scenario {
             tick: Tick(1),
             kind: EventKind::DisableRecipe(RecipeId::FishWithNet),
         }],
+    }
+}
+
+fn market_barterish_gold() -> MarketScenario {
+    let step = Gold(1);
+    MarketScenario {
+        name: scenario_info(ScenarioName::MarketBarterishGold).name,
+        seed: 10,
+        periods: 12,
+        agents: vec![
+            market_agent(
+                1,
+                Gold(10),
+                stock(0, 0, 0),
+                scale(&[
+                    (WantKind::Good(GOLD), Horizon::Later(1), 7),
+                    (WantKind::Good(FOOD), Horizon::Next, 2),
+                    (WantKind::Leisure, Horizon::Now, 2),
+                ]),
+                Gold(3),
+                Gold(3),
+                step,
+            ),
+            market_agent(
+                2,
+                Gold(0),
+                stock(5, 0, 0),
+                scale(&[
+                    (WantKind::Good(GOLD), Horizon::Later(1), 8),
+                    (WantKind::Leisure, Horizon::Now, 2),
+                ]),
+                Gold(3),
+                Gold(3),
+                step,
+            ),
+            market_agent(
+                3,
+                Gold(9),
+                stock(0, 0, 0),
+                scale(&[
+                    (WantKind::Good(GOLD), Horizon::Later(1), 6),
+                    (WantKind::Good(WOOD), Horizon::Next, 2),
+                    (WantKind::Leisure, Horizon::Now, 2),
+                ]),
+                Gold(3),
+                Gold(3),
+                step,
+            ),
+            market_agent(
+                4,
+                Gold(0),
+                stock(0, 6, 0),
+                scale(&[
+                    (WantKind::Good(GOLD), Horizon::Later(1), 8),
+                    (WantKind::Leisure, Horizon::Now, 2),
+                ]),
+                Gold(3),
+                Gold(3),
+                step,
+            ),
+        ],
+        recipes: builtin_recipes(),
+        events: Vec::new(),
+        money: DesignatedMoney { good: GOLD },
+    }
+}
+
+fn market_price_discovery() -> MarketScenario {
+    let step = Gold(1);
+    MarketScenario {
+        name: scenario_info(ScenarioName::MarketPriceDiscovery).name,
+        seed: 11,
+        periods: 20,
+        agents: vec![
+            market_agent(
+                1,
+                Gold(0),
+                stock(6, 0, 0),
+                scale(&[
+                    (WantKind::Good(GOLD), Horizon::Later(1), 8),
+                    (WantKind::Leisure, Horizon::Now, 2),
+                ]),
+                Gold(9),
+                Gold(9),
+                step,
+            ),
+            market_agent(
+                2,
+                Gold(0),
+                stock(6, 0, 0),
+                scale(&[
+                    (WantKind::Good(GOLD), Horizon::Later(1), 8),
+                    (WantKind::Leisure, Horizon::Now, 2),
+                ]),
+                Gold(8),
+                Gold(8),
+                step,
+            ),
+            market_agent(
+                3,
+                Gold(0),
+                stock(6, 0, 0),
+                scale(&[
+                    (WantKind::Good(GOLD), Horizon::Later(1), 8),
+                    (WantKind::Leisure, Horizon::Now, 2),
+                ]),
+                Gold(7),
+                Gold(7),
+                step,
+            ),
+            market_agent(
+                4,
+                Gold(20),
+                stock(0, 0, 0),
+                scale(&[
+                    (WantKind::Good(GOLD), Horizon::Later(1), 4),
+                    (WantKind::Good(FOOD), Horizon::Next, 3),
+                    (WantKind::Leisure, Horizon::Now, 2),
+                ]),
+                Gold(1),
+                Gold(1),
+                step,
+            ),
+            market_agent(
+                5,
+                Gold(20),
+                stock(0, 0, 0),
+                scale(&[
+                    (WantKind::Good(GOLD), Horizon::Later(1), 6),
+                    (WantKind::Good(FOOD), Horizon::Next, 3),
+                    (WantKind::Leisure, Horizon::Now, 2),
+                ]),
+                Gold(1),
+                Gold(1),
+                step,
+            ),
+            market_agent(
+                6,
+                Gold(20),
+                stock(0, 0, 0),
+                scale(&[
+                    (WantKind::Good(GOLD), Horizon::Later(1), 7),
+                    (WantKind::Good(FOOD), Horizon::Next, 3),
+                    (WantKind::Leisure, Horizon::Now, 2),
+                ]),
+                Gold(2),
+                Gold(2),
+                step,
+            ),
+        ],
+        recipes: builtin_recipes(),
+        events: Vec::new(),
+        money: DesignatedMoney { good: GOLD },
+    }
+}
+
+fn market_no_mutual_benefit() -> MarketScenario {
+    let step = Gold(1);
+    MarketScenario {
+        name: scenario_info(ScenarioName::MarketNoMutualBenefit).name,
+        seed: 12,
+        periods: 8,
+        agents: vec![
+            market_agent(
+                1,
+                Gold(5),
+                stock(3, 0, 0),
+                scale(&[
+                    (WantKind::Good(FOOD), Horizon::Next, 3),
+                    (WantKind::Good(GOLD), Horizon::Later(1), 5),
+                    (WantKind::Good(WOOD), Horizon::Next, 1),
+                    (WantKind::Leisure, Horizon::Now, 2),
+                ]),
+                Gold(3),
+                Gold(3),
+                step,
+            ),
+            market_agent(
+                2,
+                Gold(5),
+                stock(0, 3, 0),
+                scale(&[
+                    (WantKind::Good(WOOD), Horizon::Next, 3),
+                    (WantKind::Good(GOLD), Horizon::Later(1), 5),
+                    (WantKind::Good(FOOD), Horizon::Next, 1),
+                    (WantKind::Leisure, Horizon::Now, 2),
+                ]),
+                Gold(3),
+                Gold(3),
+                step,
+            ),
+        ],
+        recipes: builtin_recipes(),
+        events: Vec::new(),
+        money: DesignatedMoney { good: GOLD },
+    }
+}
+
+fn scale(entries: &[(WantKind, Horizon, usize)]) -> Vec<Want> {
+    let mut scale = Vec::new();
+    for (kind, horizon, n) in entries {
+        repeat(&mut scale, *kind, *horizon, *n);
+    }
+    scale
+}
+
+fn market_agent(
+    id: u32,
+    gold: Gold,
+    stock: Stock,
+    scale: Vec<Want>,
+    food_expected: Gold,
+    wood_expected: Gold,
+    step: Gold,
+) -> Agent {
+    let belief_slots = [GOLD, FOOD, WOOD, NET]
+        .into_iter()
+        .map(|good| good.0)
+        .max()
+        .map(|max| usize::from(max) + 1)
+        .unwrap_or(0);
+    let mut expect = vec![PriceBelief::new(Gold::ZERO, step); belief_slots];
+    expect[usize::from(FOOD.0)] = PriceBelief::new(food_expected, step);
+    expect[usize::from(WOOD.0)] = PriceBelief::new(wood_expected, step);
+
+    Agent {
+        id: AgentId(id),
+        scale,
+        stock,
+        gold,
+        labor_capacity: 0,
+        hunger_deficit: 0,
+        roles: vec![Role::Trader],
+        expect,
     }
 }
