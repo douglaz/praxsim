@@ -1,5 +1,224 @@
-//! `prax` — the praxsim CLI binary (M0). See impl-01.md "CLI".
+use std::env;
+use std::fs;
+use std::process;
+
+use praxsim_core::report::{render, OutputFormat};
+use praxsim_core::scenario::{builtin_scenario, scenario_infos, ScenarioName};
+use praxsim_core::sim::World;
 
 fn main() {
-    // Implemented per impl-01.md: `prax help | scenarios | run <scenario> [flags]`.
+    if let Err(message) = run_cli(env::args().skip(1).collect()) {
+        eprintln!("error: {message}");
+        process::exit(1);
+    }
+}
+
+fn run_cli(args: Vec<String>) -> Result<(), String> {
+    if args.is_empty() {
+        print!("{}", help_text());
+        return Ok(());
+    }
+
+    match args[0].as_str() {
+        "help" => {
+            if args.len() != 1 {
+                return Err(format!("unknown flag '{}'", args[1]));
+            }
+            print!("{}", help_text());
+            Ok(())
+        }
+        "scenarios" => {
+            if args.len() != 1 {
+                return Err(format!("unknown flag '{}'", args[1]));
+            }
+            print!("{}", scenarios_text());
+            Ok(())
+        }
+        "run" => run_scenario(&args[1..]),
+        other => Err(format!("unknown command '{other}'")),
+    }
+}
+
+fn run_scenario(args: &[String]) -> Result<(), String> {
+    let Some(name) = args.first() else {
+        return Err("missing scenario".to_string());
+    };
+    let scenario_name =
+        ScenarioName::parse(name).ok_or_else(|| format!("unknown scenario '{name}'"))?;
+    let mut scenario = builtin_scenario(scenario_name);
+    let mut format = OutputFormat::Table;
+    let mut output_file = None;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-p" => {
+                let value = take_value(args, i, "-p", false)?;
+                scenario.periods = value
+                    .parse::<u64>()
+                    .map_err(|_| "invalid period count".to_string())?;
+                i += 2;
+            }
+            "-s" => {
+                let value = take_value(args, i, "-s", false)?;
+                scenario.seed = value
+                    .parse::<u64>()
+                    .map_err(|_| "invalid seed".to_string())?;
+                i += 2;
+            }
+            "-f" => {
+                let value = take_value(args, i, "-f", false)?;
+                format = match value.as_str() {
+                    "table" => OutputFormat::Table,
+                    "csv" => OutputFormat::Csv,
+                    _ => return Err("invalid format".to_string()),
+                };
+                i += 2;
+            }
+            "-o" => {
+                output_file = Some(take_value(args, i, "-o", true)?.clone());
+                i += 2;
+            }
+            flag => return Err(format!("unknown flag '{flag}'")),
+        }
+    }
+
+    let periods = scenario.periods;
+    let mut world = World::from_scenario(scenario);
+    world.run(periods);
+    let rendered = render(&world.records, format);
+
+    if let Some(path) = output_file {
+        fs::write(path, rendered).map_err(|err| err.to_string())?;
+    } else {
+        print!("{rendered}");
+    }
+
+    Ok(())
+}
+
+fn take_value<'a>(
+    args: &'a [String],
+    index: usize,
+    flag: &str,
+    allow_leading_hyphen: bool,
+) -> Result<&'a String, String> {
+    let value = args
+        .get(index + 1)
+        .ok_or_else(|| format!("missing value for {flag}"))?;
+    if !allow_leading_hyphen && value.starts_with('-') {
+        return Err(format!("missing value for {flag}"));
+    }
+    Ok(value)
+}
+
+fn help_text() -> String {
+    [
+        "prax commands:",
+        "  prax help",
+        "  prax scenarios",
+        "  prax run <scenario> [-p PERIODS] [-s SEED] [-f table|csv] [-o FILE]",
+        "  note: M0 built-ins do not draw random numbers; -s is accepted for seed plumbing.",
+        "",
+        "examples:",
+        "  prax run crusoe-survival",
+        "  prax run crusoe-capital -f table",
+        "  prax run crusoe-abandon -f csv",
+        "",
+    ]
+    .join("\n")
+}
+
+fn scenarios_text() -> String {
+    let mut out = String::new();
+    for info in scenario_infos() {
+        out.push_str(info.name);
+        out.push_str(" - ");
+        out.push_str(info.description);
+        out.push('\n');
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{run_cli, take_value};
+    use std::fs;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn run_writes_csv_file() {
+        let path = std::env::temp_dir().join(format!(
+            "praxsim-cli-{}-run-writes-csv-file.csv",
+            std::process::id()
+        ));
+        let path_string = path.to_string_lossy().into_owned();
+
+        run_cli(args(&[
+            "run",
+            "crusoe-abandon",
+            "-p",
+            "1",
+            "-f",
+            "csv",
+            "-o",
+            &path_string,
+        ]))
+        .unwrap();
+
+        let output = fs::read_to_string(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        let mut lines = output.lines();
+        assert_eq!(
+            lines.next(),
+            Some("tick,food,wood,nets,labor_used,leisure_taken,food_consumed,hunger_deficit,active_projects,completed_projects,abandoned_projects,capital_labor_consumed,capital_goods_consumed,gather_actions,cut_wood_actions,fish_actions,project_actions")
+        );
+        assert!(lines.next().is_some());
+        assert_eq!(lines.next(), None);
+    }
+
+    #[test]
+    fn run_rejects_unknown_scenario() {
+        assert_eq!(
+            run_cli(args(&["run", "unknown"])),
+            Err("unknown scenario 'unknown'".to_string())
+        );
+    }
+
+    #[test]
+    fn run_rejects_unknown_flag() {
+        assert_eq!(
+            run_cli(args(&["run", "crusoe-survival", "-x"])),
+            Err("unknown flag '-x'".to_string())
+        );
+    }
+
+    #[test]
+    fn run_rejects_missing_flag_value() {
+        assert_eq!(
+            run_cli(args(&["run", "crusoe-survival", "-p"])),
+            Err("missing value for -p".to_string())
+        );
+    }
+
+    #[test]
+    fn run_rejects_invalid_format() {
+        assert_eq!(
+            run_cli(args(&["run", "crusoe-survival", "-f", "json"])),
+            Err("invalid format".to_string())
+        );
+    }
+
+    #[test]
+    fn output_file_value_may_begin_with_hyphen() {
+        let values = args(&["-o", "-name.csv"]);
+
+        assert_eq!(
+            take_value(&values, 0, "-o", true).map(String::as_str),
+            Ok("-name.csv")
+        );
+    }
 }

@@ -3,11 +3,11 @@
 //! Implementation spec: `impl-01.md` (in the repository's parent directory).
 //! Pure std only; no external crates; ordinal ranks and integer quantities only.
 
-pub mod rng;
-pub mod good;
 pub mod agent;
+pub mod good;
 pub mod project;
-pub mod scenario;
-pub mod sim;
 pub mod record;
 pub mod report;
+pub mod rng;
+pub mod scenario;
+pub mod sim;
