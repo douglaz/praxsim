@@ -1,0 +1,6 @@
+[workspace]
+members = [
+    "praxsim",
+    "praxsim-core",
+]
+resolver = "2"

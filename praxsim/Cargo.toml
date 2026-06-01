@@ -1,0 +1,11 @@
+[package]
+name = "praxsim"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "prax"
+path = "src/main.rs"
+
+[dependencies]
+praxsim-core = { path = "../praxsim-core" }
