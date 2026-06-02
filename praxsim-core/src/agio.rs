@@ -3,6 +3,7 @@
 use crate::agent::{Agent, Want, WantKind};
 use crate::good::{Gold, Horizon, Stock, GOLD};
 use crate::project::Tick;
+use crate::purpose::DebtPurpose;
 use crate::timemarket::{DebtContract, DebtId, DebtState};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -729,6 +730,7 @@ fn hypothetical_debt(tick: Tick, horizon: u8, principal: Gold, due: Gold) -> Deb
         due,
         paid: Gold::ZERO,
         state: DebtState::Open,
+        purpose: DebtPurpose::Consumption,
     }
 }
 
@@ -738,6 +740,7 @@ mod tests {
     use crate::agent::{Agent, AgentId, Role, Want, WantKind};
     use crate::good::{Gold, Horizon, Stock, GOLD};
     use crate::project::Tick;
+    use crate::purpose::DebtPurpose;
     use crate::timemarket::{DebtContract, DebtId, DebtState};
 
     fn want(kind: WantKind, horizon: Horizon) -> Want {
@@ -779,6 +782,7 @@ mod tests {
             due,
             paid: Gold::ZERO,
             state: DebtState::Open,
+            purpose: DebtPurpose::Consumption,
         }
     }
 
@@ -898,6 +902,7 @@ mod tests {
             due: Gold(u64::MAX),
             paid: Gold::ZERO,
             state: DebtState::Open,
+            purpose: DebtPurpose::Consumption,
         }];
 
         let schedule = agent.derive_agio_schedule(&debts, Tick(0));

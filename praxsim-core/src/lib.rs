@@ -6,6 +6,7 @@
 
 pub mod agent;
 pub mod agio;
+pub mod bundle;
 pub mod capital;
 pub mod expect;
 pub mod factor;
@@ -14,6 +15,7 @@ pub mod market;
 pub mod metrics;
 pub mod money;
 pub mod project;
+pub mod purpose;
 pub mod record;
 pub mod report;
 pub mod rng;

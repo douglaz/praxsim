@@ -182,6 +182,7 @@ fn project_bids_do_not_read_metrics() {
         "src/capital.rs",
         "src/factor.rs",
         "src/timemarket.rs",
+        "src/bundle.rs",
     ];
     let forbidden = [
         "metrics::",
@@ -306,7 +307,7 @@ fn m2_runs_are_deterministic() {
 fn golden_m2_sound_money_series_is_stable() {
     let society = run(ScenarioName::SoundMoney100Pct);
 
-    assert_eq!(fnv1a_m2(&society), 3_764_204_278_083_922_226);
+    assert_eq!(fnv1a_m2(&society), 10_330_696_908_468_943_666);
 }
 
 fn want(kind: WantKind, horizon: Horizon) -> Want {
@@ -370,6 +371,8 @@ fn fnv1a_m2(society: &Society) -> u64 {
         hash_u64(&mut hash, trade.future_due.0);
         hash_u32(&mut hash, u32::from(trade.horizon));
         hash_u64(&mut hash, trade.debt.0);
+        hash_loan_purpose(&mut hash, &trade.purpose);
+        hash_option_u64(&mut hash, trade.project.map(|project| project.0));
     }
     for trade in &society.labor_trades {
         hash_u64(&mut hash, trade.tick);
@@ -388,9 +391,15 @@ fn hash_record(hash: &mut u64, record: &M2Record) {
     hash_u32(hash, record.spot_trades);
     hash_u32(hash, record.labor_trades);
     hash_u32(hash, record.loan_trades);
+    hash_u32(hash, record.project_loan_trades);
+    hash_u64(hash, record.project_borrowed_gold.0);
     hash_u32(hash, record.debts_open);
     hash_u32(hash, record.debts_settled);
     hash_u32(hash, record.debts_defaulted);
+    hash_u32(hash, record.project_debts_open);
+    hash_u32(hash, record.project_debts_settled);
+    hash_u32(hash, record.project_debts_defaulted);
+    hash_u64(hash, record.project_funding_reserved_gold.0);
     hash_u32(hash, record.active_projects);
     hash_u32(hash, record.waiting_projects);
     hash_u32(hash, record.mature_projects);
@@ -416,6 +425,26 @@ fn hash_option_i64(hash: &mut u64, value: Option<i64>) {
             hash_i64(hash, value);
         }
         None => hash_u32(hash, 0),
+    }
+}
+
+fn hash_option_u64(hash: &mut u64, value: Option<u64>) {
+    match value {
+        Some(value) => {
+            hash_u32(hash, 1);
+            hash_u64(hash, value);
+        }
+        None => hash_u32(hash, 0),
+    }
+}
+
+fn hash_loan_purpose(hash: &mut u64, purpose: &praxsim_core::purpose::LoanPurpose) {
+    match purpose {
+        praxsim_core::purpose::LoanPurpose::Consumption => hash_u32(hash, 0),
+        praxsim_core::purpose::LoanPurpose::ProjectFunding(plan) => {
+            hash_u32(hash, 1);
+            hash_u64(hash, plan.0);
+        }
     }
 }
 

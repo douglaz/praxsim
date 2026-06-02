@@ -19,6 +19,7 @@ pub enum ScenarioName {
     MarketNoMutualBenefit,
     TimeMarketBasic,
     RoundaboutCapital,
+    BorrowToBuild,
     SoundMoney100Pct,
 }
 
@@ -77,6 +78,11 @@ pub const BUILTIN_SCENARIOS: &[ScenarioInfo] = &[
         scenario: ScenarioName::RoundaboutCapital,
         description:
             "saver-capitalist self-funds roundabout output; separate borrower uses commodity credit",
+    },
+    ScenarioInfo {
+        name: "borrow-to-build",
+        scenario: ScenarioName::BorrowToBuild,
+        description: "cash-poor capitalist uses project-purpose commodity credit to build",
     },
     ScenarioInfo {
         name: "sound-money-100pct",
@@ -138,6 +144,7 @@ impl ScenarioName {
             | ScenarioName::MarketNoMutualBenefit => ScenarioKind::MarketM1,
             ScenarioName::TimeMarketBasic
             | ScenarioName::RoundaboutCapital
+            | ScenarioName::BorrowToBuild
             | ScenarioName::SoundMoney100Pct => ScenarioKind::MarketM2,
         }
     }
@@ -165,6 +172,7 @@ pub fn builtin_scenario(name: ScenarioName) -> Scenario {
         | ScenarioName::MarketNoMutualBenefit
         | ScenarioName::TimeMarketBasic
         | ScenarioName::RoundaboutCapital
+        | ScenarioName::BorrowToBuild
         | ScenarioName::SoundMoney100Pct => {
             panic!("market scenarios use builtin_market_scenario")
         }
@@ -178,6 +186,7 @@ pub fn builtin_market_scenario(name: ScenarioName) -> MarketScenario {
         ScenarioName::MarketNoMutualBenefit => market_no_mutual_benefit(),
         ScenarioName::TimeMarketBasic => time_market_basic(),
         ScenarioName::RoundaboutCapital => roundabout_capital(),
+        ScenarioName::BorrowToBuild => borrow_to_build(),
         ScenarioName::SoundMoney100Pct => sound_money_100pct(),
         ScenarioName::CrusoeSurvival
         | ScenarioName::CrusoeCapital
@@ -553,6 +562,69 @@ fn roundabout_capital() -> MarketScenario {
     }
 }
 
+fn borrow_to_build() -> MarketScenario {
+    MarketScenario {
+        name: scenario_info(ScenarioName::BorrowToBuild).name,
+        scenario: ScenarioName::BorrowToBuild,
+        seed: 23,
+        periods: 18,
+        agents: vec![
+            m2_agent(
+                1,
+                Gold(10),
+                stock(0, 0, 0),
+                scale(&[
+                    (WantKind::Good(GOLD), Horizon::Now, 1),
+                    (WantKind::Good(GOLD), Horizon::Later(7), 12),
+                ]),
+                0,
+                vec![Role::Trader],
+                Gold(2),
+            ),
+            m2_agent(
+                2,
+                Gold(10),
+                stock(0, 0, 0),
+                scale(&[
+                    (WantKind::Good(GOLD), Horizon::Now, 1),
+                    (WantKind::Good(GOLD), Horizon::Later(7), 12),
+                ]),
+                0,
+                vec![Role::Trader],
+                Gold(2),
+            ),
+            m2_agent(
+                3,
+                Gold::ZERO,
+                stock(0, 0, 0),
+                scale(&[(WantKind::Good(GOLD), Horizon::Later(7), 6)]),
+                0,
+                vec![Role::Capitalist],
+                Gold(2),
+            ),
+            m2_agent(
+                4,
+                Gold::ZERO,
+                stock(0, 0, 0),
+                scale(&[
+                    (WantKind::Good(GOLD), Horizon::Now, 1),
+                    (WantKind::Leisure, Horizon::Now, 1),
+                ]),
+                1,
+                vec![Role::Household],
+                Gold(2),
+            ),
+            borrow_to_build_consumer(5),
+            borrow_to_build_consumer(6),
+            borrow_to_build_consumer(7),
+            borrow_to_build_consumer(8),
+        ],
+        recipes: Vec::new(),
+        events: Vec::new(),
+        money: DesignatedMoney { good: GOLD },
+    }
+}
+
 fn sound_money_100pct() -> MarketScenario {
     let mut agents = roundabout_agents(1);
     agents.extend(roundabout_agents(20));
@@ -685,6 +757,18 @@ fn roundabout_consumer(id: u32) -> Agent {
         0,
         vec![Role::Household],
         Gold(1),
+    )
+}
+
+fn borrow_to_build_consumer(id: u32) -> Agent {
+    m2_agent(
+        id,
+        Gold(2),
+        stock(0, 0, 0),
+        scale(&[(WantKind::Good(FOOD), Horizon::Next, 1)]),
+        0,
+        vec![Role::Household],
+        Gold(2),
     )
 }
 

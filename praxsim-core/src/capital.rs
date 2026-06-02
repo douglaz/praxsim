@@ -3,9 +3,7 @@
 use crate::agent::AgentId;
 use crate::good::{Gold, GoodId, Stock, FOOD};
 use crate::project::Tick;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct M2ProjectId(pub u64);
+pub use crate::purpose::{M2ProjectId, ProjectPlanId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProjectLineId(pub u16);
@@ -58,6 +56,23 @@ pub struct ProjectOutputLot {
     pub proceeds: Gold,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectFundingPlan {
+    pub id: ProjectPlanId,
+    pub owner: AgentId,
+    pub line: ProjectLineId,
+    pub created_tick: Tick,
+    pub expires_tick: Tick,
+    pub expected_revenue: Gold,
+    pub input_cost_basis: Gold,
+    pub required_labor: u32,
+    pub funding_horizon: u32,
+    pub borrowed_gold: Gold,
+    pub future_due_committed: Gold,
+    pub reserved_gold: Gold,
+    pub started_project: Option<M2ProjectId>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct M2CapitalLoss {
     pub labor_consumed: u32,
@@ -87,6 +102,19 @@ pub fn build_fish_trap_line() -> ProjectLine {
         period_len: 4,
         output_good: FOOD,
         output_qty: 9,
+        salvage_bps: 5000,
+    }
+}
+
+pub fn borrow_to_build_line() -> ProjectLine {
+    ProjectLine {
+        id: ProjectLineId(3),
+        name: "BorrowToBuildTrap",
+        input_goods: Vec::new(),
+        required_labor: 1,
+        period_len: 2,
+        output_good: FOOD,
+        output_qty: 4,
         salvage_bps: 5000,
     }
 }

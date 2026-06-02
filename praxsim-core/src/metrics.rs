@@ -7,6 +7,7 @@ use crate::agio::AgioSchedule;
 use crate::capital::{M2Project, M2ProjectState, ProjectOutputLot};
 use crate::good::Gold;
 use crate::project::Tick;
+use crate::purpose::LoanPurpose;
 use crate::timemarket::{DebtId, LoanOrder, LoanSide, LoanTrade};
 
 pub fn agio_bps_per_tick(present: Gold, future: Gold, horizon: u8) -> Option<i64> {
@@ -47,7 +48,7 @@ pub fn proxy_trades_from_schedules(
     let mut borrows = Vec::new();
     let mut seq = 0u64;
     for (agent, schedule) in schedules {
-        for horizon in [1u8, 2, 4] {
+        for horizon in [1u8, 2, 4, 7] {
             if let Some(future_limit) = schedule.min_future_due_for_lending(Gold(1), horizon) {
                 seq += 1;
                 lends.push(LoanOrder {
@@ -58,6 +59,7 @@ pub fn proxy_trades_from_schedules(
                     horizon,
                     seq,
                     expires_tick: tick.saturating_add(3),
+                    purpose: LoanPurpose::Consumption,
                 });
             }
             if let Some(future_limit) = schedule.max_future_due_for_borrowing(Gold(1), horizon) {
@@ -70,6 +72,7 @@ pub fn proxy_trades_from_schedules(
                     horizon,
                     seq,
                     expires_tick: tick.saturating_add(3),
+                    purpose: LoanPurpose::Consumption,
                 });
             }
         }
@@ -106,6 +109,8 @@ pub fn proxy_trades_from_schedules(
                 future_due: lend.future_limit,
                 horizon: lend.horizon,
                 debt: DebtId(0),
+                purpose: LoanPurpose::Consumption,
+                project: None,
             });
         }
     }

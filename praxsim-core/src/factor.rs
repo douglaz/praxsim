@@ -719,6 +719,7 @@ mod tests {
     use crate::capital::{build_fish_trap_line, start_project, M2ProjectId, M2ProjectState};
     use crate::good::{Gold, Horizon, Stock, GOLD};
     use crate::project::Tick;
+    use crate::purpose::DebtPurpose;
     use crate::timemarket::{DebtContract, DebtId, DebtState};
 
     fn want(kind: WantKind, horizon: Horizon) -> Want {
@@ -789,6 +790,7 @@ mod tests {
             due: Gold(1),
             paid: Gold::ZERO,
             state: DebtState::Open,
+            purpose: DebtPurpose::Consumption,
         }];
 
         assert_eq!(

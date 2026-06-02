@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::agent::{Agent, AgentId};
 use crate::good::Gold;
 use crate::project::Tick;
+use crate::purpose::{DebtPurpose, LoanPurpose, M2ProjectId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DebtId(pub u64);
@@ -28,6 +29,7 @@ pub struct DebtContract {
     pub due: Gold,
     pub paid: Gold,
     pub state: DebtState,
+    pub purpose: DebtPurpose,
 }
 
 impl DebtContract {
@@ -55,6 +57,7 @@ pub struct LoanOrder {
     pub horizon: u8,
     pub seq: u64,
     pub expires_tick: u64,
+    pub purpose: LoanPurpose,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,6 +69,8 @@ pub struct LoanTrade {
     pub future_due: Gold,
     pub horizon: u8,
     pub debt: DebtId,
+    pub purpose: LoanPurpose,
+    pub project: Option<M2ProjectId>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -290,6 +295,27 @@ impl LoanOrderBook {
         }
     }
 
+    pub fn has_live_with_purpose(
+        &self,
+        agent: AgentId,
+        side: LoanSide,
+        present: Gold,
+        horizon: u8,
+        purpose: &LoanPurpose,
+    ) -> bool {
+        let matches_order = |order: &LoanOrder| {
+            order.agent == agent
+                && order.side == side
+                && order.present == present
+                && order.horizon == horizon
+                && order.purpose == *purpose
+        };
+        match side {
+            LoanSide::Lend => self.lends.values().any(matches_order),
+            LoanSide::Borrow => self.borrows.values().any(matches_order),
+        }
+    }
+
     pub fn live_order_counts(&self) -> (u32, u32) {
         (
             u32::try_from(self.lends.len()).unwrap_or(u32::MAX),
@@ -464,6 +490,13 @@ fn apply_loan_trade(
     settlement.agents[borrower_pos].gold = borrower_gold;
 
     *settlement.next_debt_id = next_debt_id;
+    let purpose = match borrow.purpose {
+        LoanPurpose::Consumption => DebtPurpose::Consumption,
+        LoanPurpose::ProjectFunding(plan) => DebtPurpose::ProjectFunding {
+            plan,
+            project: None,
+        },
+    };
     let debt = DebtContract {
         id,
         lender: lend.agent,
@@ -474,6 +507,7 @@ fn apply_loan_trade(
         due: future_due,
         paid: Gold::ZERO,
         state: DebtState::Open,
+        purpose,
     };
     settlement.debts.push(debt);
 
@@ -485,6 +519,8 @@ fn apply_loan_trade(
         future_due,
         horizon: lend.horizon,
         debt: id,
+        purpose: borrow.purpose.clone(),
+        project: None,
     })
 }
 
@@ -576,6 +612,7 @@ mod tests {
     use crate::agent::{Agent, AgentId, Role, Want, WantKind};
     use crate::good::{Gold, Horizon, Stock, GOLD};
     use crate::project::Tick;
+    use crate::purpose::{DebtPurpose, LoanPurpose};
 
     fn agent(id: u32, gold: Gold) -> Agent {
         Agent {
@@ -604,6 +641,7 @@ mod tests {
             horizon: 4,
             seq,
             expires_tick: 3,
+            purpose: LoanPurpose::Consumption,
         }
     }
 
@@ -801,6 +839,7 @@ mod tests {
             due: Gold(3),
             paid: Gold::ZERO,
             state: DebtState::Open,
+            purpose: DebtPurpose::Consumption,
         }];
 
         let summary = settle_due_debts(&mut agents, &mut debts, Tick(1));
@@ -827,6 +866,7 @@ mod tests {
             due: Gold(5),
             paid: Gold::ZERO,
             state: DebtState::Open,
+            purpose: DebtPurpose::Consumption,
         }];
 
         let summary = settle_due_debts(&mut agents, &mut debts, Tick(1));
@@ -854,6 +894,7 @@ mod tests {
             due: Gold(1),
             paid: Gold::ZERO,
             state: DebtState::Open,
+            purpose: DebtPurpose::Consumption,
         }];
 
         let summary = settle_due_debts(&mut agents, &mut debts, Tick(1));

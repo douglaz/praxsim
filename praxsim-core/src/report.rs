@@ -72,17 +72,23 @@ pub fn render_tape(trades: &[Trade]) -> String {
 
 pub fn render_loan_tape(trades: &[LoanTrade]) -> String {
     let mut out = String::new();
-    out.push_str("tick,lender,borrower,present,future_due,horizon,debt\n");
+    out.push_str("tick,lender,borrower,present,future_due,horizon,debt,purpose,project\n");
     for trade in trades {
+        let project = trade
+            .project
+            .map(|project| project.0.to_string())
+            .unwrap_or_default();
         out.push_str(&format!(
-            "{},{},{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{},{},{}\n",
             trade.tick,
             trade.lender.0,
             trade.borrower.0,
             trade.present.0,
             trade.future_due.0,
             trade.horizon,
-            trade.debt.0
+            trade.debt.0,
+            trade.purpose,
+            project
         ));
     }
     out
@@ -267,15 +273,21 @@ fn csv_gold(gold: Option<Gold>) -> String {
     gold.map(|gold| gold.0.to_string()).unwrap_or_default()
 }
 
-const M2_TABLE_COLUMNS: [(&str, usize); 24] = [
+const M2_TABLE_COLUMNS: [(&str, usize); 30] = [
     ("tick", 4),
     ("gold", 4),
     ("spot", 4),
     ("labor", 5),
     ("loans", 5),
+    ("proj_loans", 10),
+    ("proj_borr", 9),
     ("open", 4),
     ("settled", 7),
     ("default", 7),
+    ("proj_open", 9),
+    ("proj_set", 8),
+    ("proj_def", 8),
+    ("proj_res", 8),
     ("active", 6),
     ("waiting", 7),
     ("mature", 6),
@@ -327,9 +339,15 @@ fn m2_table_record_values(record: &M2Record) -> Vec<String> {
         record.spot_trades.to_string(),
         record.labor_trades.to_string(),
         record.loan_trades.to_string(),
+        record.project_loan_trades.to_string(),
+        record.project_borrowed_gold.0.to_string(),
         record.debts_open.to_string(),
         record.debts_settled.to_string(),
         record.debts_defaulted.to_string(),
+        record.project_debts_open.to_string(),
+        record.project_debts_settled.to_string(),
+        record.project_debts_defaulted.to_string(),
+        record.project_funding_reserved_gold.0.to_string(),
         record.active_projects.to_string(),
         record.waiting_projects.to_string(),
         record.mature_projects.to_string(),
@@ -351,18 +369,24 @@ fn m2_table_record_values(record: &M2Record) -> Vec<String> {
 
 fn render_m2_csv(records: &[M2Record]) -> String {
     let mut out = String::new();
-    out.push_str("tick,total_gold,spot_trades,labor_trades,loan_trades,debts_open,debts_settled,debts_defaulted,active_projects,waiting_projects,mature_projects,sold_projects,abandoned_projects,labor_advanced,wages_paid,project_revenue,project_profit,capital_labor_consumed,capital_goods_consumed,capital_gold_loss,market_rate_bps,natural_rate_proxy_bps,rate_gap_bps,structure_length_ticks_x100\n");
+    out.push_str("tick,total_gold,spot_trades,labor_trades,loan_trades,project_loan_trades,project_borrowed_gold,debts_open,debts_settled,debts_defaulted,project_debts_open,project_debts_settled,project_debts_defaulted,project_funding_reserved_gold,active_projects,waiting_projects,mature_projects,sold_projects,abandoned_projects,labor_advanced,wages_paid,project_revenue,project_profit,capital_labor_consumed,capital_goods_consumed,capital_gold_loss,market_rate_bps,natural_rate_proxy_bps,rate_gap_bps,structure_length_ticks_x100\n");
     for record in records {
         out.push_str(&format!(
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
             record.tick,
             record.total_gold.0,
             record.spot_trades,
             record.labor_trades,
             record.loan_trades,
+            record.project_loan_trades,
+            record.project_borrowed_gold.0,
             record.debts_open,
             record.debts_settled,
             record.debts_defaulted,
+            record.project_debts_open,
+            record.project_debts_settled,
+            record.project_debts_defaulted,
+            record.project_funding_reserved_gold.0,
             record.active_projects,
             record.waiting_projects,
             record.mature_projects,
