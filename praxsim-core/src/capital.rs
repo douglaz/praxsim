@@ -1,7 +1,7 @@
 //! Multi-agent M2 capital projects and project output lots.
 
 use crate::agent::AgentId;
-use crate::good::{Gold, GoodId, FOOD};
+use crate::good::{Gold, GoodId, Stock, FOOD};
 use crate::project::Tick;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -41,6 +41,7 @@ pub struct M2Project {
     pub maturity: Tick,
     pub labor_advanced: u32,
     pub input_goods_committed: Vec<(GoodId, u32)>,
+    pub input_cost_basis: Gold,
     pub advanced_gold: Gold,
     pub expected_revenue: Gold,
     pub output_good: GoodId,
@@ -104,6 +105,7 @@ pub fn start_project(
     id: M2ProjectId,
     tick: Tick,
     expected_revenue: Gold,
+    input_cost_basis: Gold,
 ) -> M2Project {
     M2Project {
         id,
@@ -113,13 +115,33 @@ pub fn start_project(
         started_at: tick,
         maturity: Tick(tick.0.saturating_add(u64::from(line.period_len))),
         labor_advanced: 0,
-        input_goods_committed: line.input_goods.clone(),
+        input_goods_committed: aggregate_input_goods(&line.input_goods),
+        input_cost_basis,
         advanced_gold: Gold::ZERO,
         expected_revenue,
         output_good: line.output_good,
         output_qty: line.output_qty,
         salvage_bps: line.salvage_bps,
     }
+}
+
+pub(crate) fn aggregate_input_goods(input_goods: &[(GoodId, u32)]) -> Vec<(GoodId, u32)> {
+    let mut required: Vec<(GoodId, u32)> = Vec::new();
+    for (good, qty) in input_goods {
+        if let Some((_, total)) = required
+            .iter_mut()
+            .find(|(required_good, _)| required_good == good)
+        {
+            *total = total.saturating_add(*qty);
+        } else {
+            required.push((*good, *qty));
+        }
+    }
+    required
+}
+
+pub(crate) fn committed_input_goods(line: &ProjectLine) -> Vec<(GoodId, u32)> {
+    aggregate_input_goods(&line.input_goods)
 }
 
 pub fn advance_project(
@@ -202,7 +224,7 @@ pub fn record_project_sale(
     attributed
 }
 
-pub fn abandon_project(project: &mut M2Project) -> M2CapitalLoss {
+pub fn abandon_project(project: &mut M2Project, stock: &mut Stock) -> M2CapitalLoss {
     if !matches!(
         project.state,
         M2ProjectState::Forming | M2ProjectState::Waiting
@@ -210,11 +232,18 @@ pub fn abandon_project(project: &mut M2Project) -> M2CapitalLoss {
         return M2CapitalLoss::default();
     }
     project.state = M2ProjectState::Abandoned;
-    let goods_consumed = project
-        .input_goods_committed
-        .iter()
-        .map(|(_, qty)| *qty)
-        .sum::<u32>();
+    let salvage_bps = project.salvage_bps.min(10_000);
+    let mut goods_consumed = 0u32;
+    // Invariant: every committed input was removed from the owner's stock when
+    // the project started. Abandonment may only return salvage from that debited
+    // stock; callers must not seed committed inputs without the matching debit.
+    for (good, qty) in aggregate_input_goods(&project.input_goods_committed) {
+        let salvage = (u64::from(qty) * u64::from(salvage_bps) / 10_000) as u32;
+        if salvage > 0 {
+            stock.add(good, salvage);
+        }
+        goods_consumed = goods_consumed.saturating_add(qty.saturating_sub(salvage));
+    }
     M2CapitalLoss {
         labor_consumed: project.labor_advanced,
         goods_consumed,
@@ -225,17 +254,24 @@ pub fn abandon_project(project: &mut M2Project) -> M2CapitalLoss {
 #[cfg(test)]
 mod tests {
     use super::{
-        advance_project, build_fish_trap_line, mature_project, record_project_sale, start_project,
-        M2ProjectId, M2ProjectState,
+        abandon_project, advance_project, build_fish_trap_line, mature_project,
+        record_project_sale, start_project, M2ProjectId, M2ProjectState,
     };
     use crate::agent::AgentId;
-    use crate::good::{Gold, FOOD};
+    use crate::good::{Gold, Stock, FOOD, WOOD};
     use crate::project::Tick;
 
     #[test]
     fn labor_trade_advances_project_once() {
         let line = build_fish_trap_line();
-        let mut project = start_project(AgentId(1), &line, M2ProjectId(1), Tick(0), Gold(9));
+        let mut project = start_project(
+            AgentId(1),
+            &line,
+            M2ProjectId(1),
+            Tick(0),
+            Gold(9),
+            Gold::ZERO,
+        );
 
         assert!(advance_project(&mut project, &line, Gold(1), 1));
 
@@ -247,7 +283,14 @@ mod tests {
     #[test]
     fn project_matures_only_after_period_len() {
         let line = build_fish_trap_line();
-        let mut project = start_project(AgentId(1), &line, M2ProjectId(1), Tick(0), Gold(9));
+        let mut project = start_project(
+            AgentId(1),
+            &line,
+            M2ProjectId(1),
+            Tick(0),
+            Gold(9),
+            Gold::ZERO,
+        );
         for _ in 0..line.required_labor {
             advance_project(&mut project, &line, Gold(1), 1);
         }
@@ -263,7 +306,14 @@ mod tests {
     #[test]
     fn project_output_sale_records_realized_revenue() {
         let line = build_fish_trap_line();
-        let mut project = start_project(AgentId(1), &line, M2ProjectId(1), Tick(0), Gold(9));
+        let mut project = start_project(
+            AgentId(1),
+            &line,
+            M2ProjectId(1),
+            Tick(0),
+            Gold(9),
+            Gold::ZERO,
+        );
         for _ in 0..line.required_labor {
             advance_project(&mut project, &line, Gold(1), 1);
         }
@@ -280,9 +330,59 @@ mod tests {
     }
 
     #[test]
+    fn start_project_aggregates_duplicate_input_goods() {
+        let mut line = build_fish_trap_line();
+        line.input_goods = vec![(WOOD, 1), (WOOD, 2)];
+
+        let project = start_project(
+            AgentId(1),
+            &line,
+            M2ProjectId(1),
+            Tick(0),
+            Gold(9),
+            Gold::ZERO,
+        );
+
+        assert_eq!(project.input_goods_committed, vec![(WOOD, 3)]);
+    }
+
+    #[test]
+    fn abandonment_returns_m2_input_salvage() {
+        let mut line = build_fish_trap_line();
+        line.input_goods = vec![(WOOD, 1), (WOOD, 1)];
+        line.salvage_bps = 5000;
+        let mut project = start_project(
+            AgentId(1),
+            &line,
+            M2ProjectId(1),
+            Tick(0),
+            Gold(9),
+            Gold::ZERO,
+        );
+        project.labor_advanced = 1;
+        project.advanced_gold = Gold(2);
+        let mut stock = Stock::new(3);
+
+        let loss = abandon_project(&mut project, &mut stock);
+
+        assert_eq!(project.state, M2ProjectState::Abandoned);
+        assert_eq!(stock.get(WOOD), 1);
+        assert_eq!(loss.goods_consumed, 1);
+        assert_eq!(loss.labor_consumed, 1);
+        assert_eq!(loss.gold_loss, Gold(2));
+    }
+
+    #[test]
     fn project_sale_proration_uses_wide_math() {
         let line = build_fish_trap_line();
-        let mut project = start_project(AgentId(1), &line, M2ProjectId(1), Tick(0), Gold(9));
+        let mut project = start_project(
+            AgentId(1),
+            &line,
+            M2ProjectId(1),
+            Tick(0),
+            Gold(9),
+            Gold::ZERO,
+        );
         for _ in 0..line.required_labor {
             advance_project(&mut project, &line, Gold(1), 1);
         }

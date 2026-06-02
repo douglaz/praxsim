@@ -182,6 +182,23 @@ impl Agent {
         })
     }
 
+    pub(crate) fn stock_reserved_for_near_wants(&self, good: GoodId) -> u32 {
+        let provisions = provisioning(&self.scale, &self.stock, self.gold);
+        self.scale
+            .iter()
+            .enumerate()
+            .filter(|(_, want)| {
+                want.kind == WantKind::Good(good)
+                    && match want.horizon {
+                        Horizon::Now => !want.satisfied,
+                        Horizon::Next => true,
+                        Horizon::Later(_) => false,
+                    }
+            })
+            .map(|(index, _)| provisions.allocated.get(index).copied().unwrap_or(0))
+            .fold(0u32, u32::saturating_add)
+    }
+
     pub fn first_unsatisfied_leisure_rank(&self) -> Option<usize> {
         self.first_unsatisfied_rank(WantKind::Leisure)
     }

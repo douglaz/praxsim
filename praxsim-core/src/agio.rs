@@ -72,9 +72,20 @@ impl AgioSchedule {
     }
 
     pub fn present_value(&self, future: Gold, horizon: u8) -> Option<Gold> {
+        // The most present gold the agent would exchange for a future-gold
+        // receipt at this horizon — a genuine lower bound on its valuation.
+        // Derived ONLY from LENDING quotes: a lend quote `(present, future)` means
+        // "I would pay `present` now to acquire `future` later", so `future` future
+        // is worth at least `present` present. Borrowing quotes are deliberately
+        // EXCLUDED: `max_future_due_for_borrowing` is a financing-capacity ceiling,
+        // not an indifference point, so it does not bound valuation from below and
+        // using it here would over-value future revenue (see concerns.md Concern 1).
+        // `horizon` is the requested time-to-receipt; a quote at a LONGER horizon
+        // lower-bounds the value of sooner gold (sooner is worth at least as much),
+        // so accept any quote with `quote.horizon >= horizon`.
         self.lending
             .iter()
-            .filter(|quote| quote.horizon == horizon && quote.future <= future)
+            .filter(|quote| quote.horizon >= horizon && quote.future <= future)
             .map(|quote| quote.present)
             .max()
     }
@@ -723,7 +734,7 @@ fn hypothetical_debt(tick: Tick, horizon: u8, principal: Gold, due: Gold) -> Deb
 
 #[cfg(test)]
 mod tests {
-    use super::{want_provisioned_temporally, TemporalEndowment};
+    use super::{want_provisioned_temporally, AgioQuote, AgioSchedule, TemporalEndowment};
     use crate::agent::{Agent, AgentId, Role, Want, WantKind};
     use crate::good::{Gold, Horizon, Stock, GOLD};
     use crate::project::Tick;
@@ -800,6 +811,27 @@ mod tests {
     }
 
     #[test]
+    fn present_value_does_not_use_borrowing_capacity_as_lower_bound() {
+        // A cash-poor agent that can only BORROW (urgent present-gold wants, no
+        // spare gold to lend) has borrowing quotes but no lending quotes. Its
+        // borrowing capacity must NOT be read as a positive present valuation of
+        // future gold — present_value is a lower bound and only lending quotes
+        // provide one (see concerns.md Concern 1).
+        let mut scale = Vec::new();
+        repeat(&mut scale, WantKind::Good(GOLD), Horizon::Now, 2);
+        repeat(&mut scale, WantKind::Good(GOLD), Horizon::Later(4), 4);
+        let agent = agent(2, Gold::ZERO, scale);
+        let schedule = agent.derive_agio_schedule(&[], Tick(0));
+
+        // setup is meaningful: it really does have borrowing capacity ...
+        assert!(schedule.max_future_due_for_borrowing(Gold(1), 4).is_some());
+        assert!(schedule.lending.is_empty());
+        // ... but no lending quote, so it has no positive present value of future gold.
+        assert_eq!(schedule.present_value(Gold(100), 4), None);
+        assert_eq!(schedule.present_value(Gold(5), 4), None);
+    }
+
+    #[test]
     fn agio_borrowing_quote_respects_scale() {
         let mut scale = Vec::new();
         repeat(&mut scale, WantKind::Good(GOLD), Horizon::Now, 6);
@@ -825,6 +857,26 @@ mod tests {
             schedule.max_future_due_for_borrowing(Gold(1), 4),
             Some(Gold(2))
         );
+    }
+
+    #[test]
+    fn present_value_uses_only_lending_quotes_as_lower_bounds() {
+        let schedule = AgioSchedule {
+            lending: vec![AgioQuote {
+                present: Gold(3),
+                future: Gold(8),
+                horizon: 4,
+            }],
+            borrowing: vec![AgioQuote {
+                present: Gold(2),
+                future: Gold(8),
+                horizon: 4,
+            }],
+        };
+
+        assert_eq!(schedule.present_value(Gold(8), 4), Some(Gold(3)));
+        assert_eq!(schedule.present_value(Gold(8), 2), Some(Gold(3)));
+        assert_eq!(schedule.present_value(Gold(7), 4), None);
     }
 
     #[test]

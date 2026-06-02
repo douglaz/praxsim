@@ -1,12 +1,16 @@
 use std::{fs, path::Path};
 
-use praxsim_core::agent::{Agent, AgentId, Want, WantKind};
-use praxsim_core::capital::{M2Project, M2ProjectId, M2ProjectState, ProjectLineId};
+use praxsim_core::agent::{Agent, AgentId, Role, Want, WantKind};
+use praxsim_core::capital::{
+    M2Project, M2ProjectId, M2ProjectState, ProjectLineId, ProjectOutputLot,
+};
 use praxsim_core::good::{Gold, Horizon, FOOD, GOLD};
+use praxsim_core::metrics::cumulative_project_profit;
 use praxsim_core::project::Tick;
 use praxsim_core::record::M2Record;
 use praxsim_core::scenario::{builtin_market_scenario, ScenarioName};
 use praxsim_core::society::Society;
+use praxsim_core::timemarket::DebtState;
 
 fn run(name: ScenarioName) -> Society {
     let scenario = builtin_market_scenario(name);
@@ -60,8 +64,23 @@ fn commodity_credit_transfers_existing_gold_only() {
 #[test]
 fn roundabout_capital_forms_matures_and_sells() {
     let society = run(ScenarioName::RoundaboutCapital);
+    let capitalist_ids = society
+        .agents
+        .iter()
+        .filter(|agent| {
+            agent
+                .roles
+                .iter()
+                .any(|role| matches!(role, Role::Capitalist))
+        })
+        .map(|agent| agent.id)
+        .collect::<Vec<_>>();
 
     assert!(!society.loan_trades.is_empty());
+    assert!(society
+        .loan_trades
+        .iter()
+        .all(|trade| !capitalist_ids.contains(&trade.borrower)));
     assert!(!society.labor_trades.is_empty());
     assert!(society
         .m2_records
@@ -71,6 +90,69 @@ fn roundabout_capital_forms_matures_and_sells() {
         .m2_records
         .iter()
         .any(|record| record.project_revenue > Gold::ZERO));
+    assert!(society
+        .m2_projects
+        .iter()
+        .any(|project| project.state == M2ProjectState::Sold));
+    assert!(society
+        .project_output_lots
+        .iter()
+        .all(|lot| lot.qty_remaining == 0));
+    assert!(society
+        .m2_records
+        .iter()
+        .any(|record| record.project_profit > 0));
+    assert!(society
+        .debts
+        .iter()
+        .all(|debt| debt.state != DebtState::Defaulted));
+}
+
+#[test]
+fn sold_input_project_profit_subtracts_input_cost_basis() {
+    let project = M2Project {
+        id: M2ProjectId(1),
+        owner: AgentId(1),
+        line: ProjectLineId(99),
+        state: M2ProjectState::Sold,
+        started_at: Tick(0),
+        maturity: Tick(1),
+        labor_advanced: 1,
+        input_goods_committed: Vec::new(),
+        input_cost_basis: Gold(6),
+        advanced_gold: Gold(3),
+        expected_revenue: Gold(12),
+        output_good: FOOD,
+        output_qty: 1,
+        salvage_bps: 5000,
+    };
+    let lot = ProjectOutputLot {
+        project: M2ProjectId(1),
+        owner: AgentId(1),
+        good: FOOD,
+        qty_remaining: 0,
+        proceeds: Gold(12),
+    };
+
+    assert_eq!(cumulative_project_profit(&[project], &[lot]), 3);
+}
+
+#[test]
+fn m2_step_path_uses_scenario_kind_not_display_name() {
+    let mut renamed_m2 = builtin_market_scenario(ScenarioName::RoundaboutCapital);
+    renamed_m2.name = "renamed-roundabout";
+    let mut m2_society = Society::from_scenario(renamed_m2);
+    m2_society.step();
+
+    assert_eq!(m2_society.m2_records.len(), 1);
+
+    let mut m1_named_like_m2 = builtin_market_scenario(ScenarioName::MarketPriceDiscovery);
+    m1_named_like_m2.name = "roundabout-capital";
+    let mut m1_society = Society::from_scenario(m1_named_like_m2);
+    m1_society.step();
+
+    assert!(m1_society.m2_records.is_empty());
+    assert_eq!(m1_society.records.len(), 1);
 }
 
 #[test]
@@ -158,6 +240,14 @@ fn sound_money_has_no_credit_cycle_bust() {
         .m2_records
         .iter()
         .all(|record| record.debts_defaulted == 0));
+    assert!(society
+        .m2_records
+        .iter()
+        .any(|record| record.sold_projects > 0));
+    assert!(society
+        .m2_records
+        .last()
+        .is_some_and(|record| record.active_projects == 0 && record.sold_projects > 0));
 }
 
 #[test]
@@ -185,6 +275,7 @@ fn abandoned_m2_project_records_capital_loss() {
         maturity: Tick(0),
         labor_advanced: 1,
         input_goods_committed: Vec::new(),
+        input_cost_basis: Gold::ZERO,
         advanced_gold: Gold(2),
         expected_revenue: Gold(1),
         output_good: FOOD,
@@ -215,7 +306,7 @@ fn m2_runs_are_deterministic() {
 fn golden_m2_sound_money_series_is_stable() {
     let society = run(ScenarioName::SoundMoney100Pct);
 
-    assert_eq!(fnv1a_m2(&society), 16_191_927_169_104_116_055);
+    assert_eq!(fnv1a_m2(&society), 3_764_204_278_083_922_226);
 }
 
 fn want(kind: WantKind, horizon: Horizon) -> Want {

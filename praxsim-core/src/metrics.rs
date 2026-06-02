@@ -1,5 +1,7 @@
 //! Read-only M2 measurements.
 
+use std::collections::BTreeMap;
+
 use crate::agent::AgentId;
 use crate::agio::AgioSchedule;
 use crate::capital::{M2Project, M2ProjectState, ProjectOutputLot};
@@ -73,47 +75,39 @@ pub fn proxy_trades_from_schedules(
         }
     }
 
-    lends.sort_by_key(|order| (order.future_limit, order.seq));
-    borrows.sort_by_key(|order| (std::cmp::Reverse(order.future_limit), order.seq));
+    // Mirror the live loan book's resting-lend pricing: every lend order rests
+    // first, then each borrow order (in arrival/seq order) crosses against the
+    // best resting lend (lowest future_limit, earliest seq) and trades at that
+    // resting order's limit.
+    borrows.sort_by_key(|order| order.seq);
     let mut trades = Vec::new();
-    let mut used_lends = vec![false; lends.len()];
-    let mut used_borrows = vec![false; borrows.len()];
-    loop {
-        let mut matched = None;
-        for (borrow_index, borrow) in borrows.iter().enumerate() {
-            if used_borrows[borrow_index] {
-                continue;
-            }
-            for (lend_index, lend) in lends.iter().enumerate() {
-                if used_lends[lend_index]
-                    || lend.agent == borrow.agent
-                    || lend.present != borrow.present
-                    || lend.horizon != borrow.horizon
-                    || borrow.future_limit < lend.future_limit
-                {
-                    continue;
-                }
-                matched = Some((lend_index, borrow_index, lend.future_limit));
-                break;
-            }
-            if matched.is_some() {
-                break;
-            }
-        }
-        let Some((lend_index, borrow_index, future_due)) = matched else {
-            break;
+    let mut resting_lends: BTreeMap<(Gold, u8), BTreeMap<(Gold, u64), LoanOrder>> = BTreeMap::new();
+    for lend in lends {
+        resting_lends
+            .entry((lend.present, lend.horizon))
+            .or_default()
+            .insert((lend.future_limit, lend.seq), lend);
+    }
+    for borrow in &borrows {
+        let Some(book) = resting_lends.get_mut(&(borrow.present, borrow.horizon)) else {
+            continue;
         };
-        used_lends[lend_index] = true;
-        used_borrows[borrow_index] = true;
-        trades.push(LoanTrade {
-            tick,
-            lender: lends[lend_index].agent,
-            borrower: borrows[borrow_index].agent,
-            present: lends[lend_index].present,
-            future_due,
-            horizon: lends[lend_index].horizon,
-            debt: DebtId(0),
-        });
+        let selected = book
+            .range(..=(borrow.future_limit, u64::MAX))
+            .find(|(_, lend)| lend.agent != borrow.agent)
+            .map(|(key, _)| *key);
+        if let Some(key) = selected {
+            let lend = book.remove(&key).expect("selected lend exists");
+            trades.push(LoanTrade {
+                tick,
+                lender: lend.agent,
+                borrower: borrow.agent,
+                present: lend.present,
+                future_due: lend.future_limit,
+                horizon: lend.horizon,
+                debt: DebtId(0),
+            });
+        }
     }
     trades
 }
@@ -161,6 +155,7 @@ pub fn cumulative_project_profit(projects: &[M2Project], lots: &[ProjectOutputLo
             .fold(Gold::ZERO, |total, lot| total.saturating_add(lot.proceeds));
         profit += i128::from(revenue.0);
         profit -= i128::from(project.advanced_gold.0);
+        profit -= i128::from(project.input_cost_basis.0);
     }
     i64::try_from(profit).unwrap_or_else(|_| {
         if profit.is_negative() {
@@ -182,7 +177,14 @@ mod tests {
     #[test]
     fn structure_length_is_derived_from_projects() {
         let line = build_fish_trap_line();
-        let mut project = start_project(AgentId(1), &line, M2ProjectId(1), Tick(0), Gold(9));
+        let mut project = start_project(
+            AgentId(1),
+            &line,
+            M2ProjectId(1),
+            Tick(0),
+            Gold(9),
+            Gold::ZERO,
+        );
         project.advanced_gold = Gold(3);
         project.labor_advanced = 1;
 

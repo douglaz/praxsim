@@ -156,6 +156,7 @@ fn market_record_tracks_custom_goods_generically() {
     seller_expect[usize::from(custom.0)] = PriceBelief::new(Gold(1), Gold(1));
     let scenario = MarketScenario {
         name: "custom-good-record",
+        scenario: ScenarioName::MarketPriceDiscovery,
         seed: 1,
         periods: 1,
         agents: vec![
@@ -201,6 +202,7 @@ fn market_record_tracks_custom_goods_generically() {
 fn market_posts_in_agent_id_order_not_vector_order() {
     let scenario = MarketScenario {
         name: "agent-id-order",
+        scenario: ScenarioName::MarketPriceDiscovery,
         seed: 1,
         periods: 1,
         agents: vec![
@@ -239,6 +241,7 @@ fn market_posts_in_agent_id_order_not_vector_order() {
 fn unchanged_shaded_limit_preserves_resting_time_priority() {
     let scenario = MarketScenario {
         name: "stable-time-priority",
+        scenario: ScenarioName::MarketPriceDiscovery,
         seed: 1,
         periods: 2,
         agents: vec![
@@ -292,6 +295,7 @@ fn unchanged_shaded_limit_preserves_resting_time_priority() {
 fn society_direct_labor_respects_leisure_rank() {
     let scenario = MarketScenario {
         name: "leisure-before-work",
+        scenario: ScenarioName::MarketPriceDiscovery,
         seed: 1,
         periods: 1,
         agents: vec![market_test_agent(
@@ -323,6 +327,7 @@ fn live_ask_reserve_is_not_consumed_next_tick() {
     stock.add(FOOD, 1);
     let scenario = MarketScenario {
         name: "reserved-ask-consumption",
+        scenario: ScenarioName::MarketPriceDiscovery,
         seed: 1,
         periods: 2,
         agents: vec![Agent {
@@ -369,6 +374,7 @@ fn live_ask_reserve_is_not_consumed_next_tick() {
 fn live_bid_reserved_gold_does_not_satisfy_gold_wants_next_tick() {
     let scenario = MarketScenario {
         name: "reserved-bid-gold-satisfaction",
+        scenario: ScenarioName::MarketPriceDiscovery,
         seed: 1,
         periods: 2,
         agents: vec![market_test_agent(
@@ -400,6 +406,7 @@ fn live_bid_reserved_gold_does_not_satisfy_gold_wants_next_tick() {
 fn overreserved_live_bid_is_canceled_before_it_can_rest() {
     let scenario = MarketScenario {
         name: "overreserved-live-bid",
+        scenario: ScenarioName::MarketPriceDiscovery,
         seed: 1,
         periods: 2,
         agents: vec![market_test_agent(
@@ -430,6 +437,7 @@ fn overreserved_live_bid_is_canceled_before_it_can_rest() {
 fn filled_trade_cancels_other_quotes_that_lost_reservation() {
     let scenario = MarketScenario {
         name: "post-fill-revalidation",
+        scenario: ScenarioName::MarketPriceDiscovery,
         seed: 1,
         periods: 1,
         agents: vec![

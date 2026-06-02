@@ -75,7 +75,8 @@ pub const BUILTIN_SCENARIOS: &[ScenarioInfo] = &[
     ScenarioInfo {
         name: "roundabout-capital",
         scenario: ScenarioName::RoundaboutCapital,
-        description: "borrowed gold funds labor advances into timed output",
+        description:
+            "saver-capitalist self-funds roundabout output; separate borrower uses commodity credit",
     },
     ScenarioInfo {
         name: "sound-money-100pct",
@@ -99,6 +100,7 @@ pub struct Scenario {
 #[derive(Clone, Debug)]
 pub struct MarketScenario {
     pub name: &'static str,
+    pub scenario: ScenarioName,
     pub seed: u64,
     pub periods: u64,
     pub agents: Vec<Agent>,
@@ -306,6 +308,7 @@ fn market_barterish_gold() -> MarketScenario {
     let step = Gold(1);
     MarketScenario {
         name: scenario_info(ScenarioName::MarketBarterishGold).name,
+        scenario: ScenarioName::MarketBarterishGold,
         seed: 10,
         periods: 12,
         agents: vec![
@@ -370,6 +373,7 @@ fn market_price_discovery() -> MarketScenario {
     let step = Gold(1);
     MarketScenario {
         name: scenario_info(ScenarioName::MarketPriceDiscovery).name,
+        scenario: ScenarioName::MarketPriceDiscovery,
         seed: 11,
         periods: 20,
         agents: vec![
@@ -459,6 +463,7 @@ fn market_no_mutual_benefit() -> MarketScenario {
     let step = Gold(1);
     MarketScenario {
         name: scenario_info(ScenarioName::MarketNoMutualBenefit).name,
+        scenario: ScenarioName::MarketNoMutualBenefit,
         seed: 12,
         periods: 8,
         agents: vec![
@@ -500,6 +505,7 @@ fn market_no_mutual_benefit() -> MarketScenario {
 fn time_market_basic() -> MarketScenario {
     MarketScenario {
         name: scenario_info(ScenarioName::TimeMarketBasic).name,
+        scenario: ScenarioName::TimeMarketBasic,
         seed: 20,
         periods: 8,
         agents: vec![
@@ -537,6 +543,7 @@ fn time_market_basic() -> MarketScenario {
 fn roundabout_capital() -> MarketScenario {
     MarketScenario {
         name: scenario_info(ScenarioName::RoundaboutCapital).name,
+        scenario: ScenarioName::RoundaboutCapital,
         seed: 21,
         periods: 16,
         agents: roundabout_agents(1),
@@ -551,6 +558,7 @@ fn sound_money_100pct() -> MarketScenario {
     agents.extend(roundabout_agents(20));
     MarketScenario {
         name: scenario_info(ScenarioName::SoundMoney100Pct).name,
+        scenario: ScenarioName::SoundMoney100Pct,
         seed: 22,
         periods: 32,
         agents,
@@ -574,14 +582,18 @@ fn roundabout_agents(offset: u32) -> Vec<Agent> {
             vec![Role::Trader],
             Gold(2),
         ),
+        // Patient saver-capitalist: holds capital, so its lending-only
+        // present_value exceeds the project cost and it SELF-FUNDS the roundabout
+        // project. It does not borrow to fund (that honest story needs the
+        // bundle-appraisal milestone — see concerns.md Concern 1). Its `Now` wants
+        // are covered by its gold, so it posts no borrow orders.
         m2_agent(
             offset + 1,
-            Gold(1),
+            Gold(10),
             stock(0, 0, 0),
             scale(&[
-                (WantKind::Good(GOLD), Horizon::Now, 12),
-                (WantKind::Good(GOLD), Horizon::Later(4), 8),
-                (WantKind::Good(GOLD), Horizon::Next, 30),
+                (WantKind::Good(GOLD), Horizon::Now, 2),
+                (WantKind::Good(GOLD), Horizon::Later(4), 20),
             ]),
             0,
             vec![Role::Capitalist],
@@ -623,31 +635,57 @@ fn roundabout_agents(offset: u32) -> Vec<Agent> {
             vec![Role::Household],
             Gold(2),
         ),
+        roundabout_consumer(offset + 5),
+        roundabout_consumer(offset + 6),
+        // Separate, non-capitalist borrower: cash-poor and impatient (more
+        // present-gold wants than it can cover), so it borrows present gold via
+        // commodity credit and settles later from its own holdings (no default).
+        // This is where roundabout-capital's loan trades come from — never the
+        // capitalist funding its project.
         m2_agent(
-            offset + 5,
-            Gold(40),
+            offset + 7,
+            Gold(9),
             stock(0, 0, 0),
             scale(&[
-                (WantKind::Good(FOOD), Horizon::Next, 20),
-                (WantKind::Good(GOLD), Horizon::Later(4), 15),
+                (WantKind::Good(GOLD), Horizon::Now, 10),
+                (WantKind::Good(GOLD), Horizon::Later(4), 3),
             ]),
             0,
             vec![Role::Household],
             Gold(2),
         ),
+        roundabout_consumer(offset + 8),
+        roundabout_consumer(offset + 9),
+        roundabout_consumer(offset + 10),
+        roundabout_consumer(offset + 11),
+        roundabout_consumer(offset + 12),
+        roundabout_consumer(offset + 13),
+        roundabout_consumer(offset + 14),
         m2_agent(
-            offset + 6,
-            Gold(40),
+            offset + 15,
+            Gold::ZERO,
             stock(0, 0, 0),
             scale(&[
-                (WantKind::Good(FOOD), Horizon::Next, 20),
-                (WantKind::Good(GOLD), Horizon::Later(4), 15),
+                (WantKind::Good(GOLD), Horizon::Now, 3),
+                (WantKind::Leisure, Horizon::Now, 1),
             ]),
-            0,
+            1,
             vec![Role::Household],
             Gold(2),
         ),
     ]
+}
+
+fn roundabout_consumer(id: u32) -> Agent {
+    m2_agent(
+        id,
+        Gold(1),
+        stock(0, 0, 0),
+        scale(&[(WantKind::Good(FOOD), Horizon::Next, 1)]),
+        0,
+        vec![Role::Household],
+        Gold(1),
+    )
 }
 
 fn scale(entries: &[(WantKind, Horizon, usize)]) -> Vec<Want> {

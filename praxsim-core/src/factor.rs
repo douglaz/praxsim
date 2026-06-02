@@ -820,7 +820,14 @@ mod tests {
     #[test]
     fn labor_book_matches_at_resting_wage() {
         let line = build_fish_trap_line();
-        let project = start_project(AgentId(1), &line, M2ProjectId(1), Tick(0), Gold(9));
+        let project = start_project(
+            AgentId(1),
+            &line,
+            M2ProjectId(1),
+            Tick(0),
+            Gold(9),
+            Gold::ZERO,
+        );
         let mut projects = vec![project];
         let mut agents = vec![
             agent(
@@ -879,7 +886,14 @@ mod tests {
     #[test]
     fn labor_book_rejects_stale_hire_project() {
         let line = build_fish_trap_line();
-        let mut project = start_project(AgentId(1), &line, M2ProjectId(1), Tick(0), Gold(9));
+        let mut project = start_project(
+            AgentId(1),
+            &line,
+            M2ProjectId(1),
+            Tick(0),
+            Gold(9),
+            Gold::ZERO,
+        );
         project.state = M2ProjectState::Abandoned;
         let mut projects = vec![project];
         let mut agents = vec![
@@ -940,7 +954,14 @@ mod tests {
     #[test]
     fn labor_trade_advances_project_by_filled_qty() {
         let line = build_fish_trap_line();
-        let project = start_project(AgentId(1), &line, M2ProjectId(1), Tick(0), Gold(9));
+        let project = start_project(
+            AgentId(1),
+            &line,
+            M2ProjectId(1),
+            Tick(0),
+            Gold(9),
+            Gold::ZERO,
+        );
         let mut projects = vec![project];
         let mut agents = vec![
             agent(
