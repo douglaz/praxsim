@@ -1,0 +1,191 @@
+//! Read-only M2 measurements.
+
+use crate::agent::AgentId;
+use crate::agio::AgioSchedule;
+use crate::capital::{M2Project, M2ProjectState, ProjectOutputLot};
+use crate::good::Gold;
+use crate::project::Tick;
+use crate::timemarket::{DebtId, LoanOrder, LoanSide, LoanTrade};
+
+pub fn agio_bps_per_tick(present: Gold, future: Gold, horizon: u8) -> Option<i64> {
+    if present == Gold::ZERO || future < present || horizon == 0 {
+        return None;
+    }
+    let premium = i128::from(future.0.saturating_sub(present.0));
+    let denom = i128::from(present.0).checked_mul(i128::from(horizon))?;
+    let bps = premium.checked_mul(10_000)?.checked_div(denom)?;
+    i64::try_from(bps).ok()
+}
+
+pub fn weighted_loan_bps(trades: &[LoanTrade]) -> Option<i64> {
+    let mut weighted = 0i128;
+    let mut weight = 0i128;
+    for trade in trades {
+        let bps = i128::from(agio_bps_per_tick(
+            trade.present,
+            trade.future_due,
+            trade.horizon,
+        )?);
+        let present = i128::from(trade.present.0);
+        weighted = weighted.checked_add(bps.checked_mul(present)?)?;
+        weight = weight.checked_add(present)?;
+    }
+    if weight == 0 {
+        None
+    } else {
+        i64::try_from(weighted / weight).ok()
+    }
+}
+
+pub fn proxy_trades_from_schedules(
+    tick: u64,
+    schedules: &[(AgentId, AgioSchedule)],
+) -> Vec<LoanTrade> {
+    let mut lends = Vec::new();
+    let mut borrows = Vec::new();
+    let mut seq = 0u64;
+    for (agent, schedule) in schedules {
+        for horizon in [1u8, 2, 4] {
+            if let Some(future_limit) = schedule.min_future_due_for_lending(Gold(1), horizon) {
+                seq += 1;
+                lends.push(LoanOrder {
+                    agent: *agent,
+                    side: LoanSide::Lend,
+                    present: Gold(1),
+                    future_limit,
+                    horizon,
+                    seq,
+                    expires_tick: tick.saturating_add(3),
+                });
+            }
+            if let Some(future_limit) = schedule.max_future_due_for_borrowing(Gold(1), horizon) {
+                seq += 1;
+                borrows.push(LoanOrder {
+                    agent: *agent,
+                    side: LoanSide::Borrow,
+                    present: Gold(1),
+                    future_limit,
+                    horizon,
+                    seq,
+                    expires_tick: tick.saturating_add(3),
+                });
+            }
+        }
+    }
+
+    lends.sort_by_key(|order| (order.future_limit, order.seq));
+    borrows.sort_by_key(|order| (std::cmp::Reverse(order.future_limit), order.seq));
+    let mut trades = Vec::new();
+    let mut used_lends = vec![false; lends.len()];
+    let mut used_borrows = vec![false; borrows.len()];
+    loop {
+        let mut matched = None;
+        for (borrow_index, borrow) in borrows.iter().enumerate() {
+            if used_borrows[borrow_index] {
+                continue;
+            }
+            for (lend_index, lend) in lends.iter().enumerate() {
+                if used_lends[lend_index]
+                    || lend.agent == borrow.agent
+                    || lend.present != borrow.present
+                    || lend.horizon != borrow.horizon
+                    || borrow.future_limit < lend.future_limit
+                {
+                    continue;
+                }
+                matched = Some((lend_index, borrow_index, lend.future_limit));
+                break;
+            }
+            if matched.is_some() {
+                break;
+            }
+        }
+        let Some((lend_index, borrow_index, future_due)) = matched else {
+            break;
+        };
+        used_lends[lend_index] = true;
+        used_borrows[borrow_index] = true;
+        trades.push(LoanTrade {
+            tick,
+            lender: lends[lend_index].agent,
+            borrower: borrows[borrow_index].agent,
+            present: lends[lend_index].present,
+            future_due,
+            horizon: lends[lend_index].horizon,
+            debt: DebtId(0),
+        });
+    }
+    trades
+}
+
+pub fn structure_length_ticks_x100(projects: &[M2Project], tick: Tick) -> u64 {
+    let mut weighted = 0u128;
+    let mut total_weight = 0u128;
+    for project in projects {
+        if !matches!(
+            project.state,
+            M2ProjectState::Forming | M2ProjectState::Waiting
+        ) {
+            continue;
+        }
+        let remaining = project.maturity.0.saturating_sub(tick.0);
+        let weight =
+            u128::from(project.advanced_gold.0).saturating_add(u128::from(project.labor_advanced));
+        if weight == 0 {
+            continue;
+        }
+        weighted = weighted.saturating_add(u128::from(remaining).saturating_mul(weight));
+        total_weight = total_weight.saturating_add(weight);
+    }
+    weighted
+        .saturating_mul(100)
+        .checked_div(total_weight)
+        .and_then(|value| u64::try_from(value).ok())
+        .unwrap_or(0)
+}
+
+pub fn cumulative_project_revenue(lots: &[ProjectOutputLot]) -> Gold {
+    lots.iter()
+        .fold(Gold::ZERO, |total, lot| total.saturating_add(lot.proceeds))
+}
+
+pub fn cumulative_project_profit(projects: &[M2Project], lots: &[ProjectOutputLot]) -> i64 {
+    let mut profit = 0i128;
+    for project in projects {
+        if project.state != M2ProjectState::Sold {
+            continue;
+        }
+        let revenue = lots
+            .iter()
+            .filter(|lot| lot.project == project.id)
+            .fold(Gold::ZERO, |total, lot| total.saturating_add(lot.proceeds));
+        profit += i128::from(revenue.0);
+        profit -= i128::from(project.advanced_gold.0);
+    }
+    i64::try_from(profit).unwrap_or_else(|_| {
+        if profit.is_negative() {
+            i64::MIN
+        } else {
+            i64::MAX
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::structure_length_ticks_x100;
+    use crate::agent::AgentId;
+    use crate::capital::{build_fish_trap_line, start_project, M2ProjectId};
+    use crate::good::Gold;
+    use crate::project::Tick;
+
+    #[test]
+    fn structure_length_is_derived_from_projects() {
+        let line = build_fish_trap_line();
+        let mut project = start_project(AgentId(1), &line, M2ProjectId(1), Tick(0), Gold(9));
+        project.advanced_gold = Gold(3);
+        project.labor_advanced = 1;
+
+        assert_eq!(structure_length_ticks_x100(&[project], Tick(1)), 300);
+    }
+}

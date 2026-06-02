@@ -40,3 +40,31 @@ pub struct MarketRecord {
     pub good_volumes: Vec<(GoodId, u32)>,
     pub last_prices: Vec<(GoodId, Gold)>,
 }
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct M2Record {
+    pub tick: u64,
+    pub total_gold: Gold,
+    pub spot_trades: u32,
+    pub labor_trades: u32,
+    pub loan_trades: u32,
+    pub debts_open: u32,
+    pub debts_settled: u32,
+    pub debts_defaulted: u32,
+    pub active_projects: u32,
+    pub waiting_projects: u32,
+    pub mature_projects: u32,
+    pub sold_projects: u32,
+    pub abandoned_projects: u32,
+    pub labor_advanced: u32,
+    pub wages_paid: Gold,
+    pub project_revenue: Gold,
+    pub project_profit: i64,
+    pub capital_labor_consumed: u32,
+    pub capital_goods_consumed: u32,
+    pub capital_gold_loss: Gold,
+    pub market_rate_bps: Option<i64>,
+    pub natural_rate_proxy_bps: Option<i64>,
+    pub rate_gap_bps: Option<i64>,
+    pub structure_length_ticks_x100: u64,
+}

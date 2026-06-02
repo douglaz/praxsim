@@ -1,8 +1,10 @@
 //! Output rendering for records.
 
+use crate::factor::LaborTrade;
 use crate::good::{good_name, Gold};
 use crate::market::Trade;
-use crate::record::{MarketRecord, Record};
+use crate::record::{M2Record, MarketRecord, Record};
+use crate::timemarket::LoanTrade;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputFormat {
@@ -44,6 +46,13 @@ pub fn render_market(records: &[MarketRecord], format: OutputFormat) -> String {
     }
 }
 
+pub fn render_m2(records: &[M2Record], format: OutputFormat) -> String {
+    match format {
+        OutputFormat::Table => render_m2_table(records),
+        OutputFormat::Csv => render_m2_csv(records),
+    }
+}
+
 pub fn render_tape(trades: &[Trade]) -> String {
     let mut out = String::new();
     out.push_str("tick,good,buyer,seller,price,qty\n");
@@ -56,6 +65,36 @@ pub fn render_tape(trades: &[Trade]) -> String {
             trade.seller.0,
             trade.price.0,
             trade.qty
+        ));
+    }
+    out
+}
+
+pub fn render_loan_tape(trades: &[LoanTrade]) -> String {
+    let mut out = String::new();
+    out.push_str("tick,lender,borrower,present,future_due,horizon,debt\n");
+    for trade in trades {
+        out.push_str(&format!(
+            "{},{},{},{},{},{},{}\n",
+            trade.tick,
+            trade.lender.0,
+            trade.borrower.0,
+            trade.present.0,
+            trade.future_due.0,
+            trade.horizon,
+            trade.debt.0
+        ));
+    }
+    out
+}
+
+pub fn render_labor_tape(trades: &[LaborTrade]) -> String {
+    let mut out = String::new();
+    out.push_str("tick,employer,worker,wage,qty,project\n");
+    for trade in trades {
+        out.push_str(&format!(
+            "{},{},{},{},{},{}\n",
+            trade.tick, trade.employer.0, trade.worker.0, trade.wage.0, trade.qty, trade.project.0
         ));
     }
     out
@@ -226,6 +265,133 @@ fn gold_or_dash(gold: Option<Gold>) -> String {
 
 fn csv_gold(gold: Option<Gold>) -> String {
     gold.map(|gold| gold.0.to_string()).unwrap_or_default()
+}
+
+const M2_TABLE_COLUMNS: [(&str, usize); 24] = [
+    ("tick", 4),
+    ("gold", 4),
+    ("spot", 4),
+    ("labor", 5),
+    ("loans", 5),
+    ("open", 4),
+    ("settled", 7),
+    ("default", 7),
+    ("active", 6),
+    ("waiting", 7),
+    ("mature", 6),
+    ("sold", 4),
+    ("drop", 4),
+    ("labor_adv", 9),
+    ("wages", 5),
+    ("revenue", 7),
+    ("profit", 6),
+    ("lost_labor", 10),
+    ("lost_goods", 10),
+    ("gold_loss", 9),
+    ("mkt_bps", 7),
+    ("nat_bps", 7),
+    ("gap_bps", 7),
+    ("len_x100", 8),
+];
+
+fn render_m2_table(records: &[M2Record]) -> String {
+    let mut out = String::new();
+    push_m2_table_row(
+        &mut out,
+        &M2_TABLE_COLUMNS
+            .iter()
+            .map(|(label, _)| (*label).to_string())
+            .collect::<Vec<_>>(),
+    );
+    for record in records {
+        push_m2_table_row(&mut out, &m2_table_record_values(record));
+    }
+    out
+}
+
+fn push_m2_table_row(out: &mut String, values: &[String]) {
+    for (index, ((label, min_width), value)) in M2_TABLE_COLUMNS.iter().zip(values).enumerate() {
+        if index > 0 {
+            out.push(' ');
+        }
+        let width = (*min_width).max(label.len());
+        out.push_str(&format!("{value:>width$}"));
+    }
+    out.push('\n');
+}
+
+fn m2_table_record_values(record: &M2Record) -> Vec<String> {
+    vec![
+        record.tick.to_string(),
+        record.total_gold.0.to_string(),
+        record.spot_trades.to_string(),
+        record.labor_trades.to_string(),
+        record.loan_trades.to_string(),
+        record.debts_open.to_string(),
+        record.debts_settled.to_string(),
+        record.debts_defaulted.to_string(),
+        record.active_projects.to_string(),
+        record.waiting_projects.to_string(),
+        record.mature_projects.to_string(),
+        record.sold_projects.to_string(),
+        record.abandoned_projects.to_string(),
+        record.labor_advanced.to_string(),
+        record.wages_paid.0.to_string(),
+        record.project_revenue.0.to_string(),
+        record.project_profit.to_string(),
+        record.capital_labor_consumed.to_string(),
+        record.capital_goods_consumed.to_string(),
+        record.capital_gold_loss.0.to_string(),
+        i64_or_dash(record.market_rate_bps),
+        i64_or_dash(record.natural_rate_proxy_bps),
+        i64_or_dash(record.rate_gap_bps),
+        record.structure_length_ticks_x100.to_string(),
+    ]
+}
+
+fn render_m2_csv(records: &[M2Record]) -> String {
+    let mut out = String::new();
+    out.push_str("tick,total_gold,spot_trades,labor_trades,loan_trades,debts_open,debts_settled,debts_defaulted,active_projects,waiting_projects,mature_projects,sold_projects,abandoned_projects,labor_advanced,wages_paid,project_revenue,project_profit,capital_labor_consumed,capital_goods_consumed,capital_gold_loss,market_rate_bps,natural_rate_proxy_bps,rate_gap_bps,structure_length_ticks_x100\n");
+    for record in records {
+        out.push_str(&format!(
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+            record.tick,
+            record.total_gold.0,
+            record.spot_trades,
+            record.labor_trades,
+            record.loan_trades,
+            record.debts_open,
+            record.debts_settled,
+            record.debts_defaulted,
+            record.active_projects,
+            record.waiting_projects,
+            record.mature_projects,
+            record.sold_projects,
+            record.abandoned_projects,
+            record.labor_advanced,
+            record.wages_paid.0,
+            record.project_revenue.0,
+            record.project_profit,
+            record.capital_labor_consumed,
+            record.capital_goods_consumed,
+            record.capital_gold_loss.0,
+            csv_i64(record.market_rate_bps),
+            csv_i64(record.natural_rate_proxy_bps),
+            csv_i64(record.rate_gap_bps),
+            record.structure_length_ticks_x100,
+        ));
+    }
+    out
+}
+
+fn i64_or_dash(value: Option<i64>) -> String {
+    value
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "-".to_string())
+}
+
+fn csv_i64(value: Option<i64>) -> String {
+    value.map(|value| value.to_string()).unwrap_or_default()
 }
 
 #[cfg(test)]

@@ -2,7 +2,10 @@ use std::env;
 use std::fs;
 use std::process;
 
-use praxsim_core::report::{render, render_market, render_tape, OutputFormat};
+use praxsim_core::report::{
+    render, render_labor_tape, render_loan_tape, render_m2, render_market, render_tape,
+    OutputFormat,
+};
 use praxsim_core::scenario::{
     builtin_market_scenario, builtin_scenario, scenario_infos, ScenarioKind, ScenarioName,
 };
@@ -51,6 +54,9 @@ fn run_scenario(args: &[String]) -> Result<(), String> {
     let mut format = OutputFormat::Table;
     let mut output_file = None;
     let mut tape = false;
+    let mut loan_tape = false;
+    let mut labor_tape = false;
+    let mut spot_tape = false;
     let mut periods = None;
     let mut seed = None;
 
@@ -92,14 +98,36 @@ fn run_scenario(args: &[String]) -> Result<(), String> {
                 tape = true;
                 i += 1;
             }
+            "--loan-tape" => {
+                loan_tape = true;
+                i += 1;
+            }
+            "--labor-tape" => {
+                labor_tape = true;
+                i += 1;
+            }
+            "--spot-tape" => {
+                spot_tape = true;
+                i += 1;
+            }
             flag => return Err(format!("unknown flag '{flag}'")),
         }
+    }
+    let m2_tape_flags = [loan_tape, labor_tape, spot_tape]
+        .into_iter()
+        .filter(|enabled| *enabled)
+        .count();
+    if m2_tape_flags > 1 {
+        return Err("M2 tape flags are mutually exclusive".to_string());
     }
 
     let rendered = match scenario_name.kind() {
         ScenarioKind::AutarkyM0 => {
             if tape {
                 return Err("--tape is only available for M1 market scenarios".to_string());
+            }
+            if loan_tape || labor_tape || spot_tape {
+                return Err("M2 tapes are only available for M2 market scenarios".to_string());
             }
             let mut scenario = builtin_scenario(scenario_name);
             if let Some(periods) = periods {
@@ -114,6 +142,9 @@ fn run_scenario(args: &[String]) -> Result<(), String> {
             render(&world.records, format)
         }
         ScenarioKind::MarketM1 => {
+            if loan_tape || labor_tape || spot_tape {
+                return Err("M2 tapes are only available for M2 market scenarios".to_string());
+            }
             let mut scenario = builtin_market_scenario(scenario_name);
             if let Some(periods) = periods {
                 scenario.periods = periods;
@@ -128,6 +159,30 @@ fn run_scenario(args: &[String]) -> Result<(), String> {
                 render_tape(&society.trades)
             } else {
                 render_market(&society.records, format)
+            }
+        }
+        ScenarioKind::MarketM2 => {
+            if tape {
+                return Err("--tape is only available for M1 market scenarios".to_string());
+            }
+            let mut scenario = builtin_market_scenario(scenario_name);
+            if let Some(periods) = periods {
+                scenario.periods = periods;
+            }
+            if let Some(seed) = seed {
+                scenario.seed = seed;
+            }
+            let periods = scenario.periods;
+            let mut society = Society::from_scenario(scenario);
+            society.run(periods);
+            if loan_tape {
+                render_loan_tape(&society.loan_trades)
+            } else if labor_tape {
+                render_labor_tape(&society.labor_trades)
+            } else if spot_tape {
+                render_tape(&society.trades)
+            } else {
+                render_m2(&society.m2_records, format)
             }
         }
     };
@@ -161,7 +216,7 @@ fn help_text() -> String {
         "prax commands:",
         "  prax help",
         "  prax scenarios",
-        "  prax run <scenario> [-p PERIODS] [-s SEED] [-f table|csv] [--tape] [-o FILE]",
+        "  prax run <scenario> [-p PERIODS] [-s SEED] [-f table|csv] [--tape] [--loan-tape] [--labor-tape] [--spot-tape] [-o FILE]",
         "  note: built-ins do not draw random numbers; -s is accepted for seed plumbing.",
         "",
         "examples:",
@@ -169,6 +224,7 @@ fn help_text() -> String {
         "  prax run crusoe-capital -f table",
         "  prax run crusoe-abandon -f csv",
         "  prax run market-price-discovery --tape",
+        "  prax run sound-money-100pct --loan-tape",
         "",
     ]
     .join("\n")
@@ -264,6 +320,19 @@ mod tests {
         assert_eq!(
             take_value(&values, 0, "-o", true).map(String::as_str),
             Ok("-name.csv")
+        );
+    }
+
+    #[test]
+    fn run_rejects_multiple_m2_tapes() {
+        assert_eq!(
+            run_cli(args(&[
+                "run",
+                "sound-money-100pct",
+                "--loan-tape",
+                "--labor-tape",
+            ])),
+            Err("M2 tape flags are mutually exclusive".to_string())
         );
     }
 }

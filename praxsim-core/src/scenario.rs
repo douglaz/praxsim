@@ -17,12 +17,16 @@ pub enum ScenarioName {
     MarketBarterishGold,
     MarketPriceDiscovery,
     MarketNoMutualBenefit,
+    TimeMarketBasic,
+    RoundaboutCapital,
+    SoundMoney100Pct,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScenarioKind {
     AutarkyM0,
     MarketM1,
+    MarketM2,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +66,21 @@ pub const BUILTIN_SCENARIOS: &[ScenarioInfo] = &[
         name: "market-no-mutual-benefit",
         scenario: ScenarioName::MarketNoMutualBenefit,
         description: "no trade without compatible marginal wants",
+    },
+    ScenarioInfo {
+        name: "time-market-basic",
+        scenario: ScenarioName::TimeMarketBasic,
+        description: "present gold for future gold and later settlement",
+    },
+    ScenarioInfo {
+        name: "roundabout-capital",
+        scenario: ScenarioName::RoundaboutCapital,
+        description: "borrowed gold funds labor advances into timed output",
+    },
+    ScenarioInfo {
+        name: "sound-money-100pct",
+        scenario: ScenarioName::SoundMoney100Pct,
+        description: "commodity-credit control scenario with no money-stock drift",
     },
 ];
 
@@ -115,6 +134,9 @@ impl ScenarioName {
             ScenarioName::MarketBarterishGold
             | ScenarioName::MarketPriceDiscovery
             | ScenarioName::MarketNoMutualBenefit => ScenarioKind::MarketM1,
+            ScenarioName::TimeMarketBasic
+            | ScenarioName::RoundaboutCapital
+            | ScenarioName::SoundMoney100Pct => ScenarioKind::MarketM2,
         }
     }
 }
@@ -138,7 +160,10 @@ pub fn builtin_scenario(name: ScenarioName) -> Scenario {
         ScenarioName::CrusoeAbandon => crusoe_abandon(),
         ScenarioName::MarketBarterishGold
         | ScenarioName::MarketPriceDiscovery
-        | ScenarioName::MarketNoMutualBenefit => {
+        | ScenarioName::MarketNoMutualBenefit
+        | ScenarioName::TimeMarketBasic
+        | ScenarioName::RoundaboutCapital
+        | ScenarioName::SoundMoney100Pct => {
             panic!("market scenarios use builtin_market_scenario")
         }
     }
@@ -149,6 +174,9 @@ pub fn builtin_market_scenario(name: ScenarioName) -> MarketScenario {
         ScenarioName::MarketBarterishGold => market_barterish_gold(),
         ScenarioName::MarketPriceDiscovery => market_price_discovery(),
         ScenarioName::MarketNoMutualBenefit => market_no_mutual_benefit(),
+        ScenarioName::TimeMarketBasic => time_market_basic(),
+        ScenarioName::RoundaboutCapital => roundabout_capital(),
+        ScenarioName::SoundMoney100Pct => sound_money_100pct(),
         ScenarioName::CrusoeSurvival
         | ScenarioName::CrusoeCapital
         | ScenarioName::CrusoeAbandon => {
@@ -469,6 +497,159 @@ fn market_no_mutual_benefit() -> MarketScenario {
     }
 }
 
+fn time_market_basic() -> MarketScenario {
+    MarketScenario {
+        name: scenario_info(ScenarioName::TimeMarketBasic).name,
+        seed: 20,
+        periods: 8,
+        agents: vec![
+            m2_agent(
+                1,
+                Gold(5),
+                stock(0, 0, 0),
+                scale(&[
+                    (WantKind::Good(GOLD), Horizon::Now, 4),
+                    (WantKind::Good(GOLD), Horizon::Later(4), 8),
+                ]),
+                0,
+                vec![Role::Trader],
+                Gold(1),
+            ),
+            m2_agent(
+                2,
+                Gold(4),
+                stock(0, 0, 0),
+                scale(&[
+                    (WantKind::Good(GOLD), Horizon::Now, 6),
+                    (WantKind::Good(GOLD), Horizon::Later(4), 3),
+                ]),
+                0,
+                vec![Role::Trader],
+                Gold(1),
+            ),
+        ],
+        recipes: Vec::new(),
+        events: Vec::new(),
+        money: DesignatedMoney { good: GOLD },
+    }
+}
+
+fn roundabout_capital() -> MarketScenario {
+    MarketScenario {
+        name: scenario_info(ScenarioName::RoundaboutCapital).name,
+        seed: 21,
+        periods: 16,
+        agents: roundabout_agents(1),
+        recipes: Vec::new(),
+        events: Vec::new(),
+        money: DesignatedMoney { good: GOLD },
+    }
+}
+
+fn sound_money_100pct() -> MarketScenario {
+    let mut agents = roundabout_agents(1);
+    agents.extend(roundabout_agents(20));
+    MarketScenario {
+        name: scenario_info(ScenarioName::SoundMoney100Pct).name,
+        seed: 22,
+        periods: 32,
+        agents,
+        recipes: Vec::new(),
+        events: Vec::new(),
+        money: DesignatedMoney { good: GOLD },
+    }
+}
+
+fn roundabout_agents(offset: u32) -> Vec<Agent> {
+    vec![
+        m2_agent(
+            offset,
+            Gold(30),
+            stock(0, 0, 0),
+            scale(&[
+                (WantKind::Good(GOLD), Horizon::Now, 10),
+                (WantKind::Good(GOLD), Horizon::Later(4), 36),
+            ]),
+            0,
+            vec![Role::Trader],
+            Gold(2),
+        ),
+        m2_agent(
+            offset + 1,
+            Gold(1),
+            stock(0, 0, 0),
+            scale(&[
+                (WantKind::Good(GOLD), Horizon::Now, 12),
+                (WantKind::Good(GOLD), Horizon::Later(4), 8),
+                (WantKind::Good(GOLD), Horizon::Next, 30),
+            ]),
+            0,
+            vec![Role::Capitalist],
+            Gold(2),
+        ),
+        m2_agent(
+            offset + 2,
+            Gold::ZERO,
+            stock(0, 0, 0),
+            scale(&[
+                (WantKind::Good(GOLD), Horizon::Now, 3),
+                (WantKind::Leisure, Horizon::Now, 1),
+            ]),
+            1,
+            vec![Role::Household],
+            Gold(2),
+        ),
+        m2_agent(
+            offset + 3,
+            Gold::ZERO,
+            stock(0, 0, 0),
+            scale(&[
+                (WantKind::Good(GOLD), Horizon::Now, 3),
+                (WantKind::Leisure, Horizon::Now, 1),
+            ]),
+            1,
+            vec![Role::Household],
+            Gold(2),
+        ),
+        m2_agent(
+            offset + 4,
+            Gold::ZERO,
+            stock(0, 0, 0),
+            scale(&[
+                (WantKind::Good(GOLD), Horizon::Now, 3),
+                (WantKind::Leisure, Horizon::Now, 1),
+            ]),
+            1,
+            vec![Role::Household],
+            Gold(2),
+        ),
+        m2_agent(
+            offset + 5,
+            Gold(40),
+            stock(0, 0, 0),
+            scale(&[
+                (WantKind::Good(FOOD), Horizon::Next, 20),
+                (WantKind::Good(GOLD), Horizon::Later(4), 15),
+            ]),
+            0,
+            vec![Role::Household],
+            Gold(2),
+        ),
+        m2_agent(
+            offset + 6,
+            Gold(40),
+            stock(0, 0, 0),
+            scale(&[
+                (WantKind::Good(FOOD), Horizon::Next, 20),
+                (WantKind::Good(GOLD), Horizon::Later(4), 15),
+            ]),
+            0,
+            vec![Role::Household],
+            Gold(2),
+        ),
+    ]
+}
+
 fn scale(entries: &[(WantKind, Horizon, usize)]) -> Vec<Want> {
     let mut scale = Vec::new();
     for (kind, horizon, n) in entries {
@@ -504,6 +685,37 @@ fn market_agent(
         labor_capacity: 0,
         hunger_deficit: 0,
         roles: vec![Role::Trader],
+        expect,
+    }
+}
+
+fn m2_agent(
+    id: u32,
+    gold: Gold,
+    stock: Stock,
+    scale: Vec<Want>,
+    labor_capacity: u32,
+    roles: Vec<Role>,
+    food_expected: Gold,
+) -> Agent {
+    let belief_slots = [GOLD, FOOD, WOOD, NET]
+        .into_iter()
+        .map(|good| good.0)
+        .max()
+        .map(|max| usize::from(max) + 1)
+        .unwrap_or(0);
+    let mut expect = vec![PriceBelief::new(Gold::ZERO, Gold(1)); belief_slots];
+    expect[usize::from(FOOD.0)] = PriceBelief::new(food_expected, Gold(1));
+    expect[usize::from(WOOD.0)] = PriceBelief::new(Gold(1), Gold(1));
+
+    Agent {
+        id: AgentId(id),
+        scale,
+        stock,
+        gold,
+        labor_capacity,
+        hunger_deficit: 0,
+        roles,
         expect,
     }
 }

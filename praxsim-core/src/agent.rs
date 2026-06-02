@@ -25,6 +25,7 @@ pub enum Role {
     Household,
     Producer,
     Trader,
+    Capitalist,
 }
 
 #[derive(Clone, Debug)]
