@@ -17,6 +17,11 @@ directory's `plan.md`; this repository is the executable kernel.
   gold for future gold loans, debt settlement by transfer of existing gold,
   ordinal agio schedules, labor hiring, timed capitalist projects, project sale
   proceeds, and read-only rate/structure metrics.
+- M2.5 adds ordinal project-bundle appraisal: a cash-poor entrepreneur borrows
+  real commodity credit to fund a roundabout project it values — appraised by an
+  ordinal borrow/build/sell/repay counterfactual, never a scalar present-value —
+  reserves that gold for the chosen project, sells real output, and settles the
+  project debt. Still sound commodity money (banks/fiat begin in M3).
 
 ## Commands
 
@@ -33,4 +38,6 @@ cargo run -p praxsim -- run sound-money-100pct -f table
 cargo run -p praxsim -- run sound-money-100pct --loan-tape
 cargo run -p praxsim -- run sound-money-100pct --labor-tape
 cargo run -p praxsim -- run sound-money-100pct --spot-tape
+cargo run -p praxsim -- run borrow-to-build -f table
+cargo run -p praxsim -- run borrow-to-build --loan-tape
 ```
