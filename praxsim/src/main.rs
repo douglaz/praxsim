@@ -3,7 +3,7 @@ use std::fs;
 use std::process;
 
 use praxsim_core::report::{
-    render, render_labor_tape, render_loan_tape, render_m2, render_market, render_tape,
+    render, render_labor_tape, render_loan_tape, render_m2, render_m3, render_market, render_tape,
     OutputFormat,
 };
 use praxsim_core::scenario::{
@@ -183,6 +183,30 @@ fn run_scenario(args: &[String]) -> Result<(), String> {
                 render_tape(&society.trades)
             } else {
                 render_m2(&society.m2_records, format)
+            }
+        }
+        ScenarioKind::MarketM3 => {
+            if tape {
+                return Err("--tape is only available for M1 market scenarios".to_string());
+            }
+            let mut scenario = builtin_market_scenario(scenario_name);
+            if let Some(periods) = periods {
+                scenario.periods = periods;
+            }
+            if let Some(seed) = seed {
+                scenario.seed = seed;
+            }
+            let periods = scenario.periods;
+            let mut society = Society::from_scenario(scenario);
+            society.run(periods);
+            if loan_tape {
+                render_loan_tape(&society.loan_trades)
+            } else if labor_tape {
+                render_labor_tape(&society.labor_trades)
+            } else if spot_tape {
+                render_tape(&society.trades)
+            } else {
+                render_m3(&society.m3_records, format)
             }
         }
     };

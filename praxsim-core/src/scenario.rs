@@ -3,7 +3,7 @@
 use crate::agent::{Agent, AgentId, Role, Want, WantKind};
 use crate::expect::PriceBelief;
 use crate::good::{Gold, Horizon, Stock, FOOD, GOLD, NET, WOOD};
-use crate::money::DesignatedMoney;
+use crate::money::{DesignatedMoney, Regime};
 use crate::project::{
     build_net_template, builtin_project_templates, builtin_recipes, Project, ProjectId,
     ProjectState, ProjectTemplate, Recipe, RecipeId, Tick,
@@ -21,6 +21,12 @@ pub enum ScenarioName {
     RoundaboutCapital,
     BorrowToBuild,
     SoundMoney100Pct,
+    CommodityCreditNeutral,
+    FractionalReserve,
+    SuspensionOfConvertibility,
+    FiatCreditExpansion,
+    FiatFiscalCantillon,
+    CantillonIsolation,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +34,7 @@ pub enum ScenarioKind {
     AutarkyM0,
     MarketM1,
     MarketM2,
+    MarketM3,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +96,36 @@ pub const BUILTIN_SCENARIOS: &[ScenarioInfo] = &[
         scenario: ScenarioName::SoundMoney100Pct,
         description: "commodity-credit control scenario with no money-stock drift",
     },
+    ScenarioInfo {
+        name: "commodity-credit-neutral",
+        scenario: ScenarioName::CommodityCreditNeutral,
+        description: "M3 placeholder: commodity-credit control with public specie only",
+    },
+    ScenarioInfo {
+        name: "fractional-reserve",
+        scenario: ScenarioName::FractionalReserve,
+        description: "M3 placeholder: public specie only; banks added in a later phase",
+    },
+    ScenarioInfo {
+        name: "suspension-of-convertibility",
+        scenario: ScenarioName::SuspensionOfConvertibility,
+        description: "M3 placeholder: public specie only; suspension added in a later phase",
+    },
+    ScenarioInfo {
+        name: "fiat-credit-expansion",
+        scenario: ScenarioName::FiatCreditExpansion,
+        description: "M3 placeholder: public specie only; fiat credit added in a later phase",
+    },
+    ScenarioInfo {
+        name: "fiat-fiscal-cantillon",
+        scenario: ScenarioName::FiatFiscalCantillon,
+        description: "M3 placeholder: public specie only; fiscal fiat added in a later phase",
+    },
+    ScenarioInfo {
+        name: "cantillon-isolation",
+        scenario: ScenarioName::CantillonIsolation,
+        description: "M3 placeholder: public specie only; routing added in a later phase",
+    },
 ];
 
 #[derive(Clone, Debug)]
@@ -146,6 +183,33 @@ impl ScenarioName {
             | ScenarioName::RoundaboutCapital
             | ScenarioName::BorrowToBuild
             | ScenarioName::SoundMoney100Pct => ScenarioKind::MarketM2,
+            ScenarioName::CommodityCreditNeutral
+            | ScenarioName::FractionalReserve
+            | ScenarioName::SuspensionOfConvertibility
+            | ScenarioName::FiatCreditExpansion
+            | ScenarioName::FiatFiscalCantillon
+            | ScenarioName::CantillonIsolation => ScenarioKind::MarketM3,
+        }
+    }
+
+    pub fn regime(self) -> Regime {
+        match self {
+            ScenarioName::FractionalReserve => Regime::FractionalConvertible,
+            ScenarioName::SuspensionOfConvertibility => Regime::SuspendedConvertibility,
+            ScenarioName::FiatCreditExpansion
+            | ScenarioName::FiatFiscalCantillon
+            | ScenarioName::CantillonIsolation => Regime::Fiat,
+            ScenarioName::CrusoeSurvival
+            | ScenarioName::CrusoeCapital
+            | ScenarioName::CrusoeAbandon
+            | ScenarioName::MarketBarterishGold
+            | ScenarioName::MarketPriceDiscovery
+            | ScenarioName::MarketNoMutualBenefit
+            | ScenarioName::TimeMarketBasic
+            | ScenarioName::RoundaboutCapital
+            | ScenarioName::BorrowToBuild
+            | ScenarioName::SoundMoney100Pct
+            | ScenarioName::CommodityCreditNeutral => Regime::SoundGold,
         }
     }
 }
@@ -173,7 +237,13 @@ pub fn builtin_scenario(name: ScenarioName) -> Scenario {
         | ScenarioName::TimeMarketBasic
         | ScenarioName::RoundaboutCapital
         | ScenarioName::BorrowToBuild
-        | ScenarioName::SoundMoney100Pct => {
+        | ScenarioName::SoundMoney100Pct
+        | ScenarioName::CommodityCreditNeutral
+        | ScenarioName::FractionalReserve
+        | ScenarioName::SuspensionOfConvertibility
+        | ScenarioName::FiatCreditExpansion
+        | ScenarioName::FiatFiscalCantillon
+        | ScenarioName::CantillonIsolation => {
             panic!("market scenarios use builtin_market_scenario")
         }
     }
@@ -188,6 +258,12 @@ pub fn builtin_market_scenario(name: ScenarioName) -> MarketScenario {
         ScenarioName::RoundaboutCapital => roundabout_capital(),
         ScenarioName::BorrowToBuild => borrow_to_build(),
         ScenarioName::SoundMoney100Pct => sound_money_100pct(),
+        ScenarioName::CommodityCreditNeutral
+        | ScenarioName::FractionalReserve
+        | ScenarioName::SuspensionOfConvertibility
+        | ScenarioName::FiatCreditExpansion
+        | ScenarioName::FiatFiscalCantillon
+        | ScenarioName::CantillonIsolation => m3_placeholder(name),
         ScenarioName::CrusoeSurvival
         | ScenarioName::CrusoeCapital
         | ScenarioName::CrusoeAbandon => {
@@ -638,6 +714,13 @@ fn sound_money_100pct() -> MarketScenario {
         events: Vec::new(),
         money: DesignatedMoney { good: GOLD },
     }
+}
+
+fn m3_placeholder(name: ScenarioName) -> MarketScenario {
+    let mut scenario = sound_money_100pct();
+    scenario.name = scenario_info(name).name;
+    scenario.scenario = name;
+    scenario
 }
 
 fn roundabout_agents(offset: u32) -> Vec<Agent> {

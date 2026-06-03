@@ -1,4 +1,4 @@
-//! Designated commodity money for M1.
+//! Designated commodity money and monetary-regime markers.
 
 use crate::good::GoodId;
 
@@ -19,4 +19,20 @@ impl MoneyRegime for DesignatedMoney {
     fn money_good(&self) -> GoodId {
         self.good
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Regime {
+    #[default]
+    SoundGold,
+    FractionalConvertible,
+    SuspendedConvertibility,
+    Fiat,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReserveRatioBps(pub u16);
+
+impl ReserveRatioBps {
+    pub const FULL: Self = Self(10_000);
 }

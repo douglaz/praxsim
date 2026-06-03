@@ -16,15 +16,16 @@ use crate::factor::{
     FactorSide, LaborBook, LaborMarketView, LaborOrder, LaborReservations, LaborTrade,
 };
 use crate::good::{Gold, GoodId, Stock, FOOD, NET, WOOD};
+use crate::ledger::MoneySystem;
 use crate::market::{Order, OrderBook, OrderSide, Reservations, Trade};
 use crate::metrics::{
     cumulative_project_profit, proxy_trades_from_schedules, structure_length_ticks_x100,
     weighted_loan_bps,
 };
-use crate::money::{DesignatedMoney, MoneyRegime};
+use crate::money::{DesignatedMoney, MoneyRegime, Regime};
 use crate::project::{Recipe, RecipeId, Tick};
 use crate::purpose::{DebtPurpose, LoanPurpose, ProjectPlanId};
-use crate::record::{M2Record, MarketRecord};
+use crate::record::{M2Record, M3Record, MarketRecord};
 use crate::rng::Rng;
 use crate::scenario::{Event, EventKind, MarketScenario, ScenarioKind};
 use crate::sim::{direct_recipe_candidates, execute_direct_recipe_for_agent, DirectRecipeAction};
@@ -99,6 +100,7 @@ pub struct Society {
     pub books: Vec<OrderBook>,
     pub records: Vec<MarketRecord>,
     pub m2_records: Vec<M2Record>,
+    pub m3_records: Vec<M3Record>,
     pub trades: Vec<Trade>,
     pub loan_trades: Vec<LoanTrade>,
     pub labor_trades: Vec<LaborTrade>,
@@ -118,6 +120,7 @@ pub struct Society {
     pub labor_reservations: LaborReservations,
     pub loan_book: LoanOrderBook,
     pub labor_book: LaborBook,
+    pub money_system: Option<MoneySystem>,
     money: DesignatedMoney,
     market_goods: Vec<GoodId>,
     max_good_id: u16,
@@ -125,6 +128,8 @@ pub struct Society {
     agent_order: Vec<usize>,
     agent_index: Vec<(AgentId, usize)>,
     m2_enabled: bool,
+    m3_enabled: bool,
+    regime: Regime,
     project_lines: Vec<ProjectLine>,
     project_revenue: Gold,
     tick_labor_used: Vec<(AgentId, u32)>,
@@ -139,8 +144,15 @@ impl Society {
         let market_goods = market_goods_for(&scenario);
         let max_good_id = max_good_id(&market_goods, scenario.money.money_good());
         let books = market_goods.iter().copied().map(OrderBook::new).collect();
-        let m2_enabled = scenario.scenario.kind() == ScenarioKind::MarketM2;
+        let scenario_kind = scenario.scenario.kind();
+        let regime = scenario.scenario.regime();
+        let m2_enabled = matches!(
+            scenario_kind,
+            ScenarioKind::MarketM2 | ScenarioKind::MarketM3
+        );
+        let m3_enabled = scenario_kind == ScenarioKind::MarketM3;
         let agents = scenario.agents;
+        let money_system = m3_enabled.then(|| MoneySystem::from_agents(&agents));
         let reservations = Reservations::new(&agents, max_good_id);
         let agent_order = agent_order_for(&agents);
         let agent_index = agent_index_for(&agents);
@@ -151,6 +163,7 @@ impl Society {
             books,
             records: Vec::new(),
             m2_records: Vec::new(),
+            m3_records: Vec::new(),
             trades: Vec::new(),
             loan_trades: Vec::new(),
             labor_trades: Vec::new(),
@@ -169,6 +182,7 @@ impl Society {
             labor_reservations: LaborReservations::new(),
             loan_book: LoanOrderBook::new(),
             labor_book: LaborBook::new(),
+            money_system,
             money: scenario.money,
             market_goods,
             max_good_id,
@@ -176,6 +190,8 @@ impl Society {
             agent_order,
             agent_index,
             m2_enabled,
+            m3_enabled,
+            regime,
             project_lines: project_lines_for_scenario(scenario.scenario),
             project_revenue: Gold::ZERO,
             tick_labor_used: Vec::new(),
@@ -193,6 +209,10 @@ impl Society {
     }
 
     pub fn step(&mut self) {
+        if self.m3_enabled {
+            self.step_m3();
+            return;
+        }
         if self.m2_enabled {
             self.step_m2();
             return;
@@ -240,6 +260,26 @@ impl Society {
     }
 
     fn step_m2(&mut self) {
+        let record = self.run_m2_tick();
+        self.m2_records.push(record);
+        debug_assert!(self.project_funding_invariants_hold());
+        self.tick.0 += 1;
+    }
+
+    fn step_m3(&mut self) {
+        let m2 = self.run_m2_tick();
+        self.refresh_m3_money_system();
+        let record = self.build_m3_record(m2);
+        self.m3_records.push(record);
+        debug_assert!(self.project_funding_invariants_hold());
+        assert!(
+            self.money_ledgers_reconcile(),
+            "M3 money ledgers must reconcile every tick"
+        );
+        self.tick.0 += 1;
+    }
+
+    fn run_m2_tick(&mut self) -> M2Record {
         self.tick_labor_used.clear();
         self.tick_self_funded_project_starts.clear();
         self.apply_events();
@@ -309,16 +349,14 @@ impl Society {
 
         self.records
             .push(self.build_record(expired_orders, &tick_trades));
-        self.m2_records.push(self.build_m2_record(
+        self.build_m2_record(
             &tick_trades,
             &tick_labor_trades,
             &tick_loan_trades,
             market_rate_bps,
             natural_rate_proxy_bps,
             rate_gap_bps,
-        ));
-        debug_assert!(self.project_funding_invariants_hold());
-        self.tick.0 += 1;
+        )
     }
 
     pub fn total_gold(&self) -> Gold {
@@ -332,6 +370,22 @@ impl Society {
             .iter()
             .map(|agent| agent.stock.get(good))
             .sum::<u32>()
+    }
+
+    pub fn money_ledgers_reconcile(&self) -> bool {
+        match &self.money_system {
+            Some(money_system) => money_system.invariants_hold(&self.agents),
+            None => true,
+        }
+    }
+
+    fn refresh_m3_money_system(&mut self) {
+        if let Some(money_system) = &mut self.money_system {
+            money_system
+                .mirror_public_specie_from_agents(&self.agents)
+                .expect("M3 public-specie ledger mirrors conserved agent gold");
+            money_system.reconcile_agent_cache(&mut self.agents);
+        }
     }
 
     fn apply_events(&mut self) {
@@ -1745,6 +1799,25 @@ impl Society {
             natural_rate_proxy_bps,
             rate_gap_bps,
             structure_length_ticks_x100: structure_length_ticks_x100(&self.m2_projects, self.tick),
+        }
+    }
+
+    fn build_m3_record(&self, m2: M2Record) -> M3Record {
+        let stock = self
+            .money_system
+            .as_ref()
+            .map(MoneySystem::snapshot)
+            .unwrap_or_default();
+        M3Record {
+            m2,
+            regime: self.regime,
+            public_specie: stock.public_specie,
+            public_fiat: stock.public_fiat,
+            demand_claims: stock.demand_claims,
+            bank_reserves: stock.bank_reserves,
+            fiduciary: stock.fiduciary,
+            time_deposits: stock.time_deposits,
+            tms: stock.tms(),
         }
     }
 

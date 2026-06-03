@@ -1,6 +1,7 @@
 //! Per-tick observable snapshots.
 
 use crate::good::{Gold, GoodId};
+use crate::money::Regime;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Record {
@@ -73,4 +74,17 @@ pub struct M2Record {
     pub natural_rate_proxy_bps: Option<i64>,
     pub rate_gap_bps: Option<i64>,
     pub structure_length_ticks_x100: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct M3Record {
+    pub m2: M2Record,
+    pub regime: Regime,
+    pub public_specie: Gold,
+    pub public_fiat: Gold,
+    pub demand_claims: Gold,
+    pub bank_reserves: Gold,
+    pub fiduciary: Gold,
+    pub time_deposits: Gold,
+    pub tms: Gold,
 }

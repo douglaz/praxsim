@@ -3,7 +3,7 @@
 use crate::factor::LaborTrade;
 use crate::good::{good_name, Gold};
 use crate::market::Trade;
-use crate::record::{M2Record, MarketRecord, Record};
+use crate::record::{M2Record, M3Record, MarketRecord, Record};
 use crate::timemarket::LoanTrade;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +50,13 @@ pub fn render_m2(records: &[M2Record], format: OutputFormat) -> String {
     match format {
         OutputFormat::Table => render_m2_table(records),
         OutputFormat::Csv => render_m2_csv(records),
+    }
+}
+
+pub fn render_m3(records: &[M3Record], format: OutputFormat) -> String {
+    match format {
+        OutputFormat::Table => render_m3_table(records),
+        OutputFormat::Csv => render_m3_csv(records),
     }
 }
 
@@ -406,6 +413,99 @@ fn render_m2_csv(records: &[M2Record]) -> String {
         ));
     }
     out
+}
+
+const M3_TABLE_COLUMNS: [(&str, usize); 13] = [
+    ("tick", 4),
+    ("regime", 10),
+    ("gold", 4),
+    ("spot", 4),
+    ("labor", 5),
+    ("loans", 5),
+    ("specie", 6),
+    ("fiat", 4),
+    ("claims", 6),
+    ("reserves", 8),
+    ("fiduc", 5),
+    ("time_dep", 8),
+    ("tms", 4),
+];
+
+fn render_m3_table(records: &[M3Record]) -> String {
+    let mut out = String::new();
+    push_m3_table_row(
+        &mut out,
+        &M3_TABLE_COLUMNS
+            .iter()
+            .map(|(label, _)| (*label).to_string())
+            .collect::<Vec<_>>(),
+    );
+    for record in records {
+        push_m3_table_row(&mut out, &m3_table_record_values(record));
+    }
+    out
+}
+
+fn push_m3_table_row(out: &mut String, values: &[String]) {
+    for (index, ((label, min_width), value)) in M3_TABLE_COLUMNS.iter().zip(values).enumerate() {
+        if index > 0 {
+            out.push(' ');
+        }
+        let width = (*min_width).max(label.len());
+        out.push_str(&format!("{value:>width$}"));
+    }
+    out.push('\n');
+}
+
+fn m3_table_record_values(record: &M3Record) -> Vec<String> {
+    vec![
+        record.m2.tick.to_string(),
+        regime_name(record.regime).to_string(),
+        record.m2.total_gold.0.to_string(),
+        record.m2.spot_trades.to_string(),
+        record.m2.labor_trades.to_string(),
+        record.m2.loan_trades.to_string(),
+        record.public_specie.0.to_string(),
+        record.public_fiat.0.to_string(),
+        record.demand_claims.0.to_string(),
+        record.bank_reserves.0.to_string(),
+        record.fiduciary.0.to_string(),
+        record.time_deposits.0.to_string(),
+        record.tms.0.to_string(),
+    ]
+}
+
+fn render_m3_csv(records: &[M3Record]) -> String {
+    let mut out = String::new();
+    out.push_str("tick,regime,total_gold,spot_trades,labor_trades,loan_trades,public_specie,public_fiat,demand_claims,bank_reserves,fiduciary,time_deposits,tms\n");
+    for record in records {
+        out.push_str(&format!(
+            "{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+            record.m2.tick,
+            regime_name(record.regime),
+            record.m2.total_gold.0,
+            record.m2.spot_trades,
+            record.m2.labor_trades,
+            record.m2.loan_trades,
+            record.public_specie.0,
+            record.public_fiat.0,
+            record.demand_claims.0,
+            record.bank_reserves.0,
+            record.fiduciary.0,
+            record.time_deposits.0,
+            record.tms.0,
+        ));
+    }
+    out
+}
+
+fn regime_name(regime: crate::money::Regime) -> &'static str {
+    match regime {
+        crate::money::Regime::SoundGold => "sound-gold",
+        crate::money::Regime::FractionalConvertible => "fractional",
+        crate::money::Regime::SuspendedConvertibility => "suspended",
+        crate::money::Regime::Fiat => "fiat",
+    }
 }
 
 fn i64_or_dash(value: Option<i64>) -> String {
