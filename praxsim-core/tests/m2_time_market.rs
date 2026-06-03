@@ -50,9 +50,10 @@ fn commodity_credit_transfers_existing_gold_only() {
     society.step();
 
     let trade = society.loan_trades.first().expect("loan trade");
+    let lender = trade.lender.agent().expect("M2 loan lender is an agent");
     assert_eq!(
-        gold_for(&society, trade.lender),
-        gold_in(&before, trade.lender).saturating_sub(trade.present)
+        gold_for(&society, lender),
+        gold_in(&before, lender).saturating_sub(trade.present)
     );
     assert_eq!(
         gold_for(&society, trade.borrower),
@@ -365,7 +366,14 @@ fn fnv1a_m2(society: &Society) -> u64 {
     }
     for trade in &society.loan_trades {
         hash_u64(&mut hash, trade.tick);
-        hash_u32(&mut hash, trade.lender.0);
+        hash_u32(
+            &mut hash,
+            trade
+                .lender
+                .agent()
+                .map(|agent| agent.0)
+                .unwrap_or_default(),
+        );
         hash_u32(&mut hash, trade.borrower.0);
         hash_u64(&mut hash, trade.present.0);
         hash_u64(&mut hash, trade.future_due.0);

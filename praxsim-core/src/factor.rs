@@ -9,7 +9,9 @@ use crate::capital::{
     advance_project, find_line, M2Project, M2ProjectId, M2ProjectState, ProjectLine,
 };
 use crate::good::{Gold, Horizon, GOLD};
+use crate::ledger::MoneySystem;
 use crate::project::Tick;
+use crate::purpose::CreditLender;
 use crate::timemarket::{DebtContract, DebtState};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,6 +177,7 @@ pub struct LaborMarketView<'a> {
     pub reservations: &'a mut LaborReservations,
     pub projects: &'a mut [M2Project],
     pub lines: &'a [ProjectLine],
+    pub money_system: Option<&'a mut MoneySystem>,
 }
 
 impl LaborBook {
@@ -478,7 +481,9 @@ impl Agent {
     ) -> Option<Gold> {
         let receivables = existing_debts
             .iter()
-            .filter(|debt| debt.state == DebtState::Open && debt.lender == self.id)
+            .filter(|debt| {
+                debt.state == DebtState::Open && debt.lender == CreditLender::Agent(self.id)
+            })
             .cloned()
             .collect::<Vec<_>>();
         let payables = existing_debts
@@ -590,15 +595,28 @@ fn apply_labor_trade(
     }
 
     let payment = wage.mul_qty(fill_qty)?;
-    let employer_gold = market.agents[employer_pos].gold.checked_sub(payment)?;
-    let worker_gold = market.agents[worker_pos].gold.checked_add(payment)?;
-    if !advance_project(&mut market.projects[project_pos], line, payment, fill_qty) {
+    let mut advanced_project = market.projects[project_pos].clone();
+    if !advance_project(&mut advanced_project, line, payment, fill_qty) {
         return None;
     }
+
+    if let Some(money_system) = market.money_system.as_deref_mut() {
+        let mut staged_money = money_system.clone();
+        staged_money
+            .transfer_spendable(hire.agent, work.agent, payment)
+            .ok()?;
+        *money_system = staged_money;
+        money_system.reconcile_agent_cache_at(market.agents, employer_pos);
+        money_system.reconcile_agent_cache_at(market.agents, worker_pos);
+    } else {
+        let employer_gold = market.agents[employer_pos].gold.checked_sub(payment)?;
+        let worker_gold = market.agents[worker_pos].gold.checked_add(payment)?;
+        market.agents[employer_pos].gold = employer_gold;
+        market.agents[worker_pos].gold = worker_gold;
+    }
+    market.projects[project_pos] = advanced_project;
     market.reservations.release_filled(hire, fill_qty);
     market.reservations.release_filled(work, fill_qty);
-    market.agents[employer_pos].gold = employer_gold;
-    market.agents[worker_pos].gold = worker_gold;
 
     Some(LaborTrade {
         tick,
@@ -719,7 +737,7 @@ mod tests {
     use crate::capital::{build_fish_trap_line, start_project, M2ProjectId, M2ProjectState};
     use crate::good::{Gold, Horizon, Stock, GOLD};
     use crate::project::Tick;
-    use crate::purpose::DebtPurpose;
+    use crate::purpose::{CreditLender, CreditSource, DebtPurpose};
     use crate::timemarket::{DebtContract, DebtId, DebtState};
 
     fn want(kind: WantKind, horizon: Horizon) -> Want {
@@ -782,7 +800,7 @@ mod tests {
         );
         let debts = vec![DebtContract {
             id: DebtId(1),
-            lender: AgentId(2),
+            lender: CreditLender::Agent(AgentId(2)),
             borrower: AgentId(1),
             opened_tick: Tick(0),
             due_tick: Tick(4),
@@ -791,6 +809,7 @@ mod tests {
             paid: Gold::ZERO,
             state: DebtState::Open,
             purpose: DebtPurpose::Consumption,
+            funding: CreditSource::Commodity,
         }];
 
         assert_eq!(
@@ -865,6 +884,7 @@ mod tests {
             reservations: &mut reservations,
             projects: &mut projects,
             lines: &lines,
+            money_system: None,
         };
         assert!(book
             .add_order(hire, Some(M2ProjectId(1)), 0, &mut market)
@@ -932,6 +952,7 @@ mod tests {
             reservations: &mut reservations,
             projects: &mut projects,
             lines: &lines,
+            money_system: None,
         };
         assert!(book
             .add_order(hire, Some(M2ProjectId(1)), 0, &mut market)
@@ -999,6 +1020,7 @@ mod tests {
             reservations: &mut reservations,
             projects: &mut projects,
             lines: &lines,
+            money_system: None,
         };
         assert!(book
             .add_order(hire, Some(M2ProjectId(1)), 0, &mut market)

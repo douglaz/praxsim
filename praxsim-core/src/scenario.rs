@@ -1,9 +1,11 @@
 //! Built-in scenarios.
 
 use crate::agent::{Agent, AgentId, Role, Want, WantKind};
+use crate::bank::BankPolicy;
 use crate::expect::PriceBelief;
 use crate::good::{Gold, Horizon, Stock, FOOD, GOLD, NET, WOOD};
-use crate::money::{DesignatedMoney, Regime};
+use crate::ledger::BankId;
+use crate::money::{DesignatedMoney, Regime, ReserveRatioBps};
 use crate::project::{
     build_net_template, builtin_project_templates, builtin_recipes, Project, ProjectId,
     ProjectState, ProjectTemplate, Recipe, RecipeId, Tick,
@@ -104,7 +106,7 @@ pub const BUILTIN_SCENARIOS: &[ScenarioInfo] = &[
     ScenarioInfo {
         name: "fractional-reserve",
         scenario: ScenarioName::FractionalReserve,
-        description: "M3 placeholder: public specie only; banks added in a later phase",
+        description: "fractional bank demand-claim credit through crossed loan orders",
     },
     ScenarioInfo {
         name: "suspension-of-convertibility",
@@ -161,6 +163,17 @@ pub struct Event {
 #[derive(Clone, Debug)]
 pub enum EventKind {
     DisableRecipe(RecipeId),
+    SetReserveRatio {
+        bank: BankId,
+        ratio: ReserveRatioBps,
+    },
+    SetBankCreditPolicy {
+        bank: BankId,
+        policy: BankPolicy,
+    },
+    StopBankCredit {
+        bank: BankId,
+    },
 }
 
 impl ScenarioName {
@@ -259,11 +272,11 @@ pub fn builtin_market_scenario(name: ScenarioName) -> MarketScenario {
         ScenarioName::BorrowToBuild => borrow_to_build(),
         ScenarioName::SoundMoney100Pct => sound_money_100pct(),
         ScenarioName::CommodityCreditNeutral
-        | ScenarioName::FractionalReserve
         | ScenarioName::SuspensionOfConvertibility
         | ScenarioName::FiatCreditExpansion
         | ScenarioName::FiatFiscalCantillon
         | ScenarioName::CantillonIsolation => m3_placeholder(name),
+        ScenarioName::FractionalReserve => fractional_reserve(),
         ScenarioName::CrusoeSurvival
         | ScenarioName::CrusoeCapital
         | ScenarioName::CrusoeAbandon => {
@@ -720,6 +733,59 @@ fn m3_placeholder(name: ScenarioName) -> MarketScenario {
     let mut scenario = sound_money_100pct();
     scenario.name = scenario_info(name).name;
     scenario.scenario = name;
+    scenario
+}
+
+fn fractional_reserve() -> MarketScenario {
+    let mut scenario = borrow_to_build();
+    scenario.name = scenario_info(ScenarioName::FractionalReserve).name;
+    scenario.scenario = ScenarioName::FractionalReserve;
+    scenario.periods = 24;
+    scenario.agents.push(m2_agent(
+        9,
+        Gold::ZERO,
+        stock(0, 0, 0),
+        scale(&[(WantKind::Good(GOLD), Horizon::Later(7), 6)]),
+        0,
+        vec![Role::Capitalist],
+        Gold(2),
+    ));
+    scenario.agents.push(m2_agent(
+        10,
+        Gold::ZERO,
+        stock(0, 0, 0),
+        scale(&[
+            (WantKind::Good(GOLD), Horizon::Now, 1),
+            (WantKind::Leisure, Horizon::Now, 1),
+        ]),
+        1,
+        vec![Role::Household],
+        Gold(2),
+    ));
+    scenario.agents.push(borrow_to_build_consumer(11));
+    scenario.agents.push(borrow_to_build_consumer(12));
+    scenario.events = vec![
+        Event {
+            tick: Tick(0),
+            kind: EventKind::SetReserveRatio {
+                bank: BankId(1),
+                ratio: ReserveRatioBps(0),
+            },
+        },
+        Event {
+            tick: Tick(0),
+            kind: EventKind::SetBankCreditPolicy {
+                bank: BankId(1),
+                policy: BankPolicy {
+                    max_new_fiduciary_per_tick: Gold(1),
+                    loan_present: Gold(1),
+                    loan_horizon: 7,
+                    loan_future_due: Gold(1),
+                    enabled: true,
+                },
+            },
+        },
+    ];
     scenario
 }
 

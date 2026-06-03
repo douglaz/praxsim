@@ -5,7 +5,7 @@ use crate::agio::{want_provisioned_temporally, TemporalEndowment};
 use crate::capital::ProjectLineId;
 use crate::good::{Gold, GoodId, Horizon, Stock, GOLD};
 use crate::project::Tick;
-use crate::purpose::{DebtPurpose, LoanPurpose, ProjectPlanId};
+use crate::purpose::{CreditLender, CreditSource, DebtPurpose, LoanPurpose, ProjectPlanId};
 use crate::timemarket::{DebtContract, DebtId, DebtState};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -179,7 +179,7 @@ fn aggregate(input_goods: &[(GoodId, u32)]) -> Vec<(GoodId, u32)> {
 fn hypothetical_contract(owner: AgentId, tick: Tick, horizon: u32, due: Gold) -> DebtContract {
     DebtContract {
         id: DebtId(0),
-        lender: AgentId(0),
+        lender: CreditLender::Agent(AgentId(0)),
         borrower: owner,
         opened_tick: tick,
         due_tick: Tick(tick.0.saturating_add(u64::from(horizon))),
@@ -188,6 +188,7 @@ fn hypothetical_contract(owner: AgentId, tick: Tick, horizon: u32, due: Gold) ->
         paid: Gold::ZERO,
         state: DebtState::Open,
         purpose: DebtPurpose::Consumption,
+        funding: CreditSource::Commodity,
     }
 }
 
@@ -206,7 +207,7 @@ mod tests {
     use crate::capital::ProjectLineId;
     use crate::good::{Gold, Horizon, Stock, GOLD, WOOD};
     use crate::project::Tick;
-    use crate::purpose::{DebtPurpose, LoanPurpose, ProjectPlanId};
+    use crate::purpose::{CreditLender, CreditSource, DebtPurpose, LoanPurpose, ProjectPlanId};
     use crate::timemarket::{DebtContract, DebtId, DebtState};
 
     fn want(kind: WantKind, horizon: Horizon) -> Want {
@@ -241,7 +242,7 @@ mod tests {
     fn contract(due_tick: u64, due: Gold) -> DebtContract {
         DebtContract {
             id: DebtId(1),
-            lender: AgentId(9),
+            lender: CreditLender::Agent(AgentId(9)),
             borrower: AgentId(1),
             opened_tick: Tick(0),
             due_tick: Tick(due_tick),
@@ -250,6 +251,7 @@ mod tests {
             paid: Gold::ZERO,
             state: DebtState::Open,
             purpose: DebtPurpose::Consumption,
+            funding: CreditSource::Commodity,
         }
     }
 

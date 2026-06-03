@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::agent::{Agent, AgentId, Role, TickProvisions, WantKind};
 use crate::agio::AgioSchedule;
+use crate::bank::{Bank, BankPolicy};
 use crate::bundle::{appraise_project_bundle, ProjectBundleCandidate, ProjectBundleEndowment};
 use crate::capital::{
     abandon_project, aggregate_input_goods, borrow_to_build_line, builtin_project_lines,
@@ -16,7 +17,7 @@ use crate::factor::{
     FactorSide, LaborBook, LaborMarketView, LaborOrder, LaborReservations, LaborTrade,
 };
 use crate::good::{Gold, GoodId, Stock, FOOD, NET, WOOD};
-use crate::ledger::MoneySystem;
+use crate::ledger::{BankId, MoneySystem};
 use crate::market::{Order, OrderBook, OrderSide, Reservations, Trade};
 use crate::metrics::{
     cumulative_project_profit, proxy_trades_from_schedules, structure_length_ticks_x100,
@@ -24,14 +25,14 @@ use crate::metrics::{
 };
 use crate::money::{DesignatedMoney, MoneyRegime, Regime};
 use crate::project::{Recipe, RecipeId, Tick};
-use crate::purpose::{DebtPurpose, LoanPurpose, ProjectPlanId};
+use crate::purpose::{CreditLender, CreditSource, DebtPurpose, LoanPurpose, ProjectPlanId};
 use crate::record::{M2Record, M3Record, MarketRecord};
 use crate::rng::Rng;
 use crate::scenario::{Event, EventKind, MarketScenario, ScenarioKind};
 use crate::sim::{direct_recipe_candidates, execute_direct_recipe_for_agent, DirectRecipeAction};
 use crate::timemarket::{
-    settle_due_debts, DebtContract, DebtId, DebtState, LoanOrder, LoanOrderBook, LoanReservations,
-    LoanSide, LoanTrade,
+    settle_due_debts, settle_due_debts_m3, DebtContract, DebtId, DebtState, LoanM3Context,
+    LoanOrder, LoanOrderBook, LoanReservations, LoanSide, LoanTrade,
 };
 
 const ORDER_TTL: u64 = 3;
@@ -105,6 +106,7 @@ pub struct Society {
     pub loan_trades: Vec<LoanTrade>,
     pub labor_trades: Vec<LaborTrade>,
     pub debts: Vec<DebtContract>,
+    pub banks: Vec<Bank>,
     pub m2_projects: Vec<M2Project>,
     pub project_funding_plans: Vec<ProjectFundingPlan>,
     pub project_output_lots: Vec<ProjectOutputLot>,
@@ -121,6 +123,9 @@ pub struct Society {
     pub loan_book: LoanOrderBook,
     pub labor_book: LaborBook,
     pub money_system: Option<MoneySystem>,
+    tick_credit_retired: Gold,
+    tick_bank_credit_issued: Gold,
+    tick_bank_loan_trades: u32,
     money: DesignatedMoney,
     market_goods: Vec<GoodId>,
     max_good_id: u16,
@@ -152,7 +157,15 @@ impl Society {
         );
         let m3_enabled = scenario_kind == ScenarioKind::MarketM3;
         let agents = scenario.agents;
-        let money_system = m3_enabled.then(|| MoneySystem::from_agents(&agents));
+        let banks = banks_for_scenario(scenario.scenario);
+        let money_system = if m3_enabled {
+            Some(
+                MoneySystem::from_agents_with_banks(&agents, &banks)
+                    .expect("M3 initial bank deposits must fit agent spendable balances"),
+            )
+        } else {
+            None
+        };
         let reservations = Reservations::new(&agents, max_good_id);
         let agent_order = agent_order_for(&agents);
         let agent_index = agent_index_for(&agents);
@@ -168,6 +181,7 @@ impl Society {
             loan_trades: Vec::new(),
             labor_trades: Vec::new(),
             debts: Vec::new(),
+            banks,
             m2_projects: Vec::new(),
             project_funding_plans: Vec::new(),
             project_output_lots: Vec::new(),
@@ -183,6 +197,9 @@ impl Society {
             loan_book: LoanOrderBook::new(),
             labor_book: LaborBook::new(),
             money_system,
+            tick_credit_retired: Gold::ZERO,
+            tick_bank_credit_issued: Gold::ZERO,
+            tick_bank_loan_trades: 0,
             money: scenario.money,
             market_goods,
             max_good_id,
@@ -225,8 +242,8 @@ impl Society {
         self.apply_events();
         let expired_orders = self.purge_expired_orders();
 
-        let agent_order = self.agent_order.clone();
-        for index in agent_order {
+        for order_pos in 0..self.agent_order.len() {
+            let index = self.agent_order[order_pos];
             let reserved_assets = self.take_reserved_assets(index);
             self.agents[index].clear_satisfaction();
             self.agents[index].recompute_satisfaction();
@@ -239,11 +256,10 @@ impl Society {
         self.cancel_changed_live_quotes();
         let trade_start = self.trades.len();
         let mut filled = Vec::new();
-        let market_goods = self.market_goods.clone();
-        let agent_order = self.agent_order.clone();
-        for agent_index in agent_order {
-            for good in &market_goods {
-                let good = *good;
+        for order_pos in 0..self.agent_order.len() {
+            let agent_index = self.agent_order[order_pos];
+            for good_pos in 0..self.market_goods.len() {
+                let good = self.market_goods[good_pos];
                 self.ensure_bid(agent_index, good, &mut filled);
                 self.ensure_ask(agent_index, good, &mut filled);
             }
@@ -267,8 +283,7 @@ impl Society {
     }
 
     fn step_m3(&mut self) {
-        let m2 = self.run_m2_tick();
-        self.refresh_m3_money_system();
+        let m2 = self.run_m3_tick();
         let record = self.build_m3_record(m2);
         self.m3_records.push(record);
         debug_assert!(self.project_funding_invariants_hold());
@@ -279,11 +294,28 @@ impl Society {
         self.tick.0 += 1;
     }
 
-    fn run_m2_tick(&mut self) -> M2Record {
+    fn run_m3_tick(&mut self) -> M2Record {
         self.tick_labor_used.clear();
         self.tick_self_funded_project_starts.clear();
+        self.tick_credit_retired = Gold::ZERO;
+        self.tick_bank_credit_issued = Gold::ZERO;
+        self.tick_bank_loan_trades = 0;
+        self.loan_reservations.reset_tick_bank_fiduciary();
         self.apply_events();
-        let _settlement = settle_due_debts(&mut self.agents, &mut self.debts, self.tick);
+        let settlement = {
+            let money_system = self
+                .money_system
+                .as_mut()
+                .expect("M3 society has a money system");
+            settle_due_debts_m3(
+                &mut self.agents,
+                &mut self.debts,
+                self.tick,
+                money_system,
+                &mut self.banks,
+            )
+        };
+        self.tick_credit_retired = settlement.credit_retired;
         self.expire_project_funding_plans();
         let expired_orders = self.purge_expired_orders();
         let _expired_labor = self
@@ -293,8 +325,8 @@ impl Society {
             .loan_book
             .purge_expired(self.tick.0, &mut self.loan_reservations);
 
-        let agent_order = self.agent_order.clone();
-        for index in agent_order {
+        for order_pos in 0..self.agent_order.len() {
+            let index = self.agent_order[order_pos];
             let reserved_assets = self.take_reserved_assets(index);
             self.agents[index].clear_satisfaction();
             self.agents[index].recompute_satisfaction();
@@ -320,11 +352,92 @@ impl Society {
         self.cancel_changed_live_quotes();
         let trade_start = self.trades.len();
         let mut filled = Vec::new();
-        let market_goods = self.market_goods.clone();
-        let agent_order = self.agent_order.clone();
-        for agent_index in agent_order {
-            for good in &market_goods {
-                let good = *good;
+        for order_pos in 0..self.agent_order.len() {
+            let agent_index = self.agent_order[order_pos];
+            for good_pos in 0..self.market_goods.len() {
+                let good = self.market_goods[good_pos];
+                self.ensure_bid(agent_index, good, &mut filled);
+                self.ensure_ask(agent_index, good, &mut filled);
+            }
+        }
+        self.sync_live_quotes();
+
+        let tick_trades = self.trades[trade_start..].to_vec();
+        self.observe_tick_trades(&tick_trades);
+        self.nudge_unfilled_quotes(&filled);
+
+        let loan_schedules = self.agent_schedules();
+        let proxy_trades = proxy_trades_from_schedules(self.tick.0, &loan_schedules);
+        let natural_rate_proxy_bps = weighted_loan_bps(&proxy_trades);
+        let loan_trade_start = self.loan_trades.len();
+        self.post_loan_orders_m3(&loan_schedules);
+        let tick_loan_trades = self.loan_trades[loan_trade_start..].to_vec();
+        let (bank_credit_issued, bank_loan_trades) = bank_credit_stats(&tick_loan_trades);
+        self.tick_bank_credit_issued = bank_credit_issued;
+        self.tick_bank_loan_trades = bank_loan_trades;
+        let market_rate_bps = weighted_loan_bps(&tick_loan_trades);
+        let rate_gap_bps = match (natural_rate_proxy_bps, market_rate_bps) {
+            (Some(proxy), Some(market)) => Some(proxy - market),
+            _ => None,
+        };
+
+        self.records
+            .push(self.build_record(expired_orders, &tick_trades));
+        self.build_m2_record(
+            &tick_trades,
+            &tick_labor_trades,
+            &tick_loan_trades,
+            market_rate_bps,
+            natural_rate_proxy_bps,
+            rate_gap_bps,
+        )
+    }
+
+    fn run_m2_tick(&mut self) -> M2Record {
+        self.tick_labor_used.clear();
+        self.tick_self_funded_project_starts.clear();
+        self.apply_events();
+        let _settlement = settle_due_debts(&mut self.agents, &mut self.debts, self.tick);
+        self.expire_project_funding_plans();
+        let expired_orders = self.purge_expired_orders();
+        let _expired_labor = self
+            .labor_book
+            .purge_expired(self.tick.0, &mut self.labor_reservations);
+        let _expired_loans = self
+            .loan_book
+            .purge_expired(self.tick.0, &mut self.loan_reservations);
+
+        for order_pos in 0..self.agent_order.len() {
+            let index = self.agent_order[order_pos];
+            let reserved_assets = self.take_reserved_assets(index);
+            self.agents[index].clear_satisfaction();
+            self.agents[index].recompute_satisfaction();
+            let (_, mut provisions) = self.agents[index].consume_now_wants_with_provisions();
+            self.allocate_direct_labor(index, &mut provisions);
+            self.agents[index].recompute_satisfaction_with_provisions(&provisions);
+            self.restore_reserved_assets(index, reserved_assets);
+        }
+
+        self.mature_waiting_projects();
+        let schedules = self.agent_schedules();
+        self.abandon_unviable_projects(&schedules);
+        self.labor_book.purge_invalid_hires(
+            &mut self.labor_reservations,
+            &self.m2_projects,
+            &self.project_lines,
+        );
+        let labor_trade_start = self.labor_trades.len();
+        self.plan_projects_and_hire(&schedules);
+        self.post_labor_asks();
+        let tick_labor_trades = self.labor_trades[labor_trade_start..].to_vec();
+
+        self.cancel_changed_live_quotes();
+        let trade_start = self.trades.len();
+        let mut filled = Vec::new();
+        for order_pos in 0..self.agent_order.len() {
+            let agent_index = self.agent_order[order_pos];
+            for good_pos in 0..self.market_goods.len() {
+                let good = self.market_goods[good_pos];
                 self.ensure_bid(agent_index, good, &mut filled);
                 self.ensure_ask(agent_index, good, &mut filled);
             }
@@ -360,6 +473,9 @@ impl Society {
     }
 
     pub fn total_gold(&self) -> Gold {
+        if let Some(money_system) = &self.money_system {
+            return money_system.base.commodity_base;
+        }
         self.agents
             .iter()
             .fold(Gold::ZERO, |total, agent| total.saturating_add(agent.gold))
@@ -374,17 +490,10 @@ impl Society {
 
     pub fn money_ledgers_reconcile(&self) -> bool {
         match &self.money_system {
-            Some(money_system) => money_system.invariants_hold(&self.agents),
+            Some(money_system) => {
+                money_system.invariants_hold_with_banks(&self.agents, &self.banks)
+            }
             None => true,
-        }
-    }
-
-    fn refresh_m3_money_system(&mut self) {
-        if let Some(money_system) = &mut self.money_system {
-            money_system
-                .mirror_public_specie_from_agents(&self.agents)
-                .expect("M3 public-specie ledger mirrors conserved agent gold");
-            money_system.reconcile_agent_cache(&mut self.agents);
         }
     }
 
@@ -410,6 +519,21 @@ impl Society {
                     .find(|recipe| recipe.id == recipe_id)
                 {
                     recipe.enabled = false;
+                }
+            }
+            EventKind::SetReserveRatio { bank, ratio } => {
+                if let Some(entry) = self.banks.iter_mut().find(|entry| entry.id == bank) {
+                    entry.reserve_ratio_bps = ratio;
+                }
+            }
+            EventKind::SetBankCreditPolicy { bank, policy } => {
+                if let Some(entry) = self.banks.iter_mut().find(|entry| entry.id == bank) {
+                    entry.policy = policy;
+                }
+            }
+            EventKind::StopBankCredit { bank } => {
+                if let Some(entry) = self.banks.iter_mut().find(|entry| entry.id == bank) {
+                    entry.policy.enabled = false;
                 }
             }
         }
@@ -585,12 +709,26 @@ impl Society {
             .iter()
             .position(|book| book.good == plan.good)
             .expect("market good has a book");
-        let trades = self.books[book_index].add_order(
-            order,
-            self.tick.0,
-            &mut self.agents,
-            &mut self.reservations,
-        );
+        let trades = if self.m3_enabled {
+            let money_system = self
+                .money_system
+                .as_mut()
+                .expect("M3 spot order requires money system");
+            self.books[book_index].add_order_m3(
+                order,
+                self.tick.0,
+                &mut self.agents,
+                &mut self.reservations,
+                money_system,
+            )
+        } else {
+            self.books[book_index].add_order(
+                order,
+                self.tick.0,
+                &mut self.agents,
+                &mut self.reservations,
+            )
+        };
         let mut affected_agents = Vec::new();
         for trade in trades {
             affected_agents.push(trade.buyer);
@@ -845,8 +983,10 @@ impl Society {
     fn agent_debt_views(&self) -> Vec<AgentDebtView> {
         let mut views = vec![AgentDebtView::default(); self.agents.len()];
         for debt in self.debts.iter().filter(|debt| debt.is_open()) {
-            if let Some(index) = self.agent_index_for(debt.lender) {
-                views[index].receivables.push(debt.clone());
+            if let CreditLender::Agent(lender) = debt.lender {
+                if let Some(index) = self.agent_index_for(lender) {
+                    views[index].receivables.push(debt.clone());
+                }
             }
             if let Some(index) = self.agent_index_for(debt.borrower) {
                 views[index].payables.push(debt.clone());
@@ -865,7 +1005,7 @@ impl Society {
     fn debt_view_for_agent(&self, agent: AgentId) -> AgentDebtView {
         let mut view = AgentDebtView::default();
         for debt in self.debts.iter().filter(|debt| debt.is_open()) {
-            if debt.lender == agent {
+            if debt.lender == CreditLender::Agent(agent) {
                 view.receivables.push(debt.clone());
             }
             if debt.borrower == agent {
@@ -889,7 +1029,7 @@ impl Society {
     ) -> DebtContract {
         DebtContract {
             id: DebtId(0),
-            lender: AgentId(0),
+            lender: CreditLender::Agent(AgentId(0)),
             borrower,
             opened_tick: self.tick,
             due_tick: Tick(self.tick.0.saturating_add(u64::from(horizon))),
@@ -898,6 +1038,7 @@ impl Society {
             paid: Gold::ZERO,
             state: DebtState::Open,
             purpose: DebtPurpose::Consumption,
+            funding: CreditSource::Commodity,
         }
     }
 
@@ -982,8 +1123,8 @@ impl Society {
     }
 
     fn plan_projects_and_hire(&mut self, schedules: &[(AgentId, AgioSchedule)]) {
-        let agent_order = self.agent_order.clone();
-        for agent_index in agent_order {
+        for order_pos in 0..self.agent_order.len() {
+            let agent_index = self.agent_order[order_pos];
             if !self.agent_can_own_project(agent_index) {
                 continue;
             }
@@ -1337,11 +1478,17 @@ impl Society {
                 continue;
             }
             let trades = {
+                let money_system = if self.m3_enabled {
+                    self.money_system.as_mut()
+                } else {
+                    None
+                };
                 let mut market = LaborMarketView {
                     agents: &mut self.agents,
                     reservations: &mut self.labor_reservations,
                     projects: &mut self.m2_projects,
                     lines: &self.project_lines,
+                    money_system,
                 };
                 self.labor_book
                     .add_order(order, Some(project_id), self.tick.0, &mut market)
@@ -1396,9 +1543,9 @@ impl Society {
     }
 
     fn post_labor_asks(&mut self) {
-        let agent_order = self.agent_order.clone();
         let debt_views = self.agent_debt_views();
-        for agent_index in agent_order {
+        for order_pos in 0..self.agent_order.len() {
+            let agent_index = self.agent_order[order_pos];
             let agent_id = self.agents[agent_index].id;
             let live_order = self.labor_book.live_order(agent_id, FactorSide::Work);
             if live_order.is_none()
@@ -1456,11 +1603,17 @@ impl Society {
                 continue;
             }
             let trades = {
+                let money_system = if self.m3_enabled {
+                    self.money_system.as_mut()
+                } else {
+                    None
+                };
                 let mut market = LaborMarketView {
                     agents: &mut self.agents,
                     reservations: &mut self.labor_reservations,
                     projects: &mut self.m2_projects,
                     lines: &self.project_lines,
+                    money_system,
                 };
                 self.labor_book
                     .add_order(order, None, self.tick.0, &mut market)
@@ -1543,6 +1696,129 @@ impl Society {
         }
     }
 
+    fn post_loan_orders_m3(&mut self, schedules: &[(AgentId, AgioSchedule)]) {
+        for (agent, initial_schedule) in schedules {
+            if self.owner_has_forming_project(*agent) {
+                continue;
+            }
+            let mut schedule = initial_schedule.clone();
+            for horizon in [1u8, 2, 4, 7] {
+                if let Some(future_limit) = schedule.min_future_due_for_lending(Gold(1), horizon) {
+                    if self.post_loan_order(
+                        *agent,
+                        LoanSide::Lend,
+                        future_limit,
+                        horizon,
+                        LoanPurpose::Consumption,
+                    ) {
+                        let Some(updated) = self.schedule_for_agent(*agent) else {
+                            break;
+                        };
+                        schedule = updated;
+                    }
+                }
+            }
+        }
+        self.post_bank_lend_orders();
+        self.post_project_funding_borrows();
+        for (agent, initial_schedule) in schedules {
+            let mut schedule = initial_schedule.clone();
+            for horizon in [1u8, 2, 4, 7] {
+                if let Some(future_limit) = schedule.max_future_due_for_borrowing(Gold(1), horizon)
+                {
+                    if self.post_loan_order(
+                        *agent,
+                        LoanSide::Borrow,
+                        future_limit,
+                        horizon,
+                        LoanPurpose::Consumption,
+                    ) {
+                        let Some(updated) = self.schedule_for_agent(*agent) else {
+                            break;
+                        };
+                        schedule = updated;
+                    }
+                }
+            }
+        }
+    }
+
+    fn post_bank_lend_orders(&mut self) {
+        let orders = self
+            .banks
+            .iter()
+            .filter_map(|bank| {
+                let capacity = bank.fiduciary_lend_capacity(self.regime);
+                if capacity < bank.policy.loan_present {
+                    return None;
+                }
+                let lender = CreditLender::Bank(bank.id);
+                let funding = CreditSource::BankFiduciary(bank.id);
+                if self.loan_book.has_live_lender(
+                    lender,
+                    bank.policy.loan_present,
+                    bank.policy.loan_horizon,
+                    funding,
+                ) {
+                    return None;
+                }
+                Some((
+                    bank.id,
+                    bank.policy.loan_present,
+                    bank.policy.loan_future_due,
+                    bank.policy.loan_horizon,
+                    lender,
+                    funding,
+                ))
+            })
+            .collect::<Vec<_>>();
+
+        for (bank, present, future_limit, horizon, lender, funding) in orders {
+            self.seq += 1;
+            let order = LoanOrder {
+                agent: bank_order_agent(bank),
+                lender,
+                side: LoanSide::Lend,
+                present,
+                future_limit,
+                horizon,
+                seq: self.seq,
+                expires_tick: self.tick.0 + ORDER_TTL,
+                purpose: LoanPurpose::Consumption,
+                funding,
+            };
+            if !self.loan_reservations.reserve_order_m3(
+                &self.agents,
+                &order,
+                &self.banks,
+                self.regime,
+            ) {
+                continue;
+            }
+            let trades = {
+                let money_system = self
+                    .money_system
+                    .as_mut()
+                    .expect("M3 bank order requires money system");
+                self.loan_book.add_order_m3(
+                    order,
+                    self.tick.0,
+                    LoanM3Context {
+                        agents: &mut self.agents,
+                        reservations: &mut self.loan_reservations,
+                        debts: &mut self.debts,
+                        next_debt_id: &mut self.next_debt_id,
+                        money_system,
+                        banks: &mut self.banks,
+                        regime: self.regime,
+                    },
+                )
+            };
+            self.apply_project_loan_trades(&trades);
+            self.loan_trades.extend(trades);
+        }
+    }
+
     fn post_loan_order(
         &mut self,
         agent: AgentId,
@@ -1560,6 +1836,7 @@ impl Society {
         self.seq += 1;
         let order = LoanOrder {
             agent,
+            lender: CreditLender::Agent(agent),
             side,
             present: Gold(1),
             future_limit,
@@ -1567,26 +1844,47 @@ impl Society {
             seq: self.seq,
             expires_tick: self.tick.0 + ORDER_TTL,
             purpose,
+            funding: CreditSource::Commodity,
         };
         if !self.loan_reservations.reserve_order(&self.agents, &order) {
             return false;
         }
-        let trades = self.loan_book.add_order(
-            order,
-            self.tick.0,
-            &mut self.agents,
-            &mut self.loan_reservations,
-            &mut self.debts,
-            &mut self.next_debt_id,
-        );
+        let trades = if self.m3_enabled {
+            let money_system = self
+                .money_system
+                .as_mut()
+                .expect("M3 loan order requires money system");
+            self.loan_book.add_order_m3(
+                order,
+                self.tick.0,
+                LoanM3Context {
+                    agents: &mut self.agents,
+                    reservations: &mut self.loan_reservations,
+                    debts: &mut self.debts,
+                    next_debt_id: &mut self.next_debt_id,
+                    money_system,
+                    banks: &mut self.banks,
+                    regime: self.regime,
+                },
+            )
+        } else {
+            self.loan_book.add_order(
+                order,
+                self.tick.0,
+                &mut self.agents,
+                &mut self.loan_reservations,
+                &mut self.debts,
+                &mut self.next_debt_id,
+            )
+        };
         self.apply_project_loan_trades(&trades);
         self.loan_trades.extend(trades);
         true
     }
 
     fn post_project_funding_borrows(&mut self) {
-        let agent_order = self.agent_order.clone();
-        for agent_index in agent_order {
+        for order_pos in 0..self.agent_order.len() {
+            let agent_index = self.agent_order[order_pos];
             if !self.agent_can_own_project(agent_index) {
                 continue;
             }
@@ -1818,6 +2116,9 @@ impl Society {
             fiduciary: stock.fiduciary,
             time_deposits: stock.time_deposits,
             tms: stock.tms(),
+            bank_credit_issued: self.tick_bank_credit_issued,
+            credit_retired: self.tick_credit_retired,
+            bank_loan_trades: self.tick_bank_loan_trades,
         }
     }
 
@@ -2134,6 +2435,40 @@ fn agent_order_for(agents: &[Agent]) -> Vec<usize> {
     indices
 }
 
+fn banks_for_scenario(scenario: crate::scenario::ScenarioName) -> Vec<Bank> {
+    match scenario {
+        crate::scenario::ScenarioName::FractionalReserve => vec![Bank {
+            id: BankId(1),
+            name: "fractional bank",
+            reserves: Gold::ZERO,
+            demand_deposits: Gold::ZERO,
+            time_deposits: Gold::ZERO,
+            loans_outstanding: Gold::ZERO,
+            fiduciary_issued: Gold::ZERO,
+            reserve_ratio_bps: crate::money::ReserveRatioBps::FULL,
+            convertible: true,
+            policy: BankPolicy::default(),
+        }],
+        _ => Vec::new(),
+    }
+}
+
+fn bank_order_agent(bank: BankId) -> AgentId {
+    AgentId(u32::MAX.saturating_sub(bank.0))
+}
+
+fn bank_credit_stats(trades: &[LoanTrade]) -> (Gold, u32) {
+    let mut issued = Gold::ZERO;
+    let mut count = 0u32;
+    for trade in trades {
+        if matches!(trade.funding, CreditSource::BankFiduciary(_)) {
+            issued = issued.saturating_add(trade.present);
+            count = count.saturating_add(1);
+        }
+    }
+    (issued, count)
+}
+
 fn expected_revenue_for(agent: &Agent, line: &ProjectLine) -> Gold {
     let belief = belief_for(agent, line.output_good);
     Gold(belief.expected.0.saturating_mul(u64::from(line.output_qty)))
@@ -2192,7 +2527,11 @@ fn set_last_price(prices: &mut Vec<(GoodId, Gold)>, good: GoodId, price: Gold) {
 }
 
 fn project_lines_for_scenario(scenario: crate::scenario::ScenarioName) -> Vec<ProjectLine> {
-    if scenario == crate::scenario::ScenarioName::BorrowToBuild {
+    if matches!(
+        scenario,
+        crate::scenario::ScenarioName::BorrowToBuild
+            | crate::scenario::ScenarioName::FractionalReserve
+    ) {
         vec![borrow_to_build_line()]
     } else {
         builtin_project_lines()

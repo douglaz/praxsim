@@ -154,6 +154,9 @@ impl World {
                     recipe.enabled = false;
                 }
             }
+            EventKind::SetReserveRatio { .. }
+            | EventKind::SetBankCreditPolicy { .. }
+            | EventKind::StopBankCredit { .. } => {}
         }
     }
 

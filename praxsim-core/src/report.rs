@@ -79,23 +79,30 @@ pub fn render_tape(trades: &[Trade]) -> String {
 
 pub fn render_loan_tape(trades: &[LoanTrade]) -> String {
     let mut out = String::new();
-    out.push_str("tick,lender,borrower,present,future_due,horizon,debt,purpose,project\n");
+    out.push_str("tick,lender,borrower,present,future_due,horizon,debt,purpose,project,funding,lender_party\n");
     for trade in trades {
         let project = trade
             .project
             .map(|project| project.0.to_string())
             .unwrap_or_default();
+        let lender = trade
+            .lender
+            .agent()
+            .map(|agent| agent.0.to_string())
+            .unwrap_or_default();
         out.push_str(&format!(
-            "{},{},{},{},{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{},{},{},{},{}\n",
             trade.tick,
-            trade.lender.0,
+            lender,
             trade.borrower.0,
             trade.present.0,
             trade.future_due.0,
             trade.horizon,
             trade.debt.0,
             trade.purpose,
-            project
+            project,
+            trade.funding,
+            trade.lender
         ));
     }
     out
@@ -415,7 +422,7 @@ fn render_m2_csv(records: &[M2Record]) -> String {
     out
 }
 
-const M3_TABLE_COLUMNS: [(&str, usize); 13] = [
+const M3_TABLE_COLUMNS: [(&str, usize); 16] = [
     ("tick", 4),
     ("regime", 10),
     ("gold", 4),
@@ -429,6 +436,9 @@ const M3_TABLE_COLUMNS: [(&str, usize); 13] = [
     ("fiduc", 5),
     ("time_dep", 8),
     ("tms", 4),
+    ("bank_iss", 8),
+    ("retired", 7),
+    ("bank_ln", 7),
 ];
 
 fn render_m3_table(records: &[M3Record]) -> String {
@@ -472,15 +482,18 @@ fn m3_table_record_values(record: &M3Record) -> Vec<String> {
         record.fiduciary.0.to_string(),
         record.time_deposits.0.to_string(),
         record.tms.0.to_string(),
+        record.bank_credit_issued.0.to_string(),
+        record.credit_retired.0.to_string(),
+        record.bank_loan_trades.to_string(),
     ]
 }
 
 fn render_m3_csv(records: &[M3Record]) -> String {
     let mut out = String::new();
-    out.push_str("tick,regime,total_gold,spot_trades,labor_trades,loan_trades,public_specie,public_fiat,demand_claims,bank_reserves,fiduciary,time_deposits,tms\n");
+    out.push_str("tick,regime,total_gold,spot_trades,labor_trades,loan_trades,public_specie,public_fiat,demand_claims,bank_reserves,fiduciary,time_deposits,tms,bank_credit_issued,credit_retired,bank_loan_trades\n");
     for record in records {
         out.push_str(&format!(
-            "{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
             record.m2.tick,
             regime_name(record.regime),
             record.m2.total_gold.0,
@@ -494,6 +507,9 @@ fn render_m3_csv(records: &[M3Record]) -> String {
             record.fiduciary.0,
             record.time_deposits.0,
             record.tms.0,
+            record.bank_credit_issued.0,
+            record.credit_retired.0,
+            record.bank_loan_trades,
         ));
     }
     out

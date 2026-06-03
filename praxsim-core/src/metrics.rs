@@ -7,7 +7,7 @@ use crate::agio::AgioSchedule;
 use crate::capital::{M2Project, M2ProjectState, ProjectOutputLot};
 use crate::good::Gold;
 use crate::project::Tick;
-use crate::purpose::LoanPurpose;
+use crate::purpose::{CreditLender, CreditSource, LoanPurpose};
 use crate::timemarket::{DebtId, LoanOrder, LoanSide, LoanTrade};
 
 pub fn agio_bps_per_tick(present: Gold, future: Gold, horizon: u8) -> Option<i64> {
@@ -53,6 +53,7 @@ pub fn proxy_trades_from_schedules(
                 seq += 1;
                 lends.push(LoanOrder {
                     agent: *agent,
+                    lender: CreditLender::Agent(*agent),
                     side: LoanSide::Lend,
                     present: Gold(1),
                     future_limit,
@@ -60,12 +61,14 @@ pub fn proxy_trades_from_schedules(
                     seq,
                     expires_tick: tick.saturating_add(3),
                     purpose: LoanPurpose::Consumption,
+                    funding: CreditSource::Commodity,
                 });
             }
             if let Some(future_limit) = schedule.max_future_due_for_borrowing(Gold(1), horizon) {
                 seq += 1;
                 borrows.push(LoanOrder {
                     agent: *agent,
+                    lender: CreditLender::Agent(*agent),
                     side: LoanSide::Borrow,
                     present: Gold(1),
                     future_limit,
@@ -73,6 +76,7 @@ pub fn proxy_trades_from_schedules(
                     seq,
                     expires_tick: tick.saturating_add(3),
                     purpose: LoanPurpose::Consumption,
+                    funding: CreditSource::Commodity,
                 });
             }
         }
@@ -103,7 +107,7 @@ pub fn proxy_trades_from_schedules(
             let lend = book.remove(&key).expect("selected lend exists");
             trades.push(LoanTrade {
                 tick,
-                lender: lend.agent,
+                lender: CreditLender::Agent(lend.agent),
                 borrower: borrow.agent,
                 present: lend.present,
                 future_due: lend.future_limit,
@@ -111,6 +115,7 @@ pub fn proxy_trades_from_schedules(
                 debt: DebtId(0),
                 purpose: LoanPurpose::Consumption,
                 project: None,
+                funding: CreditSource::Commodity,
             });
         }
     }

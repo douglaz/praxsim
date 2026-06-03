@@ -33,10 +33,11 @@ fn borrow_to_build_uses_project_purpose_commodity_credit() {
             if trade.purpose.project_plan().is_none() {
                 continue;
             }
+            let lender = trade.lender.agent().expect("M2 loan lender is an agent");
             saw_project_trade = true;
             assert_eq!(
-                gold_for(&society, trade.lender),
-                gold_in(&before, trade.lender).saturating_sub(trade.present)
+                gold_for(&society, lender),
+                gold_in(&before, lender).saturating_sub(trade.present)
             );
             assert_eq!(
                 gold_for(&society, trade.borrower),

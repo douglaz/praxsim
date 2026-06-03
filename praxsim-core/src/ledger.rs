@@ -1,10 +1,14 @@
 //! Monetary ledgers for M3 scenarios.
 
 use crate::agent::{Agent, AgentId};
+use crate::bank::Bank;
 use crate::good::Gold;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct BankId(pub u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct IssuerId(pub u32);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentMoneyBalance {
@@ -91,6 +95,11 @@ pub enum MoneyError {
         requested: Gold,
         available: Gold,
     },
+    InitialClaimsExceedAgentMoney {
+        bank: BankId,
+        requested: Gold,
+        available: Gold,
+    },
     Overflow,
     ReserveBackingExceedsClaim {
         amount: Gold,
@@ -108,6 +117,10 @@ pub struct MoneySystem {
 
 impl MoneySystem {
     pub fn from_agents(agents: &[Agent]) -> Self {
+        Self::from_agents_with_bank_reserves(agents, Gold::ZERO)
+    }
+
+    pub fn from_agents_with_bank_reserves(agents: &[Agent], bank_reserves: Gold) -> Self {
         let mut balances = agents
             .iter()
             .map(|agent| AgentMoneyBalance {
@@ -118,15 +131,96 @@ impl MoneySystem {
             })
             .collect::<Vec<_>>();
         balances.sort_by_key(|balance| balance.agent);
-        let commodity_base = sum_agent_gold(agents);
+        let commodity_base = sum_agent_gold(agents).saturating_add(bank_reserves);
         Self {
             base: BaseLedger {
                 commodity_base,
+                bank_reserves,
                 ..BaseLedger::default()
             },
             claims: ClaimsLedger::default(),
             balances,
         }
+    }
+
+    pub fn from_agents_with_banks(agents: &[Agent], banks: &[Bank]) -> Result<Self, MoneyError> {
+        let bank_reserves = banks
+            .iter()
+            .map(|bank| bank.reserves)
+            .try_fold(Gold::ZERO, Gold::checked_add)
+            .ok_or(MoneyError::Overflow)?;
+        let mut balances = agents
+            .iter()
+            .map(|agent| AgentMoneyBalance {
+                agent: agent.id,
+                public_specie: agent.gold,
+                public_fiat: Gold::ZERO,
+                demand_claims: Vec::new(),
+            })
+            .collect::<Vec<_>>();
+        balances.sort_by_key(|balance| balance.agent);
+        let mut system = Self {
+            base: BaseLedger {
+                bank_reserves,
+                ..BaseLedger::default()
+            },
+            claims: ClaimsLedger::default(),
+            balances,
+        };
+
+        let mut deposits = banks
+            .iter()
+            .filter(|bank| bank.demand_deposits > Gold::ZERO)
+            .map(|bank| (bank.id, bank.demand_deposits))
+            .collect::<Vec<_>>();
+        deposits.sort_by_key(|(bank, _)| *bank);
+
+        for (bank, requested) in deposits {
+            let mut remaining = requested;
+            let mut allocated = Gold::ZERO;
+            for balance in &mut system.balances {
+                if remaining == Gold::ZERO {
+                    break;
+                }
+                let amount = balance.public_specie.min(remaining);
+                if amount == Gold::ZERO {
+                    continue;
+                }
+                balance.public_specie = balance.public_specie.checked_sub(amount).ok_or(
+                    MoneyError::InsufficientFunds {
+                        agent: balance.agent,
+                        requested: amount,
+                        available: balance.public_specie,
+                    },
+                )?;
+                add_claim(&mut balance.demand_claims, bank, amount)?;
+                allocated = allocated.checked_add(amount).ok_or(MoneyError::Overflow)?;
+                remaining = remaining.saturating_sub(amount);
+            }
+            if remaining > Gold::ZERO {
+                return Err(MoneyError::InitialClaimsExceedAgentMoney {
+                    bank,
+                    requested,
+                    available: allocated,
+                });
+            }
+            system.claims.demand_claims = system
+                .claims
+                .demand_claims
+                .checked_add(requested)
+                .ok_or(MoneyError::Overflow)?;
+        }
+        let public_specie = system
+            .balances
+            .iter()
+            .map(|balance| balance.public_specie)
+            .try_fold(Gold::ZERO, Gold::checked_add)
+            .ok_or(MoneyError::Overflow)?;
+        system.base.commodity_base = public_specie
+            .checked_add(bank_reserves)
+            .ok_or(MoneyError::Overflow)?;
+        system.refresh_fiduciary();
+        Ok(system)
     }
 
     pub fn spendable_total(&self, agent: AgentId) -> Gold {
@@ -188,12 +282,7 @@ impl MoneySystem {
         amount: Gold,
         backed_by_reserves: Gold,
     ) -> Result<(), MoneyError> {
-        if backed_by_reserves > amount {
-            return Err(MoneyError::ReserveBackingExceedsClaim {
-                amount,
-                backed_by_reserves,
-            });
-        }
+        self.validate_demand_claim_issue(bank, agent, amount, backed_by_reserves)?;
         if amount == Gold::ZERO {
             self.ensure_balance(agent);
             return Ok(());
@@ -202,17 +291,15 @@ impl MoneySystem {
             agent,
             ..AgentMoneyBalance::default()
         });
-        if balance.public_specie < backed_by_reserves {
-            return Err(MoneyError::InsufficientFunds {
-                agent,
-                requested: backed_by_reserves,
-                available: balance.public_specie,
-            });
-        }
+        let available_specie = balance.public_specie;
         balance.public_specie = balance
             .public_specie
             .checked_sub(backed_by_reserves)
-            .ok_or(MoneyError::Overflow)?;
+            .ok_or(MoneyError::InsufficientFunds {
+                agent,
+                requested: backed_by_reserves,
+                available: available_specie,
+            })?;
         add_claim(&mut balance.demand_claims, bank, amount)?;
         let ledger_demand_claims = self
             .claims
@@ -232,6 +319,54 @@ impl MoneySystem {
         Ok(())
     }
 
+    pub fn validate_demand_claim_issue(
+        &self,
+        bank: BankId,
+        agent: AgentId,
+        amount: Gold,
+        backed_by_reserves: Gold,
+    ) -> Result<(), MoneyError> {
+        if backed_by_reserves > amount {
+            return Err(MoneyError::ReserveBackingExceedsClaim {
+                amount,
+                backed_by_reserves,
+            });
+        }
+        if amount == Gold::ZERO {
+            return Ok(());
+        }
+        let mut balance = self.balance(agent).cloned().unwrap_or(AgentMoneyBalance {
+            agent,
+            ..AgentMoneyBalance::default()
+        });
+        if balance.public_specie < backed_by_reserves {
+            return Err(MoneyError::InsufficientFunds {
+                agent,
+                requested: backed_by_reserves,
+                available: balance.public_specie,
+            });
+        }
+        let available_specie = balance.public_specie;
+        balance.public_specie = balance
+            .public_specie
+            .checked_sub(backed_by_reserves)
+            .ok_or(MoneyError::InsufficientFunds {
+                agent,
+                requested: backed_by_reserves,
+                available: available_specie,
+            })?;
+        add_claim(&mut balance.demand_claims, bank, amount)?;
+        self.claims
+            .demand_claims
+            .checked_add(amount)
+            .ok_or(MoneyError::Overflow)?;
+        self.base
+            .bank_reserves
+            .checked_add(backed_by_reserves)
+            .ok_or(MoneyError::Overflow)?;
+        Ok(())
+    }
+
     pub fn transfer_spendable(
         &mut self,
         from: AgentId,
@@ -242,18 +377,42 @@ impl MoneySystem {
         if from == to {
             return Ok(composition);
         }
-        self.credited_balance(to, &composition)?;
-        self.apply_debit(from, &composition)?;
-        if let Err(err) = self.credit_composition(to, &composition) {
-            let rollback = self.credit_composition(from, &composition);
-            debug_assert!(rollback.is_ok());
-            return Err(err);
-        }
+        let mut debited_from = self
+            .balance(from)
+            .cloned()
+            .ok_or(MoneyError::AgentNotFound(from))?;
+        debit_balance(&mut debited_from, from, &composition)?;
+        let credited_to = self.credited_balance(to, &composition)?;
+
+        self.set_balance(debited_from);
+        self.set_balance(credited_to);
         Ok(composition)
     }
 
     pub fn debit_for_repayment(
         &mut self,
+        from: AgentId,
+        amount: Gold,
+    ) -> Result<MoneyComposition, MoneyError> {
+        let composition = self.repayment_composition(from, amount)?;
+        self.apply_debit(from, &composition)?;
+        Ok(composition)
+    }
+
+    pub fn debit_for_repayment_with_claim_limits(
+        &mut self,
+        from: AgentId,
+        amount: Gold,
+        claim_limits: &[(BankId, Gold)],
+    ) -> Result<MoneyComposition, MoneyError> {
+        let composition =
+            self.repayment_composition_with_claim_limits(from, amount, claim_limits)?;
+        self.apply_debit(from, &composition)?;
+        Ok(composition)
+    }
+
+    pub fn repayment_composition(
+        &self,
         from: AgentId,
         amount: Gold,
     ) -> Result<MoneyComposition, MoneyError> {
@@ -265,9 +424,98 @@ impl MoneySystem {
                 available,
             });
         }
-        let composition = self.debit_plan(from, amount)?;
-        self.apply_debit(from, &composition)?;
-        Ok(composition)
+        self.debit_plan(from, amount)
+    }
+
+    pub fn spendable_total_with_claim_limits(
+        &self,
+        agent: AgentId,
+        claim_limits: &[(BankId, Gold)],
+    ) -> Gold {
+        self.balance(agent)
+            .map(|balance| {
+                balance
+                    .public_fiat
+                    .saturating_add(sum_limited_claims(&balance.demand_claims, claim_limits))
+                    .saturating_add(balance.public_specie)
+            })
+            .unwrap_or(Gold::ZERO)
+    }
+
+    pub fn repayment_composition_with_claim_limits(
+        &self,
+        from: AgentId,
+        amount: Gold,
+        claim_limits: &[(BankId, Gold)],
+    ) -> Result<MoneyComposition, MoneyError> {
+        let available = self.spendable_total_with_claim_limits(from, claim_limits);
+        if available < amount {
+            return Err(MoneyError::InsufficientFunds {
+                agent: from,
+                requested: amount,
+                available,
+            });
+        }
+        self.debit_plan_with_claim_limits(from, amount, claim_limits)
+    }
+
+    pub fn retire_claims_from_payment(
+        &mut self,
+        composition: &MoneyComposition,
+    ) -> Result<Gold, MoneyError> {
+        let amount = checked_sum_claims(&composition.claims).ok_or(MoneyError::Overflow)?;
+        if amount == Gold::ZERO {
+            return Ok(Gold::ZERO);
+        }
+        if self.claims.demand_claims < amount {
+            return Err(MoneyError::ReconciliationFailed);
+        }
+        self.claims.demand_claims = self
+            .claims
+            .demand_claims
+            .checked_sub(amount)
+            .ok_or(MoneyError::Overflow)?;
+        self.refresh_fiduciary();
+        Ok(amount)
+    }
+
+    pub fn absorb_bank_payment(
+        &mut self,
+        composition: &MoneyComposition,
+    ) -> Result<Gold, MoneyError> {
+        self.validate_bank_payment_absorption(composition)?;
+        let claims_retired = self.retire_claims_from_payment(composition)?;
+        self.base.bank_reserves = self
+            .base
+            .bank_reserves
+            .checked_add(composition.specie)
+            .ok_or(MoneyError::Overflow)?;
+        self.base.bank_fiat_reserves = self
+            .base
+            .bank_fiat_reserves
+            .checked_add(composition.fiat)
+            .ok_or(MoneyError::Overflow)?;
+        self.refresh_fiduciary();
+        Ok(claims_retired)
+    }
+
+    pub fn validate_bank_payment_absorption(
+        &self,
+        composition: &MoneyComposition,
+    ) -> Result<(), MoneyError> {
+        let claims = checked_sum_claims(&composition.claims).ok_or(MoneyError::Overflow)?;
+        if self.claims.demand_claims < claims {
+            return Err(MoneyError::ReconciliationFailed);
+        }
+        self.base
+            .bank_reserves
+            .checked_add(composition.specie)
+            .ok_or(MoneyError::Overflow)?;
+        self.base
+            .bank_fiat_reserves
+            .checked_add(composition.fiat)
+            .ok_or(MoneyError::Overflow)?;
+        Ok(())
     }
 
     fn apply_debit(
@@ -276,34 +524,14 @@ impl MoneySystem {
         composition: &MoneyComposition,
     ) -> Result<(), MoneyError> {
         let balance = self.balance_mut(from)?;
-        balance.public_fiat = balance
-            .public_fiat
-            .checked_sub(composition.fiat)
-            .ok_or(MoneyError::Overflow)?;
-        for (bank, claim) in &composition.claims {
-            remove_claim(&mut balance.demand_claims, from, *bank, *claim)?;
-        }
-        balance.public_specie = balance
-            .public_specie
-            .checked_sub(composition.specie)
-            .ok_or(MoneyError::Overflow)?;
-        Ok(())
+        debit_balance(balance, from, composition)
     }
 
     pub fn snapshot(&self) -> MoneyStock {
-        let public_specie = self.balances.iter().fold(Gold::ZERO, |total, balance| {
-            total.saturating_add(balance.public_specie)
-        });
-        let public_fiat = self.balances.iter().fold(Gold::ZERO, |total, balance| {
-            total.saturating_add(balance.public_fiat)
-        });
-        let demand_claims = self.balances.iter().fold(Gold::ZERO, |total, balance| {
-            total.saturating_add(sum_claims(&balance.demand_claims))
-        });
         MoneyStock {
-            public_specie,
-            public_fiat,
-            demand_claims,
+            public_specie: self.derived_public_specie(),
+            public_fiat: self.derived_public_fiat(),
+            demand_claims: self.claims.demand_claims,
             bank_reserves: self
                 .base
                 .bank_reserves
@@ -317,6 +545,14 @@ impl MoneySystem {
         for agent in agents {
             agent.gold = self.spendable_total(agent.id);
         }
+    }
+
+    pub fn reconcile_agent_cache_at(&self, agents: &mut [Agent], index: usize) -> bool {
+        let Some(agent) = agents.get_mut(index) else {
+            return false;
+        };
+        agent.gold = self.spendable_total(agent.id);
+        true
     }
 
     pub fn mirror_public_specie_from_agents(&mut self, agents: &[Agent]) -> Result<(), MoneyError> {
@@ -345,9 +581,35 @@ impl MoneySystem {
     }
 
     pub fn invariants_hold(&self, agents: &[Agent]) -> bool {
+        self.invariants_hold_with_bank_reserves(agents, None)
+    }
+
+    pub fn invariants_hold_with_banks(
+        &self,
+        agents: &[Agent],
+        banks: &[crate::bank::Bank],
+    ) -> bool {
+        let Some(bank_reserves) = banks
+            .iter()
+            .map(|bank| bank.reserves)
+            .try_fold(Gold::ZERO, Gold::checked_add)
+        else {
+            return false;
+        };
+        self.invariants_hold_with_bank_reserves(agents, Some(bank_reserves))
+    }
+
+    fn invariants_hold_with_bank_reserves(
+        &self,
+        agents: &[Agent],
+        bank_reserves: Option<Gold>,
+    ) -> bool {
         let Some(stock) = self.checked_snapshot() else {
             return false;
         };
+        if bank_reserves.is_some_and(|bank_reserves| bank_reserves != self.base.bank_reserves) {
+            return false;
+        }
         let public_specie_reconciles = checked_sum3(
             stock.public_specie,
             self.base.bank_reserves,
@@ -415,6 +677,20 @@ impl MoneySystem {
         })
     }
 
+    fn derived_public_specie(&self) -> Gold {
+        self.base
+            .commodity_base
+            .saturating_sub(self.base.bank_reserves)
+            .saturating_sub(self.base.issuer_gold_vault)
+    }
+
+    fn derived_public_fiat(&self) -> Gold {
+        self.base
+            .fiat_base
+            .saturating_sub(self.base.bank_fiat_reserves)
+            .saturating_sub(self.base.issuer_fiat_unissued)
+    }
+
     fn credited_balance(
         &self,
         to: AgentId,
@@ -436,16 +712,6 @@ impl MoneySystem {
             .checked_add(composition.specie)
             .ok_or(MoneyError::Overflow)?;
         Ok(balance)
-    }
-
-    fn credit_composition(
-        &mut self,
-        to: AgentId,
-        composition: &MoneyComposition,
-    ) -> Result<(), MoneyError> {
-        let balance = self.credited_balance(to, composition)?;
-        self.set_balance(balance);
-        Ok(())
     }
 
     fn debit_plan(&self, agent: AgentId, amount: Gold) -> Result<MoneyComposition, MoneyError> {
@@ -480,6 +746,47 @@ impl MoneySystem {
                 agent,
                 requested: amount,
                 available: balance.spendable_total(),
+            })
+        }
+    }
+
+    fn debit_plan_with_claim_limits(
+        &self,
+        agent: AgentId,
+        amount: Gold,
+        claim_limits: &[(BankId, Gold)],
+    ) -> Result<MoneyComposition, MoneyError> {
+        let balance = self
+            .balance(agent)
+            .ok_or(MoneyError::AgentNotFound(agent))?;
+        let mut remaining = amount;
+        let mut composition = MoneyComposition::default();
+
+        let fiat = balance.public_fiat.min(remaining);
+        composition.fiat = fiat;
+        remaining = remaining.saturating_sub(fiat);
+
+        for (bank, held) in &balance.demand_claims {
+            if remaining == Gold::ZERO {
+                break;
+            }
+            let claim = (*held).min(claim_limit(claim_limits, *bank)).min(remaining);
+            if claim > Gold::ZERO {
+                composition.claims.push((*bank, claim));
+                remaining = remaining.saturating_sub(claim);
+            }
+        }
+
+        let specie = balance.public_specie.min(remaining);
+        composition.specie = specie;
+        remaining = remaining.saturating_sub(specie);
+        if remaining == Gold::ZERO {
+            Ok(composition)
+        } else {
+            Err(MoneyError::InsufficientFunds {
+                agent,
+                requested: amount,
+                available: self.spendable_total_with_claim_limits(agent, claim_limits),
             })
         }
     }
@@ -533,6 +840,8 @@ impl MoneySystem {
 
     fn is_public_specie_only(&self) -> bool {
         self.base.fiat_base == Gold::ZERO
+            && self.base.bank_reserves == Gold::ZERO
+            && self.base.issuer_gold_vault == Gold::ZERO
             && self.base.issuer_fiat_unissued == Gold::ZERO
             && self.base.bank_fiat_reserves == Gold::ZERO
             && self.claims.demand_claims == Gold::ZERO
@@ -610,6 +919,36 @@ fn remove_claim(
     Ok(())
 }
 
+fn debit_balance(
+    balance: &mut AgentMoneyBalance,
+    agent: AgentId,
+    composition: &MoneyComposition,
+) -> Result<(), MoneyError> {
+    let available_fiat = balance.public_fiat;
+    balance.public_fiat =
+        balance
+            .public_fiat
+            .checked_sub(composition.fiat)
+            .ok_or(MoneyError::InsufficientFunds {
+                agent,
+                requested: composition.fiat,
+                available: available_fiat,
+            })?;
+    for (bank, claim) in &composition.claims {
+        remove_claim(&mut balance.demand_claims, agent, *bank, *claim)?;
+    }
+    let available_specie = balance.public_specie;
+    balance.public_specie = balance
+        .public_specie
+        .checked_sub(composition.specie)
+        .ok_or(MoneyError::InsufficientFunds {
+            agent,
+            requested: composition.specie,
+            available: available_specie,
+        })?;
+    Ok(())
+}
+
 fn sum_claims(claims: &[(BankId, Gold)]) -> Gold {
     claims.iter().fold(Gold::ZERO, |total, (_, amount)| {
         total.saturating_add(*amount)
@@ -621,6 +960,20 @@ fn checked_sum_claims(claims: &[(BankId, Gold)]) -> Option<Gold> {
         .iter()
         .map(|(_, amount)| *amount)
         .try_fold(Gold::ZERO, Gold::checked_add)
+}
+
+fn sum_limited_claims(claims: &[(BankId, Gold)], claim_limits: &[(BankId, Gold)]) -> Gold {
+    claims.iter().fold(Gold::ZERO, |total, (bank, amount)| {
+        total.saturating_add((*amount).min(claim_limit(claim_limits, *bank)))
+    })
+}
+
+fn claim_limit(claim_limits: &[(BankId, Gold)], bank: BankId) -> Gold {
+    claim_limits
+        .iter()
+        .find(|(entry, _)| *entry == bank)
+        .map(|(_, limit)| *limit)
+        .unwrap_or(Gold::ZERO)
 }
 
 fn checked_sum3(a: Gold, b: Gold, c: Gold) -> Option<Gold> {
@@ -644,7 +997,9 @@ fn sum_agent_gold(agents: &[Agent]) -> Gold {
 mod tests {
     use super::{BankId, MoneyError, MoneyStock, MoneySystem};
     use crate::agent::{Agent, AgentId, Role};
+    use crate::bank::{Bank, BankPolicy};
     use crate::good::{Gold, Stock};
+    use crate::money::ReserveRatioBps;
 
     fn agent(id: u32, gold: Gold) -> Agent {
         Agent {
@@ -656,6 +1011,21 @@ mod tests {
             hunger_deficit: 0,
             roles: vec![Role::Trader],
             expect: Vec::new(),
+        }
+    }
+
+    fn bank(id: u32, reserves: Gold, demand_deposits: Gold) -> Bank {
+        Bank {
+            id: BankId(id),
+            name: "test bank",
+            reserves,
+            demand_deposits,
+            time_deposits: Gold::ZERO,
+            loans_outstanding: Gold::ZERO,
+            fiduciary_issued: demand_deposits.saturating_sub(reserves),
+            reserve_ratio_bps: ReserveRatioBps::FULL,
+            convertible: true,
+            policy: BankPolicy::default(),
         }
     }
 
@@ -833,5 +1203,50 @@ mod tests {
         assert_eq!(stock.demand_claims, Gold(4));
         assert_eq!(system.base.fiat_base, Gold(2));
         assert_eq!(system.claims.demand_claims, Gold(4));
+    }
+
+    #[test]
+    fn public_specie_mirror_refuses_bank_reserve_state() {
+        let agents = [agent(1, Gold(5))];
+        let mut system = MoneySystem::from_agents_with_bank_reserves(&agents, Gold(1));
+
+        assert_eq!(
+            system.mirror_public_specie_from_agents(&agents),
+            Err(MoneyError::ReconciliationFailed)
+        );
+        assert_eq!(system.base.bank_reserves, Gold(1));
+        assert_eq!(system.base.commodity_base, Gold(6));
+    }
+
+    #[test]
+    fn initial_bank_deposits_are_agent_claims() {
+        let agents = [agent(1, Gold(5)), agent(2, Gold(2))];
+        let banks = [bank(1, Gold(2), Gold(3))];
+
+        let system = MoneySystem::from_agents_with_banks(&agents, &banks).unwrap();
+
+        let holder = system
+            .balances
+            .iter()
+            .find(|balance| balance.agent == AgentId(1))
+            .unwrap();
+        assert_eq!(holder.public_specie, Gold(2));
+        assert_eq!(holder.demand_claims, vec![(BankId(1), Gold(3))]);
+        assert_eq!(system.claims.demand_claims, Gold(3));
+        assert_eq!(system.claims.fiduciary, Gold(1));
+        assert_eq!(system.base.commodity_base, Gold(6));
+        assert_eq!(system.spendable_total(AgentId(1)), Gold(5));
+        assert!(system.invariants_hold_with_banks(&agents, &banks));
+    }
+
+    #[test]
+    fn initial_bank_ledger_reports_public_specie_overflow() {
+        let agents = [agent(1, Gold(u64::MAX)), agent(2, Gold(1))];
+        let banks = [bank(1, Gold::ZERO, Gold::ZERO)];
+
+        assert_eq!(
+            MoneySystem::from_agents_with_banks(&agents, &banks),
+            Err(MoneyError::Overflow)
+        );
     }
 }

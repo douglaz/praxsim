@@ -2,11 +2,28 @@
 
 use std::fmt;
 
+use crate::agent::AgentId;
+use crate::ledger::{BankId, IssuerId};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProjectPlanId(pub u64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct M2ProjectId(pub u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CreditSource {
+    Commodity,
+    BankFiduciary(BankId),
+    FiatCredit(IssuerId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CreditLender {
+    Agent(AgentId),
+    Bank(BankId),
+    Issuer(IssuerId),
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoanPurpose {
@@ -44,6 +61,35 @@ impl DebtPurpose {
         match self {
             DebtPurpose::Consumption => None,
             DebtPurpose::ProjectFunding { project, .. } => *project,
+        }
+    }
+}
+
+impl CreditLender {
+    pub fn agent(self) -> Option<AgentId> {
+        match self {
+            CreditLender::Agent(agent) => Some(agent),
+            CreditLender::Bank(_) | CreditLender::Issuer(_) => None,
+        }
+    }
+}
+
+impl fmt::Display for CreditSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CreditSource::Commodity => f.write_str("Commodity"),
+            CreditSource::BankFiduciary(bank) => write!(f, "BankFiduciary({})", bank.0),
+            CreditSource::FiatCredit(issuer) => write!(f, "FiatCredit({})", issuer.0),
+        }
+    }
+}
+
+impl fmt::Display for CreditLender {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CreditLender::Agent(agent) => write!(f, "Agent({})", agent.0),
+            CreditLender::Bank(bank) => write!(f, "Bank({})", bank.0),
+            CreditLender::Issuer(issuer) => write!(f, "Issuer({})", issuer.0),
         }
     }
 }

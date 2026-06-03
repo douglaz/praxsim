@@ -87,4 +87,7 @@ pub struct M3Record {
     pub fiduciary: Gold,
     pub time_deposits: Gold,
     pub tms: Gold,
+    pub bank_credit_issued: Gold,
+    pub credit_retired: Gold,
+    pub bank_loan_trades: u32,
 }

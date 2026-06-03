@@ -4,9 +4,12 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::agent::{Agent, AgentId};
+use crate::bank::Bank;
 use crate::good::Gold;
+use crate::ledger::{BankId, MoneyComposition, MoneySystem};
+use crate::money::Regime;
 use crate::project::Tick;
-use crate::purpose::{DebtPurpose, LoanPurpose, M2ProjectId};
+use crate::purpose::{CreditLender, CreditSource, DebtPurpose, LoanPurpose, M2ProjectId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DebtId(pub u64);
@@ -21,7 +24,7 @@ pub enum DebtState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DebtContract {
     pub id: DebtId,
-    pub lender: AgentId,
+    pub lender: CreditLender,
     pub borrower: AgentId,
     pub opened_tick: Tick,
     pub due_tick: Tick,
@@ -30,6 +33,7 @@ pub struct DebtContract {
     pub paid: Gold,
     pub state: DebtState,
     pub purpose: DebtPurpose,
+    pub funding: CreditSource,
 }
 
 impl DebtContract {
@@ -51,6 +55,7 @@ pub enum LoanSide {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoanOrder {
     pub agent: AgentId,
+    pub lender: CreditLender,
     pub side: LoanSide,
     pub present: Gold,
     pub future_limit: Gold,
@@ -58,12 +63,13 @@ pub struct LoanOrder {
     pub seq: u64,
     pub expires_tick: u64,
     pub purpose: LoanPurpose,
+    pub funding: CreditSource,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoanTrade {
     pub tick: u64,
-    pub lender: AgentId,
+    pub lender: CreditLender,
     pub borrower: AgentId,
     pub present: Gold,
     pub future_due: Gold,
@@ -71,6 +77,7 @@ pub struct LoanTrade {
     pub debt: DebtId,
     pub purpose: LoanPurpose,
     pub project: Option<M2ProjectId>,
+    pub funding: CreditSource,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -79,12 +86,14 @@ pub struct DebtSettlementSummary {
     pub defaulted: u32,
     pub paid: Gold,
     pub unpaid: Gold,
+    pub credit_retired: Gold,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LoanReservations {
     present_gold: Vec<(AgentId, Gold)>,
     future_due: Vec<(AgentId, u8, Gold)>,
+    bank_fiduciary_this_tick: Vec<(BankId, Gold)>,
 }
 
 impl LoanReservations {
@@ -122,13 +131,22 @@ impl LoanReservations {
     pub fn reserve_order(&mut self, agents: &[Agent], order: &LoanOrder) -> bool {
         match order.side {
             LoanSide::Lend => {
+                if !matches!(order.funding, CreditSource::Commodity) {
+                    return true;
+                }
+                let CreditLender::Agent(lender) = order.lender else {
+                    return false;
+                };
                 let Some(agent) = agents.iter().find(|agent| agent.id == order.agent) else {
                     return false;
                 };
-                if agent.gold.saturating_sub(self.reserved_gold(order.agent)) < order.present {
+                if agent.id != lender {
                     return false;
                 }
-                self.add_present(order.agent, order.present);
+                if agent.gold.saturating_sub(self.reserved_gold(lender)) < order.present {
+                    return false;
+                }
+                self.add_present(lender, order.present);
                 true
             }
             LoanSide::Borrow => {
@@ -138,15 +156,81 @@ impl LoanReservations {
         }
     }
 
+    pub fn reserve_order_m3(
+        &mut self,
+        agents: &[Agent],
+        order: &LoanOrder,
+        banks: &[Bank],
+        regime: Regime,
+    ) -> bool {
+        if matches!(order.side, LoanSide::Lend)
+            && matches!(order.funding, CreditSource::BankFiduciary(_))
+        {
+            let CreditLender::Bank(bank_id) = order.lender else {
+                return false;
+            };
+            if order.funding != CreditSource::BankFiduciary(bank_id) {
+                return false;
+            }
+            let Some(bank) = banks.iter().find(|bank| bank.id == bank_id) else {
+                return false;
+            };
+            return self.bank_fiduciary_capacity(bank, regime) >= order.present;
+        }
+        self.reserve_order(agents, order)
+    }
+
+    pub fn reset_tick_bank_fiduciary(&mut self) {
+        self.bank_fiduciary_this_tick.clear();
+    }
+
+    pub fn reserved_bank_fiduciary(&self, bank: BankId) -> Gold {
+        self.bank_fiduciary_this_tick
+            .iter()
+            .find(|(entry, _)| *entry == bank)
+            .map(|(_, amount)| *amount)
+            .unwrap_or(Gold::ZERO)
+    }
+
+    pub fn bank_fiduciary_capacity(&self, bank: &Bank, regime: Regime) -> Gold {
+        bank.fiduciary_lend_capacity(regime)
+            .saturating_sub(self.reserved_bank_fiduciary(bank.id))
+    }
+
     pub fn release_order(&mut self, order: &LoanOrder) {
         match order.side {
-            LoanSide::Lend => self.release_present(order.agent, order.present),
+            LoanSide::Lend => {
+                if let CreditLender::Agent(lender) = order.lender {
+                    self.release_present(lender, order.present);
+                }
+            }
             LoanSide::Borrow => self.release_future(order.agent, order.horizon, order.future_limit),
         }
     }
 
     fn release_filled(&mut self, order: &LoanOrder) {
         self.release_order(order);
+    }
+
+    fn commit_bank_fiduciary(&mut self, bank: BankId, amount: Gold) -> bool {
+        if amount == Gold::ZERO {
+            return true;
+        }
+        if let Some((_, issued)) = self
+            .bank_fiduciary_this_tick
+            .iter_mut()
+            .find(|(entry, _)| *entry == bank)
+        {
+            let Some(total) = issued.checked_add(amount) else {
+                return false;
+            };
+            *issued = total;
+        } else {
+            self.bank_fiduciary_this_tick.push((bank, amount));
+            self.bank_fiduciary_this_tick
+                .sort_by_key(|(entry, _)| *entry);
+        }
+        true
     }
 
     fn add_present(&mut self, agent: AgentId, amount: Gold) {
@@ -203,6 +287,16 @@ pub struct LoanOrderBook {
     pub tape: Vec<LoanTrade>,
 }
 
+pub struct LoanM3Context<'a> {
+    pub agents: &'a mut [Agent],
+    pub reservations: &'a mut LoanReservations,
+    pub debts: &'a mut Vec<DebtContract>,
+    pub next_debt_id: &'a mut u64,
+    pub money_system: &'a mut MoneySystem,
+    pub banks: &'a mut [Bank],
+    pub regime: Regime,
+}
+
 impl LoanOrderBook {
     pub fn new() -> Self {
         Self {
@@ -215,34 +309,66 @@ impl LoanOrderBook {
 
     pub fn add_order(
         &mut self,
-        mut order: LoanOrder,
+        order: LoanOrder,
         tick: u64,
         agents: &mut [Agent],
         reservations: &mut LoanReservations,
         debts: &mut Vec<DebtContract>,
         next_debt_id: &mut u64,
     ) -> Vec<LoanTrade> {
+        let mut settlement = LoanSettlement {
+            agents,
+            reservations,
+            debts,
+            next_debt_id,
+            money_system: None,
+            banks: None,
+            regime: Regime::SoundGold,
+        };
+        self.add_order_inner(order, tick, &mut settlement)
+    }
+
+    pub fn add_order_m3(
+        &mut self,
+        order: LoanOrder,
+        tick: u64,
+        context: LoanM3Context<'_>,
+    ) -> Vec<LoanTrade> {
+        let mut settlement = LoanSettlement {
+            agents: context.agents,
+            reservations: context.reservations,
+            debts: context.debts,
+            next_debt_id: context.next_debt_id,
+            money_system: Some(context.money_system),
+            banks: Some(context.banks),
+            regime: context.regime,
+        };
+        self.add_order_inner(order, tick, &mut settlement)
+    }
+
+    fn add_order_inner(
+        &mut self,
+        mut order: LoanOrder,
+        tick: u64,
+        settlement: &mut LoanSettlement<'_>,
+    ) -> Vec<LoanTrade> {
         if order.present == Gold::ZERO
             || order.future_limit == Gold::ZERO
             || order.horizon == 0
             || order.expires_tick <= tick
         {
-            reservations.release_order(&order);
+            settlement.reservations.release_order(&order);
             return Vec::new();
         }
 
         let trades = match order.side {
-            LoanSide::Borrow => {
-                self.match_borrow(&mut order, tick, agents, reservations, debts, next_debt_id)
-            }
-            LoanSide::Lend => {
-                self.match_lend(&mut order, tick, agents, reservations, debts, next_debt_id)
-            }
+            LoanSide::Borrow => self.match_borrow(&mut order, tick, settlement),
+            LoanSide::Lend => self.match_lend(&mut order, tick, settlement),
         };
 
         if !trades
             .iter()
-            .any(|trade| trade.lender == order.agent || trade.borrower == order.agent)
+            .any(|trade| trade.lender == order.lender || trade.borrower == order.agent)
         {
             self.insert(order);
         }
@@ -284,7 +410,7 @@ impl LoanOrderBook {
 
     pub fn has_live(&self, agent: AgentId, side: LoanSide, present: Gold, horizon: u8) -> bool {
         let matches_order = |order: &LoanOrder| {
-            order.agent == agent
+            is_agent_order_for(order, agent)
                 && order.side == side
                 && order.present == present
                 && order.horizon == horizon
@@ -304,7 +430,7 @@ impl LoanOrderBook {
         purpose: &LoanPurpose,
     ) -> bool {
         let matches_order = |order: &LoanOrder| {
-            order.agent == agent
+            is_agent_order_for(order, agent)
                 && order.side == side
                 && order.present == present
                 && order.horizon == horizon
@@ -314,6 +440,21 @@ impl LoanOrderBook {
             LoanSide::Lend => self.lends.values().any(matches_order),
             LoanSide::Borrow => self.borrows.values().any(matches_order),
         }
+    }
+
+    pub fn has_live_lender(
+        &self,
+        lender: CreditLender,
+        present: Gold,
+        horizon: u8,
+        funding: CreditSource,
+    ) -> bool {
+        self.lends.values().any(|order| {
+            order.lender == lender
+                && order.present == present
+                && order.horizon == horizon
+                && order.funding == funding
+        })
     }
 
     pub fn live_order_counts(&self) -> (u32, u32) {
@@ -327,10 +468,7 @@ impl LoanOrderBook {
         &mut self,
         order: &mut LoanOrder,
         tick: u64,
-        agents: &mut [Agent],
-        reservations: &mut LoanReservations,
-        debts: &mut Vec<DebtContract>,
-        next_debt_id: &mut u64,
+        settlement: &mut LoanSettlement<'_>,
     ) -> Vec<LoanTrade> {
         let mut trades = Vec::new();
         let mut skipped_resting = BTreeSet::new();
@@ -343,10 +481,7 @@ impl LoanOrderBook {
                 if resting.future_limit > order.future_limit {
                     break;
                 }
-                if resting.present == order.present
-                    && resting.horizon == order.horizon
-                    && resting.agent != order.agent
-                {
+                if loan_orders_can_match(resting, order) {
                     selected = Some((*key, resting.clone()));
                     break;
                 }
@@ -356,14 +491,8 @@ impl LoanOrderBook {
             };
             self.lends.remove(&key);
             self.live_seqs.remove(&resting.seq);
-            let mut settlement = LoanSettlement {
-                agents,
-                reservations,
-                debts,
-                next_debt_id,
-            };
             let Some(trade) =
-                apply_loan_trade(tick, &resting, order, resting.future_limit, &mut settlement)
+                apply_loan_trade(tick, &resting, order, resting.future_limit, settlement)
             else {
                 skipped_resting.insert(resting.seq);
                 self.insert(resting);
@@ -379,10 +508,7 @@ impl LoanOrderBook {
         &mut self,
         order: &mut LoanOrder,
         tick: u64,
-        agents: &mut [Agent],
-        reservations: &mut LoanReservations,
-        debts: &mut Vec<DebtContract>,
-        next_debt_id: &mut u64,
+        settlement: &mut LoanSettlement<'_>,
     ) -> Vec<LoanTrade> {
         let mut trades = Vec::new();
         let mut skipped_resting = BTreeSet::new();
@@ -395,10 +521,7 @@ impl LoanOrderBook {
                 if resting.future_limit < order.future_limit {
                     break;
                 }
-                if resting.present == order.present
-                    && resting.horizon == order.horizon
-                    && resting.agent != order.agent
-                {
+                if loan_orders_can_match(order, resting) {
                     selected = Some((*key, resting.clone()));
                     break;
                 }
@@ -408,14 +531,8 @@ impl LoanOrderBook {
             };
             self.borrows.remove(&key);
             self.live_seqs.remove(&resting.seq);
-            let mut settlement = LoanSettlement {
-                agents,
-                reservations,
-                debts,
-                next_debt_id,
-            };
             let Some(trade) =
-                apply_loan_trade(tick, order, &resting, resting.future_limit, &mut settlement)
+                apply_loan_trade(tick, order, &resting, resting.future_limit, settlement)
             else {
                 skipped_resting.insert(resting.seq);
                 self.insert(resting);
@@ -452,6 +569,9 @@ struct LoanSettlement<'a> {
     reservations: &'a mut LoanReservations,
     debts: &'a mut Vec<DebtContract>,
     next_debt_id: &'a mut u64,
+    money_system: Option<&'a mut MoneySystem>,
+    banks: Option<&'a mut [Bank]>,
+    regime: Regime,
 }
 
 fn apply_loan_trade(
@@ -461,33 +581,53 @@ fn apply_loan_trade(
     future_due: Gold,
     settlement: &mut LoanSettlement<'_>,
 ) -> Option<LoanTrade> {
-    if lend.agent == borrow.agent
-        || lend.side != LoanSide::Lend
+    if lend.side != LoanSide::Lend
         || borrow.side != LoanSide::Borrow
-        || lend.present != borrow.present
-        || lend.horizon != borrow.horizon
+        || !loan_orders_can_match(lend, borrow)
     {
+        return None;
+    }
+    if let CreditLender::Agent(lender) = lend.lender {
+        if lender == borrow.agent {
+            return None;
+        }
+    }
+    if lend.funding != expected_funding_for_lender(lend.lender) {
         return None;
     }
     let id = DebtId(*settlement.next_debt_id);
     let next_debt_id = settlement.next_debt_id.checked_add(1)?;
-    let agent_index = sorted_agent_index(settlement.agents);
-    let lender_pos = agent_position(&agent_index, lend.agent)?;
-    let borrower_pos = agent_position(&agent_index, borrow.agent)?;
-    if lender_pos == borrower_pos || settlement.agents[lender_pos].gold < lend.present {
-        return None;
-    }
-    let borrower_gold = settlement.agents[borrower_pos]
-        .gold
-        .checked_add(lend.present)?;
-    let lender_gold = settlement.agents[lender_pos]
-        .gold
-        .checked_sub(lend.present)?;
 
-    settlement.reservations.release_filled(lend);
-    settlement.reservations.release_filled(borrow);
-    settlement.agents[lender_pos].gold = lender_gold;
-    settlement.agents[borrower_pos].gold = borrower_gold;
+    match lend.funding {
+        CreditSource::Commodity => apply_commodity_loan(lend, borrow, settlement)?,
+        CreditSource::BankFiduciary(bank_id) => {
+            let CreditLender::Bank(lender_bank) = lend.lender else {
+                return None;
+            };
+            if lender_bank != bank_id {
+                return None;
+            }
+            let borrower_pos = settlement
+                .agents
+                .iter()
+                .position(|agent| agent.id == borrow.agent)?;
+            let money_system = settlement.money_system.as_deref_mut()?;
+            let banks = settlement.banks.as_deref_mut()?;
+            apply_bank_fiduciary_loan(
+                money_system,
+                banks,
+                settlement.reservations,
+                settlement.regime,
+                bank_id,
+                borrow.agent,
+                lend.present,
+            )?;
+            money_system.reconcile_agent_cache_at(settlement.agents, borrower_pos);
+            settlement.reservations.release_filled(lend);
+            settlement.reservations.release_filled(borrow);
+        }
+        CreditSource::FiatCredit(_) => return None,
+    }
 
     *settlement.next_debt_id = next_debt_id;
     let purpose = match borrow.purpose {
@@ -499,7 +639,7 @@ fn apply_loan_trade(
     };
     let debt = DebtContract {
         id,
-        lender: lend.agent,
+        lender: lend.lender,
         borrower: borrow.agent,
         opened_tick: Tick(tick),
         due_tick: Tick(tick.saturating_add(u64::from(lend.horizon))),
@@ -508,12 +648,13 @@ fn apply_loan_trade(
         paid: Gold::ZERO,
         state: DebtState::Open,
         purpose,
+        funding: lend.funding,
     };
     settlement.debts.push(debt);
 
     Some(LoanTrade {
         tick,
-        lender: lend.agent,
+        lender: lend.lender,
         borrower: borrow.agent,
         present: lend.present,
         future_due,
@@ -521,7 +662,95 @@ fn apply_loan_trade(
         debt: id,
         purpose: borrow.purpose.clone(),
         project: None,
+        funding: lend.funding,
     })
+}
+
+fn expected_funding_for_lender(lender: CreditLender) -> CreditSource {
+    match lender {
+        CreditLender::Agent(_) => CreditSource::Commodity,
+        CreditLender::Bank(bank) => CreditSource::BankFiduciary(bank),
+        CreditLender::Issuer(issuer) => CreditSource::FiatCredit(issuer),
+    }
+}
+
+fn is_agent_order_for(order: &LoanOrder, agent: AgentId) -> bool {
+    order.agent == agent
+        && order.funding == CreditSource::Commodity
+        && matches!(order.lender, CreditLender::Agent(lender) if lender == agent)
+}
+
+fn loan_orders_can_match(lend: &LoanOrder, borrow: &LoanOrder) -> bool {
+    lend.present == borrow.present
+        && lend.horizon == borrow.horizon
+        && !matches!(lend.lender, CreditLender::Agent(lender) if lender == borrow.agent)
+}
+
+fn apply_commodity_loan(
+    lend: &LoanOrder,
+    borrow: &LoanOrder,
+    settlement: &mut LoanSettlement<'_>,
+) -> Option<()> {
+    let CreditLender::Agent(lender) = lend.lender else {
+        return None;
+    };
+    let agent_index = sorted_agent_index(settlement.agents);
+    let lender_pos = agent_position(&agent_index, lender)?;
+    let borrower_pos = agent_position(&agent_index, borrow.agent)?;
+    if lender_pos == borrower_pos {
+        return None;
+    }
+    if let Some(money_system) = settlement.money_system.as_deref_mut() {
+        money_system
+            .transfer_spendable(lender, borrow.agent, lend.present)
+            .ok()?;
+        money_system.reconcile_agent_cache_at(settlement.agents, lender_pos);
+        money_system.reconcile_agent_cache_at(settlement.agents, borrower_pos);
+    } else {
+        if settlement.agents[lender_pos].gold < lend.present {
+            return None;
+        }
+        let borrower_gold = settlement.agents[borrower_pos]
+            .gold
+            .checked_add(lend.present)?;
+        let lender_gold = settlement.agents[lender_pos]
+            .gold
+            .checked_sub(lend.present)?;
+        settlement.agents[lender_pos].gold = lender_gold;
+        settlement.agents[borrower_pos].gold = borrower_gold;
+    }
+    settlement.reservations.release_filled(lend);
+    settlement.reservations.release_filled(borrow);
+    Some(())
+}
+
+fn apply_bank_fiduciary_loan(
+    money_system: &mut MoneySystem,
+    banks: &mut [Bank],
+    reservations: &mut LoanReservations,
+    regime: Regime,
+    bank_id: BankId,
+    borrower: AgentId,
+    amount: Gold,
+) -> Option<()> {
+    let bank_pos = banks.iter().position(|bank| bank.id == bank_id)?;
+    if reservations.bank_fiduciary_capacity(&banks[bank_pos], regime) < amount {
+        return None;
+    }
+    let mut staged_money = money_system.clone();
+    let mut staged_bank = banks[bank_pos].clone();
+
+    staged_money
+        .issue_demand_claim(bank_id, borrower, amount, Gold::ZERO)
+        .ok()?;
+    staged_bank.record_fiduciary_loan(regime, amount).ok()?;
+    if !reservations.commit_bank_fiduciary(bank_id, amount) {
+        return None;
+    }
+
+    *money_system = staged_money;
+    banks[bank_pos] = staged_bank;
+    Some(())
 }
 
 pub fn settle_due_debts(
@@ -535,7 +764,10 @@ pub fn settle_due_debts(
         if debt.state != DebtState::Open || debt.due_tick > tick {
             continue;
         }
-        let Some(lender_pos) = agent_position(&agent_index, debt.lender) else {
+        let CreditLender::Agent(lender) = debt.lender else {
+            continue;
+        };
+        let Some(lender_pos) = agent_position(&agent_index, lender) else {
             continue;
         };
         let Some(borrower_pos) = agent_position(&agent_index, debt.borrower) else {
@@ -586,6 +818,234 @@ pub fn settle_due_debts(
     summary
 }
 
+pub fn settle_due_debts_m3(
+    agents: &mut [Agent],
+    debts: &mut [DebtContract],
+    tick: Tick,
+    money_system: &mut MoneySystem,
+    banks: &mut [Bank],
+) -> DebtSettlementSummary {
+    let mut summary = DebtSettlementSummary::default();
+    for debt in debts.iter_mut() {
+        if debt.state != DebtState::Open || debt.due_tick > tick {
+            continue;
+        }
+        let owed = debt.remaining_due();
+        if owed == Gold::ZERO {
+            debt.state = DebtState::Settled;
+            summary.settled += 1;
+            continue;
+        }
+
+        match debt.funding {
+            CreditSource::Commodity => {
+                settle_commodity_debt_m3(debt, owed, money_system, &mut summary)
+            }
+            CreditSource::BankFiduciary(bank_id) => {
+                settle_bank_debt_m3(debt, owed, money_system, banks, bank_id, &mut summary)
+            }
+            CreditSource::FiatCredit(_) => {
+                debt.state = DebtState::Defaulted;
+                summary.defaulted += 1;
+                summary.unpaid = summary.unpaid.saturating_add(owed);
+            }
+        }
+    }
+    money_system.reconcile_agent_cache(agents);
+    summary
+}
+
+fn settle_commodity_debt_m3(
+    debt: &mut DebtContract,
+    owed: Gold,
+    money_system: &mut MoneySystem,
+    summary: &mut DebtSettlementSummary,
+) {
+    let CreditLender::Agent(lender) = debt.lender else {
+        debt.state = DebtState::Defaulted;
+        summary.defaulted += 1;
+        summary.unpaid = summary.unpaid.saturating_add(owed);
+        return;
+    };
+    let payment = money_system.spendable_total(debt.borrower).min(owed);
+    if payment > Gold::ZERO
+        && money_system
+            .transfer_spendable(debt.borrower, lender, payment)
+            .is_ok()
+    {
+        debt.paid = debt.paid.saturating_add(payment);
+        summary.paid = summary.paid.saturating_add(payment);
+    }
+    finish_settlement(debt, summary);
+}
+
+fn settle_bank_debt_m3(
+    debt: &mut DebtContract,
+    owed: Gold,
+    money_system: &mut MoneySystem,
+    banks: &mut [Bank],
+    bank_id: BankId,
+    summary: &mut DebtSettlementSummary,
+) {
+    if debt.lender != CreditLender::Bank(bank_id) {
+        debt.state = DebtState::Defaulted;
+        summary.defaulted += 1;
+        summary.unpaid = summary.unpaid.saturating_add(owed);
+        return;
+    }
+    let claim_limits = bank_payment_claim_limits(banks, bank_id);
+    let payment =
+        owed.min(money_system.spendable_total_with_claim_limits(debt.borrower, &claim_limits));
+    if payment > Gold::ZERO {
+        let principal_left = debt.principal.saturating_sub(debt.paid.min(debt.principal));
+        let principal_retired = principal_left.min(payment);
+        if let Ok(composition) = money_system.repayment_composition_with_claim_limits(
+            debt.borrower,
+            payment,
+            &claim_limits,
+        ) {
+            if validate_bank_debt_payment(
+                money_system,
+                banks,
+                bank_id,
+                &composition,
+                principal_retired,
+            )
+            .is_some()
+            {
+                let mut staged_money = money_system.clone();
+                let mut staged_banks = banks.to_vec();
+                let Some(debited) = staged_money
+                    .debit_for_repayment_with_claim_limits(debt.borrower, payment, &claim_limits)
+                    .ok()
+                else {
+                    finish_settlement(debt, summary);
+                    return;
+                };
+                debug_assert_eq!(debited, composition);
+                let Some(credit_retired) = apply_bank_debt_payment(
+                    &mut staged_money,
+                    &mut staged_banks,
+                    bank_id,
+                    &composition,
+                    principal_retired,
+                ) else {
+                    finish_settlement(debt, summary);
+                    return;
+                };
+                *money_system = staged_money;
+                banks.clone_from_slice(&staged_banks);
+                debt.paid = debt.paid.checked_add(payment).unwrap_or(debt.due);
+                summary.paid = summary.paid.saturating_add(payment);
+                summary.credit_retired = summary.credit_retired.saturating_add(credit_retired);
+            }
+        }
+    }
+    finish_settlement(debt, summary);
+}
+
+fn validate_bank_debt_payment(
+    money_system: &MoneySystem,
+    banks: &[Bank],
+    lender_bank_id: BankId,
+    composition: &MoneyComposition,
+    principal_retired: Gold,
+) -> Option<()> {
+    money_system
+        .validate_bank_payment_absorption(composition)
+        .ok()?;
+    for (claim_bank_id, claim) in &composition.claims {
+        let claim_bank = banks.iter().find(|bank| bank.id == *claim_bank_id)?;
+        if claim_bank.demand_deposits < *claim {
+            return None;
+        }
+        if *claim_bank_id != lender_bank_id && claim_bank.reserves < *claim {
+            return None;
+        }
+    }
+    let lender_bank = banks.iter().find(|bank| bank.id == lender_bank_id)?;
+    lender_bank
+        .reserves
+        .checked_add(lender_reserve_credit_from_payment(
+            lender_bank_id,
+            composition,
+        )?)?;
+    if lender_bank.loans_outstanding < principal_retired {
+        return None;
+    }
+    Some(())
+}
+
+fn apply_bank_debt_payment(
+    money_system: &mut MoneySystem,
+    banks: &mut [Bank],
+    lender_bank_id: BankId,
+    composition: &MoneyComposition,
+    principal_retired: Gold,
+) -> Option<Gold> {
+    money_system.absorb_bank_payment(composition).ok()?;
+    let lender_pos = banks.iter().position(|bank| bank.id == lender_bank_id)?;
+    let mut lender_reserve_credit = composition.specie;
+
+    for (claim_bank_id, claim) in &composition.claims {
+        let claim_pos = banks.iter().position(|bank| bank.id == *claim_bank_id)?;
+        if *claim_bank_id == lender_bank_id {
+            banks[claim_pos].retire_demand_deposit(*claim).ok()?;
+        } else {
+            banks[claim_pos].retire_redeemed_claim(*claim).ok()?;
+            banks[claim_pos].debit_reserves(*claim).ok()?;
+            lender_reserve_credit = lender_reserve_credit.checked_add(*claim)?;
+        }
+    }
+    banks[lender_pos]
+        .credit_reserves(lender_reserve_credit)
+        .ok()?;
+    let lender_bank = banks.iter_mut().find(|bank| bank.id == lender_bank_id)?;
+    let credit_retired = lender_bank
+        .retire_fiduciary_principal(principal_retired)
+        .ok()?;
+    Some(credit_retired)
+}
+
+fn bank_payment_claim_limits(banks: &[Bank], lender_bank_id: BankId) -> Vec<(BankId, Gold)> {
+    let mut limits = banks
+        .iter()
+        .filter_map(|bank| {
+            let limit = if bank.id == lender_bank_id {
+                bank.demand_deposits
+            } else {
+                bank.demand_deposits.min(bank.reserves)
+            };
+            (limit > Gold::ZERO).then_some((bank.id, limit))
+        })
+        .collect::<Vec<_>>();
+    limits.sort_by_key(|(bank, _)| *bank);
+    limits
+}
+
+fn lender_reserve_credit_from_payment(
+    lender_bank_id: BankId,
+    composition: &MoneyComposition,
+) -> Option<Gold> {
+    composition
+        .claims
+        .iter()
+        .filter(|(claim_bank_id, _)| *claim_bank_id != lender_bank_id)
+        .map(|(_, claim)| *claim)
+        .try_fold(composition.specie, Gold::checked_add)
+}
+
+fn finish_settlement(debt: &mut DebtContract, summary: &mut DebtSettlementSummary) {
+    if debt.paid >= debt.due {
+        debt.state = DebtState::Settled;
+        summary.settled += 1;
+    } else {
+        debt.state = DebtState::Defaulted;
+        summary.defaulted += 1;
+        summary.unpaid = summary.unpaid.saturating_add(debt.remaining_due());
+    }
+}
+
 fn sorted_agent_index(agents: &[Agent]) -> Vec<(AgentId, usize)> {
     let mut index = agents
         .iter()
@@ -606,13 +1066,17 @@ fn agent_position(index: &[(AgentId, usize)], agent: AgentId) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::{
-        settle_due_debts, DebtContract, DebtId, DebtState, LoanOrder, LoanOrderBook,
-        LoanReservations, LoanSide,
+        settle_due_debts, settle_due_debts_m3, DebtContract, DebtId, DebtState, LoanM3Context,
+        LoanOrder, LoanOrderBook, LoanReservations, LoanSide,
     };
     use crate::agent::{Agent, AgentId, Role, Want, WantKind};
+    use crate::bank::{Bank, BankPolicy};
     use crate::good::{Gold, Horizon, Stock, GOLD};
+    use crate::ledger::{BankId, MoneySystem};
+    use crate::money::{Regime, ReserveRatioBps};
     use crate::project::Tick;
-    use crate::purpose::{DebtPurpose, LoanPurpose};
+    use crate::purpose::{CreditLender, CreditSource, DebtPurpose, LoanPurpose};
+    use crate::report::render_loan_tape;
 
     fn agent(id: u32, gold: Gold) -> Agent {
         Agent {
@@ -635,6 +1099,7 @@ mod tests {
     fn order(agent: u32, side: LoanSide, future_limit: Gold, seq: u64) -> LoanOrder {
         LoanOrder {
             agent: AgentId(agent),
+            lender: CreditLender::Agent(AgentId(agent)),
             side,
             present: Gold(1),
             future_limit,
@@ -642,7 +1107,58 @@ mod tests {
             seq,
             expires_tick: 3,
             purpose: LoanPurpose::Consumption,
+            funding: CreditSource::Commodity,
         }
+    }
+
+    fn bank() -> Bank {
+        Bank {
+            id: BankId(1),
+            name: "test bank",
+            reserves: Gold::ZERO,
+            demand_deposits: Gold::ZERO,
+            time_deposits: Gold::ZERO,
+            loans_outstanding: Gold::ZERO,
+            fiduciary_issued: Gold::ZERO,
+            reserve_ratio_bps: ReserveRatioBps(0),
+            convertible: true,
+            policy: BankPolicy {
+                max_new_fiduciary_per_tick: Gold(5),
+                loan_present: Gold(1),
+                loan_horizon: 4,
+                loan_future_due: Gold(1),
+                enabled: true,
+            },
+        }
+    }
+
+    fn bank_lend(seq: u64) -> LoanOrder {
+        LoanOrder {
+            agent: AgentId(u32::MAX - 1),
+            lender: CreditLender::Bank(BankId(1)),
+            side: LoanSide::Lend,
+            present: Gold(1),
+            future_limit: Gold(1),
+            horizon: 4,
+            seq,
+            expires_tick: 3,
+            purpose: LoanPurpose::Consumption,
+            funding: CreditSource::BankFiduciary(BankId(1)),
+        }
+    }
+
+    macro_rules! loan_m3_context {
+        ($agents:expr, $reservations:expr, $debts:expr, $next_debt_id:expr, $money:expr, $banks:expr) => {
+            LoanM3Context {
+                agents: $agents,
+                reservations: $reservations,
+                debts: $debts,
+                next_debt_id: $next_debt_id,
+                money_system: $money,
+                banks: $banks,
+                regime: Regime::FractionalConvertible,
+            }
+        };
     }
 
     #[test]
@@ -762,7 +1278,7 @@ mod tests {
         );
 
         assert_eq!(trades.len(), 1);
-        assert_eq!(trades[0].lender, AgentId(3));
+        assert_eq!(trades[0].lender, CreditLender::Agent(AgentId(3)));
         assert_eq!(agents[2].gold, Gold(4));
         assert_eq!(agents[1].gold, Gold(5));
     }
@@ -831,7 +1347,7 @@ mod tests {
         let mut agents = vec![agent(1, Gold(0)), agent(2, Gold(5))];
         let mut debts = vec![DebtContract {
             id: DebtId(1),
-            lender: AgentId(1),
+            lender: CreditLender::Agent(AgentId(1)),
             borrower: AgentId(2),
             opened_tick: Tick(0),
             due_tick: Tick(1),
@@ -840,6 +1356,7 @@ mod tests {
             paid: Gold::ZERO,
             state: DebtState::Open,
             purpose: DebtPurpose::Consumption,
+            funding: CreditSource::Commodity,
         }];
 
         let summary = settle_due_debts(&mut agents, &mut debts, Tick(1));
@@ -858,7 +1375,7 @@ mod tests {
             .fold(Gold::ZERO, |total, agent| total.saturating_add(agent.gold));
         let mut debts = vec![DebtContract {
             id: DebtId(1),
-            lender: AgentId(1),
+            lender: CreditLender::Agent(AgentId(1)),
             borrower: AgentId(2),
             opened_tick: Tick(0),
             due_tick: Tick(1),
@@ -867,6 +1384,7 @@ mod tests {
             paid: Gold::ZERO,
             state: DebtState::Open,
             purpose: DebtPurpose::Consumption,
+            funding: CreditSource::Commodity,
         }];
 
         let summary = settle_due_debts(&mut agents, &mut debts, Tick(1));
@@ -886,7 +1404,7 @@ mod tests {
         let mut agents = vec![agent(1, Gold(u64::MAX)), agent(2, Gold(1))];
         let mut debts = vec![DebtContract {
             id: DebtId(1),
-            lender: AgentId(1),
+            lender: CreditLender::Agent(AgentId(1)),
             borrower: AgentId(2),
             opened_tick: Tick(0),
             due_tick: Tick(1),
@@ -895,6 +1413,7 @@ mod tests {
             paid: Gold::ZERO,
             state: DebtState::Open,
             purpose: DebtPurpose::Consumption,
+            funding: CreditSource::Commodity,
         }];
 
         let summary = settle_due_debts(&mut agents, &mut debts, Tick(1));
@@ -905,5 +1424,820 @@ mod tests {
         assert_eq!(agents[1].gold, Gold(1));
         assert_eq!(debts[0].paid, Gold::ZERO);
         assert_eq!(debts[0].state, DebtState::Defaulted);
+    }
+
+    #[test]
+    fn agent_commodity_loan_still_transfers_existing_money() {
+        let mut agents = vec![agent(1, Gold(5)), agent(2, Gold::ZERO)];
+        let mut money = MoneySystem::from_agents(&agents);
+        let mut reservations = LoanReservations::new();
+        let mut book = LoanOrderBook::new();
+        let mut debts = Vec::new();
+        let mut next_debt_id = 1;
+        let mut banks = Vec::new();
+
+        let lend = order(1, LoanSide::Lend, Gold(2), 1);
+        assert!(reservations.reserve_order(&agents, &lend));
+        assert!(book
+            .add_order_m3(
+                lend,
+                0,
+                loan_m3_context!(
+                    &mut agents,
+                    &mut reservations,
+                    &mut debts,
+                    &mut next_debt_id,
+                    &mut money,
+                    &mut banks
+                ),
+            )
+            .is_empty());
+        let borrow = order(2, LoanSide::Borrow, Gold(3), 2);
+        assert!(reservations.reserve_order(&agents, &borrow));
+        let trades = book.add_order_m3(
+            borrow,
+            0,
+            loan_m3_context!(
+                &mut agents,
+                &mut reservations,
+                &mut debts,
+                &mut next_debt_id,
+                &mut money,
+                &mut banks
+            ),
+        );
+
+        assert_eq!(trades.len(), 1);
+        assert_eq!(trades[0].funding, CreditSource::Commodity);
+        assert_eq!(agents[0].gold, Gold(4));
+        assert_eq!(agents[1].gold, Gold(1));
+        assert_eq!(money.snapshot().public_specie, Gold(5));
+        assert_eq!(money.snapshot().demand_claims, Gold::ZERO);
+    }
+
+    #[test]
+    fn bank_lend_order_does_not_debit_agent_gold() {
+        let mut agents = vec![agent(1, Gold(5)), agent(2, Gold::ZERO)];
+        let mut money = MoneySystem::from_agents(&agents);
+        let mut reservations = LoanReservations::new();
+        let mut book = LoanOrderBook::new();
+        let mut debts = Vec::new();
+        let mut next_debt_id = 1;
+        let mut banks = vec![bank()];
+
+        let lend = bank_lend(1);
+        assert!(reservations.reserve_order(&agents, &lend));
+        assert!(book
+            .add_order_m3(
+                lend,
+                0,
+                loan_m3_context!(
+                    &mut agents,
+                    &mut reservations,
+                    &mut debts,
+                    &mut next_debt_id,
+                    &mut money,
+                    &mut banks
+                ),
+            )
+            .is_empty());
+        let borrow = order(2, LoanSide::Borrow, Gold(2), 2);
+        assert!(reservations.reserve_order(&agents, &borrow));
+        let trades = book.add_order_m3(
+            borrow,
+            0,
+            loan_m3_context!(
+                &mut agents,
+                &mut reservations,
+                &mut debts,
+                &mut next_debt_id,
+                &mut money,
+                &mut banks
+            ),
+        );
+
+        assert_eq!(trades.len(), 1);
+        assert_eq!(agents[0].gold, Gold(5));
+        assert_eq!(agents[1].gold, Gold(1));
+        assert_eq!(money.snapshot().public_specie, Gold(5));
+        assert_eq!(money.snapshot().demand_claims, Gold(1));
+        assert_eq!(money.snapshot().fiduciary, Gold(1));
+    }
+
+    #[test]
+    fn bank_lend_order_matches_sparse_agent_id_collision() {
+        let mut agents = vec![agent(u32::MAX - 1, Gold::ZERO)];
+        let mut money = MoneySystem::from_agents(&agents);
+        let mut reservations = LoanReservations::new();
+        let mut book = LoanOrderBook::new();
+        let mut debts = Vec::new();
+        let mut next_debt_id = 1;
+        let mut banks = vec![bank()];
+
+        let lend = bank_lend(1);
+        assert_eq!(lend.agent, agents[0].id);
+        assert!(reservations.reserve_order_m3(
+            &agents,
+            &lend,
+            &banks,
+            Regime::FractionalConvertible
+        ));
+        assert!(book
+            .add_order_m3(
+                lend,
+                0,
+                loan_m3_context!(
+                    &mut agents,
+                    &mut reservations,
+                    &mut debts,
+                    &mut next_debt_id,
+                    &mut money,
+                    &mut banks
+                ),
+            )
+            .is_empty());
+
+        let borrow = order(u32::MAX - 1, LoanSide::Borrow, Gold(1), 2);
+        assert!(reservations.reserve_order(&agents, &borrow));
+        let trades = book.add_order_m3(
+            borrow,
+            0,
+            loan_m3_context!(
+                &mut agents,
+                &mut reservations,
+                &mut debts,
+                &mut next_debt_id,
+                &mut money,
+                &mut banks
+            ),
+        );
+
+        assert_eq!(trades.len(), 1);
+        assert_eq!(trades[0].borrower, AgentId(u32::MAX - 1));
+        assert_eq!(trades[0].lender, CreditLender::Bank(BankId(1)));
+        assert_eq!(agents[0].gold, Gold(1));
+        assert_eq!(money.snapshot().demand_claims, Gold(1));
+    }
+
+    #[test]
+    fn bank_lend_order_must_clear_with_borrow_order() {
+        let mut agents = vec![agent(1, Gold::ZERO)];
+        let mut money = MoneySystem::from_agents(&agents);
+        let mut reservations = LoanReservations::new();
+        let mut book = LoanOrderBook::new();
+        let mut debts = Vec::new();
+        let mut next_debt_id = 1;
+        let mut banks = vec![bank()];
+
+        let lend = bank_lend(1);
+        assert!(reservations.reserve_order(&agents, &lend));
+        let trades = book.add_order_m3(
+            lend,
+            0,
+            loan_m3_context!(
+                &mut agents,
+                &mut reservations,
+                &mut debts,
+                &mut next_debt_id,
+                &mut money,
+                &mut banks
+            ),
+        );
+
+        assert!(trades.is_empty());
+        assert!(debts.is_empty());
+        assert_eq!(money.snapshot().demand_claims, Gold::ZERO);
+        assert_eq!(book.live_order_counts(), (1, 0));
+    }
+
+    #[test]
+    fn bank_fiduciary_capacity_is_consumed_per_tick() {
+        let mut agents = vec![agent(2, Gold::ZERO), agent(3, Gold::ZERO)];
+        let mut money = MoneySystem::from_agents(&agents);
+        let mut reservations = LoanReservations::new();
+        let mut book = LoanOrderBook::new();
+        let mut debts = Vec::new();
+        let mut next_debt_id = 1;
+        let mut banks = vec![bank()];
+        banks[0].policy.max_new_fiduciary_per_tick = Gold(1);
+
+        let lend = bank_lend(1);
+        assert!(reservations.reserve_order_m3(
+            &agents,
+            &lend,
+            &banks,
+            Regime::FractionalConvertible
+        ));
+        book.add_order_m3(
+            lend,
+            0,
+            loan_m3_context!(
+                &mut agents,
+                &mut reservations,
+                &mut debts,
+                &mut next_debt_id,
+                &mut money,
+                &mut banks
+            ),
+        );
+        let borrow = order(2, LoanSide::Borrow, Gold(1), 2);
+        assert!(reservations.reserve_order(&agents, &borrow));
+        let first = book.add_order_m3(
+            borrow,
+            0,
+            loan_m3_context!(
+                &mut agents,
+                &mut reservations,
+                &mut debts,
+                &mut next_debt_id,
+                &mut money,
+                &mut banks
+            ),
+        );
+
+        assert_eq!(first.len(), 1);
+        assert_eq!(reservations.reserved_bank_fiduciary(BankId(1)), Gold(1));
+
+        let resting_lend = bank_lend(3);
+        assert!(!reservations.reserve_order_m3(
+            &agents,
+            &resting_lend,
+            &banks,
+            Regime::FractionalConvertible
+        ));
+        book.add_order_m3(
+            resting_lend,
+            0,
+            loan_m3_context!(
+                &mut agents,
+                &mut reservations,
+                &mut debts,
+                &mut next_debt_id,
+                &mut money,
+                &mut banks
+            ),
+        );
+        let blocked_borrow = order(3, LoanSide::Borrow, Gold(1), 4);
+        assert!(reservations.reserve_order(&agents, &blocked_borrow));
+        let blocked = book.add_order_m3(
+            blocked_borrow,
+            0,
+            loan_m3_context!(
+                &mut agents,
+                &mut reservations,
+                &mut debts,
+                &mut next_debt_id,
+                &mut money,
+                &mut banks
+            ),
+        );
+
+        assert!(blocked.is_empty());
+        assert_eq!(debts.len(), 1);
+
+        reservations.reset_tick_bank_fiduciary();
+        let next_tick_lend = bank_lend(5);
+        assert!(reservations.reserve_order_m3(
+            &agents,
+            &next_tick_lend,
+            &banks,
+            Regime::FractionalConvertible
+        ));
+        let next_tick = book.add_order_m3(
+            next_tick_lend,
+            1,
+            loan_m3_context!(
+                &mut agents,
+                &mut reservations,
+                &mut debts,
+                &mut next_debt_id,
+                &mut money,
+                &mut banks
+            ),
+        );
+
+        assert_eq!(next_tick.len(), 1);
+        assert_eq!(debts.len(), 2);
+        assert_eq!(banks[0].loans_outstanding, Gold(2));
+    }
+
+    #[test]
+    fn bank_loan_trade_creates_debt_to_bank() {
+        let mut agents = vec![agent(2, Gold::ZERO)];
+        let mut money = MoneySystem::from_agents(&agents);
+        let mut reservations = LoanReservations::new();
+        let mut book = LoanOrderBook::new();
+        let mut debts = Vec::new();
+        let mut next_debt_id = 1;
+        let mut banks = vec![bank()];
+
+        let lend = bank_lend(1);
+        assert!(reservations.reserve_order(&agents, &lend));
+        book.add_order_m3(
+            lend,
+            0,
+            loan_m3_context!(
+                &mut agents,
+                &mut reservations,
+                &mut debts,
+                &mut next_debt_id,
+                &mut money,
+                &mut banks
+            ),
+        );
+        let borrow = order(2, LoanSide::Borrow, Gold(2), 2);
+        assert!(reservations.reserve_order(&agents, &borrow));
+        let trades = book.add_order_m3(
+            borrow,
+            0,
+            loan_m3_context!(
+                &mut agents,
+                &mut reservations,
+                &mut debts,
+                &mut next_debt_id,
+                &mut money,
+                &mut banks
+            ),
+        );
+
+        assert_eq!(trades.len(), 1);
+        assert_eq!(trades[0].lender, CreditLender::Bank(BankId(1)));
+        assert_eq!(trades[0].funding, CreditSource::BankFiduciary(BankId(1)));
+        assert_eq!(debts[0].lender, CreditLender::Bank(BankId(1)));
+        assert_eq!(debts[0].funding, CreditSource::BankFiduciary(BankId(1)));
+    }
+
+    #[test]
+    fn fiduciary_retires_on_repayment() {
+        let mut agents = vec![agent(2, Gold::ZERO)];
+        let mut money = MoneySystem::from_agents(&agents);
+        money
+            .issue_demand_claim(BankId(1), AgentId(2), Gold(1), Gold::ZERO)
+            .unwrap();
+        money.reconcile_agent_cache(&mut agents);
+        let mut banks = vec![bank()];
+        banks[0]
+            .record_fiduciary_loan(Regime::FractionalConvertible, Gold(1))
+            .unwrap();
+        let mut debts = vec![DebtContract {
+            id: DebtId(1),
+            lender: CreditLender::Bank(BankId(1)),
+            borrower: AgentId(2),
+            opened_tick: Tick(0),
+            due_tick: Tick(1),
+            principal: Gold(1),
+            due: Gold(1),
+            paid: Gold::ZERO,
+            state: DebtState::Open,
+            purpose: DebtPurpose::Consumption,
+            funding: CreditSource::BankFiduciary(BankId(1)),
+        }];
+
+        let summary = settle_due_debts_m3(&mut agents, &mut debts, Tick(1), &mut money, &mut banks);
+
+        assert_eq!(summary.settled, 1);
+        assert_eq!(summary.credit_retired, Gold(1));
+        assert_eq!(money.snapshot().demand_claims, Gold::ZERO);
+        assert_eq!(money.snapshot().fiduciary, Gold::ZERO);
+        assert_eq!(banks[0].loans_outstanding, Gold::ZERO);
+        assert_eq!(debts[0].state, DebtState::Settled);
+    }
+
+    #[test]
+    fn bank_claim_interest_payment_retires_full_claim_payment() {
+        let mut agents = vec![agent(2, Gold::ZERO)];
+        let mut money = MoneySystem::from_agents(&agents);
+        money
+            .issue_demand_claim(BankId(1), AgentId(2), Gold(2), Gold::ZERO)
+            .unwrap();
+        money.reconcile_agent_cache(&mut agents);
+        let mut banks = vec![bank()];
+        banks[0].demand_deposits = Gold(2);
+        banks[0].loans_outstanding = Gold(1);
+        banks[0].fiduciary_issued = Gold(1);
+        let mut debts = vec![DebtContract {
+            id: DebtId(1),
+            lender: CreditLender::Bank(BankId(1)),
+            borrower: AgentId(2),
+            opened_tick: Tick(0),
+            due_tick: Tick(1),
+            principal: Gold(1),
+            due: Gold(2),
+            paid: Gold::ZERO,
+            state: DebtState::Open,
+            purpose: DebtPurpose::Consumption,
+            funding: CreditSource::BankFiduciary(BankId(1)),
+        }];
+
+        let summary = settle_due_debts_m3(&mut agents, &mut debts, Tick(1), &mut money, &mut banks);
+
+        assert_eq!(summary.settled, 1);
+        assert_eq!(summary.paid, Gold(2));
+        assert_eq!(summary.credit_retired, Gold(1));
+        assert_eq!(money.snapshot().demand_claims, Gold::ZERO);
+        assert_eq!(banks[0].demand_deposits, Gold::ZERO);
+        assert_eq!(banks[0].loans_outstanding, Gold::ZERO);
+        assert_eq!(banks[0].fiduciary_issued, Gold::ZERO);
+        assert!(money.invariants_hold(&agents));
+    }
+
+    #[test]
+    fn bank_debt_can_be_paid_with_another_bank_claim() {
+        let mut agents = vec![agent(2, Gold(1)), agent(3, Gold::ZERO)];
+        let mut money = MoneySystem::from_agents(&agents);
+        money
+            .issue_demand_claim(BankId(1), AgentId(2), Gold(1), Gold(1))
+            .unwrap();
+        money
+            .issue_demand_claim(BankId(2), AgentId(3), Gold(1), Gold::ZERO)
+            .unwrap();
+        money.reconcile_agent_cache(&mut agents);
+        let mut banks = vec![
+            Bank {
+                id: BankId(1),
+                demand_deposits: Gold(1),
+                reserves: Gold(1),
+                ..bank()
+            },
+            Bank {
+                id: BankId(2),
+                demand_deposits: Gold(1),
+                loans_outstanding: Gold(1),
+                fiduciary_issued: Gold(1),
+                ..bank()
+            },
+        ];
+        let mut debts = vec![DebtContract {
+            id: DebtId(1),
+            lender: CreditLender::Bank(BankId(2)),
+            borrower: AgentId(2),
+            opened_tick: Tick(0),
+            due_tick: Tick(1),
+            principal: Gold(1),
+            due: Gold(1),
+            paid: Gold::ZERO,
+            state: DebtState::Open,
+            purpose: DebtPurpose::Consumption,
+            funding: CreditSource::BankFiduciary(BankId(2)),
+        }];
+
+        let summary = settle_due_debts_m3(&mut agents, &mut debts, Tick(1), &mut money, &mut banks);
+
+        assert_eq!(summary.settled, 1);
+        assert_eq!(summary.credit_retired, Gold(1));
+        assert_eq!(money.snapshot().demand_claims, Gold(1));
+        assert_eq!(banks[0].demand_deposits, Gold::ZERO);
+        assert_eq!(banks[0].reserves, Gold::ZERO);
+        assert_eq!(banks[1].demand_deposits, Gold(1));
+        assert_eq!(banks[1].reserves, Gold(1));
+        assert_eq!(banks[1].loans_outstanding, Gold::ZERO);
+        assert_eq!(banks[1].fiduciary_issued, Gold::ZERO);
+        assert_eq!(money.snapshot().bank_reserves, Gold(1));
+        assert!(money.invariants_hold_with_banks(&agents, &banks));
+    }
+
+    #[test]
+    fn unbacked_foreign_bank_claim_does_not_mint_lender_reserves() {
+        let mut agents = vec![agent(2, Gold::ZERO), agent(3, Gold::ZERO)];
+        let mut money = MoneySystem::from_agents(&agents);
+        money
+            .issue_demand_claim(BankId(1), AgentId(2), Gold(1), Gold::ZERO)
+            .unwrap();
+        money
+            .issue_demand_claim(BankId(2), AgentId(3), Gold(1), Gold::ZERO)
+            .unwrap();
+        money.reconcile_agent_cache(&mut agents);
+        let mut banks = vec![
+            Bank {
+                id: BankId(1),
+                demand_deposits: Gold(1),
+                fiduciary_issued: Gold(1),
+                ..bank()
+            },
+            Bank {
+                id: BankId(2),
+                demand_deposits: Gold(1),
+                loans_outstanding: Gold(1),
+                fiduciary_issued: Gold(1),
+                ..bank()
+            },
+        ];
+        let mut debts = vec![DebtContract {
+            id: DebtId(1),
+            lender: CreditLender::Bank(BankId(2)),
+            borrower: AgentId(2),
+            opened_tick: Tick(0),
+            due_tick: Tick(1),
+            principal: Gold(1),
+            due: Gold(1),
+            paid: Gold::ZERO,
+            state: DebtState::Open,
+            purpose: DebtPurpose::Consumption,
+            funding: CreditSource::BankFiduciary(BankId(2)),
+        }];
+
+        let summary = settle_due_debts_m3(&mut agents, &mut debts, Tick(1), &mut money, &mut banks);
+
+        assert_eq!(summary.defaulted, 1);
+        assert_eq!(summary.credit_retired, Gold::ZERO);
+        assert_eq!(money.snapshot().demand_claims, Gold(2));
+        assert_eq!(money.snapshot().bank_reserves, Gold::ZERO);
+        assert_eq!(banks[0].reserves, Gold::ZERO);
+        assert_eq!(banks[1].reserves, Gold::ZERO);
+        assert_eq!(banks[0].demand_deposits, Gold(1));
+        assert_eq!(banks[0].fiduciary_issued, Gold(1));
+        assert_eq!(banks[1].loans_outstanding, Gold(1));
+        assert_eq!(banks[1].fiduciary_issued, Gold(1));
+        assert!(money.invariants_hold_with_banks(&agents, &banks));
+    }
+
+    #[test]
+    fn foreign_claim_clearing_reduces_issuing_bank_fiduciary() {
+        let mut agents = vec![agent(2, Gold::ZERO), agent(3, Gold::ZERO)];
+        let mut money = MoneySystem::from_agents_with_bank_reserves(&agents, Gold(1));
+        money
+            .issue_demand_claim(BankId(1), AgentId(2), Gold(1), Gold::ZERO)
+            .unwrap();
+        money
+            .issue_demand_claim(BankId(2), AgentId(3), Gold(1), Gold::ZERO)
+            .unwrap();
+        money.reconcile_agent_cache(&mut agents);
+        let mut banks = vec![
+            Bank {
+                id: BankId(1),
+                demand_deposits: Gold(1),
+                reserves: Gold(1),
+                fiduciary_issued: Gold(1),
+                ..bank()
+            },
+            Bank {
+                id: BankId(2),
+                demand_deposits: Gold(1),
+                loans_outstanding: Gold(1),
+                fiduciary_issued: Gold(1),
+                ..bank()
+            },
+        ];
+        let mut debts = vec![DebtContract {
+            id: DebtId(1),
+            lender: CreditLender::Bank(BankId(2)),
+            borrower: AgentId(2),
+            opened_tick: Tick(0),
+            due_tick: Tick(1),
+            principal: Gold(1),
+            due: Gold(1),
+            paid: Gold::ZERO,
+            state: DebtState::Open,
+            purpose: DebtPurpose::Consumption,
+            funding: CreditSource::BankFiduciary(BankId(2)),
+        }];
+
+        let summary = settle_due_debts_m3(&mut agents, &mut debts, Tick(1), &mut money, &mut banks);
+
+        assert_eq!(summary.settled, 1);
+        assert_eq!(banks[0].demand_deposits, Gold::ZERO);
+        assert_eq!(banks[0].reserves, Gold::ZERO);
+        assert_eq!(banks[0].fiduciary_issued, Gold::ZERO);
+        assert_eq!(banks[1].reserves, Gold(1));
+        assert_eq!(banks[1].fiduciary_issued, Gold::ZERO);
+        assert_eq!(money.snapshot().demand_claims, Gold(1));
+        assert_eq!(money.snapshot().bank_reserves, Gold(1));
+        assert!(money.invariants_hold_with_banks(&agents, &banks));
+    }
+
+    #[test]
+    fn bank_debt_can_be_paid_with_specie_without_destroying_claims() {
+        let mut agents = vec![agent(2, Gold(1)), agent(3, Gold::ZERO)];
+        let mut money = MoneySystem::from_agents(&agents);
+        money
+            .issue_demand_claim(BankId(1), AgentId(3), Gold(1), Gold::ZERO)
+            .unwrap();
+        money.reconcile_agent_cache(&mut agents);
+        let mut banks = vec![bank()];
+        banks[0].demand_deposits = Gold(1);
+        banks[0].loans_outstanding = Gold(1);
+        banks[0].fiduciary_issued = Gold(1);
+        let mut debts = vec![DebtContract {
+            id: DebtId(1),
+            lender: CreditLender::Bank(BankId(1)),
+            borrower: AgentId(2),
+            opened_tick: Tick(0),
+            due_tick: Tick(1),
+            principal: Gold(1),
+            due: Gold(1),
+            paid: Gold::ZERO,
+            state: DebtState::Open,
+            purpose: DebtPurpose::Consumption,
+            funding: CreditSource::BankFiduciary(BankId(1)),
+        }];
+
+        let summary = settle_due_debts_m3(&mut agents, &mut debts, Tick(1), &mut money, &mut banks);
+
+        assert_eq!(summary.settled, 1);
+        assert_eq!(money.snapshot().public_specie, Gold::ZERO);
+        assert_eq!(money.snapshot().demand_claims, Gold(1));
+        assert_eq!(money.snapshot().bank_reserves, Gold(1));
+        assert_eq!(money.snapshot().fiduciary, Gold::ZERO);
+        assert_eq!(banks[0].reserves, Gold(1));
+        assert_eq!(banks[0].demand_deposits, Gold(1));
+        assert_eq!(banks[0].loans_outstanding, Gold::ZERO);
+        assert_eq!(banks[0].fiduciary_issued, Gold::ZERO);
+        assert!(money.invariants_hold(&agents));
+    }
+
+    #[test]
+    fn bank_repayment_skips_unclearing_foreign_claim_when_specie_can_pay() {
+        let mut agents = vec![agent(2, Gold(1)), agent(3, Gold::ZERO)];
+        let mut money = MoneySystem::from_agents(&agents);
+        money
+            .issue_demand_claim(BankId(1), AgentId(2), Gold(1), Gold::ZERO)
+            .unwrap();
+        money
+            .issue_demand_claim(BankId(2), AgentId(3), Gold(1), Gold::ZERO)
+            .unwrap();
+        money.reconcile_agent_cache(&mut agents);
+        let mut banks = vec![
+            Bank {
+                id: BankId(1),
+                demand_deposits: Gold(1),
+                fiduciary_issued: Gold(1),
+                ..bank()
+            },
+            Bank {
+                id: BankId(2),
+                demand_deposits: Gold(1),
+                loans_outstanding: Gold(1),
+                fiduciary_issued: Gold(1),
+                ..bank()
+            },
+        ];
+        let mut debts = vec![DebtContract {
+            id: DebtId(1),
+            lender: CreditLender::Bank(BankId(2)),
+            borrower: AgentId(2),
+            opened_tick: Tick(0),
+            due_tick: Tick(1),
+            principal: Gold(1),
+            due: Gold(1),
+            paid: Gold::ZERO,
+            state: DebtState::Open,
+            purpose: DebtPurpose::Consumption,
+            funding: CreditSource::BankFiduciary(BankId(2)),
+        }];
+
+        let summary = settle_due_debts_m3(&mut agents, &mut debts, Tick(1), &mut money, &mut banks);
+
+        assert_eq!(summary.settled, 1);
+        assert_eq!(summary.defaulted, 0);
+        assert_eq!(summary.paid, Gold(1));
+        assert_eq!(summary.credit_retired, Gold(1));
+        assert_eq!(money.snapshot().demand_claims, Gold(2));
+        assert_eq!(money.snapshot().bank_reserves, Gold(1));
+        assert_eq!(banks[0].demand_deposits, Gold(1));
+        assert_eq!(banks[0].fiduciary_issued, Gold(1));
+        assert_eq!(banks[1].reserves, Gold(1));
+        assert_eq!(banks[1].loans_outstanding, Gold::ZERO);
+        assert_eq!(banks[1].fiduciary_issued, Gold::ZERO);
+        assert!(money.invariants_hold_with_banks(&agents, &banks));
+    }
+
+    #[test]
+    fn bank_principal_repayment_succeeds_after_fiduciary_already_redeemed() {
+        let mut agents = vec![agent(2, Gold(1)), agent(3, Gold(1))];
+        let mut money = MoneySystem::from_agents(&agents);
+        money
+            .issue_demand_claim(BankId(2), AgentId(3), Gold(1), Gold(1))
+            .unwrap();
+        money.reconcile_agent_cache(&mut agents);
+        let mut banks = vec![Bank {
+            id: BankId(2),
+            reserves: Gold(1),
+            demand_deposits: Gold(1),
+            loans_outstanding: Gold(1),
+            fiduciary_issued: Gold::ZERO,
+            ..bank()
+        }];
+        let mut debts = vec![DebtContract {
+            id: DebtId(1),
+            lender: CreditLender::Bank(BankId(2)),
+            borrower: AgentId(2),
+            opened_tick: Tick(0),
+            due_tick: Tick(1),
+            principal: Gold(1),
+            due: Gold(1),
+            paid: Gold::ZERO,
+            state: DebtState::Open,
+            purpose: DebtPurpose::Consumption,
+            funding: CreditSource::BankFiduciary(BankId(2)),
+        }];
+
+        let summary = settle_due_debts_m3(&mut agents, &mut debts, Tick(1), &mut money, &mut banks);
+
+        assert_eq!(summary.settled, 1);
+        assert_eq!(summary.defaulted, 0);
+        assert_eq!(summary.paid, Gold(1));
+        assert_eq!(summary.credit_retired, Gold::ZERO);
+        assert_eq!(banks[0].loans_outstanding, Gold::ZERO);
+        assert_eq!(banks[0].fiduciary_issued, Gold::ZERO);
+        assert_eq!(banks[0].reserves, Gold(2));
+        assert_eq!(money.snapshot().demand_claims, Gold(1));
+        assert_eq!(money.snapshot().fiduciary, Gold::ZERO);
+        assert!(money.invariants_hold_with_banks(&agents, &banks));
+    }
+
+    #[test]
+    fn failed_bank_claim_issue_leaves_bank_unchanged() {
+        let mut agents = vec![agent(2, Gold::ZERO)];
+        let mut money = MoneySystem::from_agents(&agents);
+        money.claims.demand_claims = Gold(u64::MAX);
+        let mut reservations = LoanReservations::new();
+        let mut book = LoanOrderBook::new();
+        let mut debts = Vec::new();
+        let mut next_debt_id = 1;
+        let mut banks = vec![bank()];
+
+        let lend = bank_lend(1);
+        assert!(reservations.reserve_order(&agents, &lend));
+        book.add_order_m3(
+            lend,
+            0,
+            loan_m3_context!(
+                &mut agents,
+                &mut reservations,
+                &mut debts,
+                &mut next_debt_id,
+                &mut money,
+                &mut banks
+            ),
+        );
+        let borrow = order(2, LoanSide::Borrow, Gold(2), 2);
+        assert!(reservations.reserve_order(&agents, &borrow));
+        let trades = book.add_order_m3(
+            borrow,
+            0,
+            loan_m3_context!(
+                &mut agents,
+                &mut reservations,
+                &mut debts,
+                &mut next_debt_id,
+                &mut money,
+                &mut banks
+            ),
+        );
+
+        assert!(trades.is_empty());
+        assert!(debts.is_empty());
+        assert_eq!(banks[0].demand_deposits, Gold::ZERO);
+        assert_eq!(banks[0].loans_outstanding, Gold::ZERO);
+        assert_eq!(banks[0].fiduciary_issued, Gold::ZERO);
+    }
+
+    #[test]
+    fn loan_tape_distinguishes_purpose_from_funding_source() {
+        let mut agents = vec![agent(2, Gold::ZERO)];
+        let mut money = MoneySystem::from_agents(&agents);
+        let mut reservations = LoanReservations::new();
+        let mut book = LoanOrderBook::new();
+        let mut debts = Vec::new();
+        let mut next_debt_id = 1;
+        let mut banks = vec![bank()];
+
+        let lend = bank_lend(1);
+        assert!(reservations.reserve_order(&agents, &lend));
+        book.add_order_m3(
+            lend,
+            0,
+            loan_m3_context!(
+                &mut agents,
+                &mut reservations,
+                &mut debts,
+                &mut next_debt_id,
+                &mut money,
+                &mut banks
+            ),
+        );
+        let mut borrow = order(2, LoanSide::Borrow, Gold(2), 2);
+        borrow.purpose = LoanPurpose::ProjectFunding(crate::purpose::ProjectPlanId(7));
+        assert!(reservations.reserve_order(&agents, &borrow));
+        let trades = book.add_order_m3(
+            borrow,
+            0,
+            loan_m3_context!(
+                &mut agents,
+                &mut reservations,
+                &mut debts,
+                &mut next_debt_id,
+                &mut money,
+                &mut banks
+            ),
+        );
+        let tape = render_loan_tape(&trades);
+
+        assert!(tape.starts_with(
+            "tick,lender,borrower,present,future_due,horizon,debt,purpose,project,funding,lender_party"
+        ));
+        assert!(tape.contains("ProjectFunding(plan=7)"));
+        assert!(tape.contains("BankFiduciary(1)"));
+        assert!(tape.contains("Bank(1)"));
     }
 }

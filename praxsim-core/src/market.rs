@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::agent::{Agent, AgentId};
 use crate::good::{Gold, GoodId, Stock};
+use crate::ledger::MoneySystem;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OrderSide {
@@ -188,19 +189,46 @@ impl OrderBook {
 
     pub fn add_order(
         &mut self,
+        order: Order,
+        tick: u64,
+        agents: &mut [Agent],
+        reservations: &mut Reservations,
+    ) -> Vec<Trade> {
+        self.add_order_inner(order, tick, agents, reservations, None)
+    }
+
+    pub fn add_order_m3(
+        &mut self,
+        order: Order,
+        tick: u64,
+        agents: &mut [Agent],
+        reservations: &mut Reservations,
+        money_system: &mut MoneySystem,
+    ) -> Vec<Trade> {
+        self.add_order_inner(order, tick, agents, reservations, Some(money_system))
+    }
+
+    fn add_order_inner(
+        &mut self,
         mut order: Order,
         tick: u64,
         agents: &mut [Agent],
         reservations: &mut Reservations,
+        money_system: Option<&mut MoneySystem>,
     ) -> Vec<Trade> {
         if order.good != self.good || order.qty == 0 || order.expires_tick <= tick {
             reservations.release_order(&order);
             return Vec::new();
         }
+        let mut execution = MarketExecution {
+            agents,
+            reservations,
+            money_system,
+        };
 
         let trades = match order.side {
-            OrderSide::Bid => self.match_bid(&mut order, tick, agents, reservations),
-            OrderSide::Ask => self.match_ask(&mut order, tick, agents, reservations),
+            OrderSide::Bid => self.match_bid(&mut order, tick, &mut execution),
+            OrderSide::Ask => self.match_ask(&mut order, tick, &mut execution),
         };
 
         if order.qty > 0 {
@@ -292,8 +320,7 @@ impl OrderBook {
         &mut self,
         order: &mut Order,
         tick: u64,
-        agents: &mut [Agent],
-        reservations: &mut Reservations,
+        execution: &mut MarketExecution<'_>,
     ) -> Vec<Trade> {
         let mut trades = Vec::new();
         let mut skipped_resting = BTreeSet::new();
@@ -327,7 +354,7 @@ impl OrderBook {
                 price,
                 qty,
             };
-            if apply_trade(&trade, agents, reservations, order, &resting) {
+            if apply_trade(&trade, execution, order, &resting) {
                 order.qty -= qty;
                 let mut remainder = resting;
                 remainder.qty -= qty;
@@ -347,8 +374,7 @@ impl OrderBook {
         &mut self,
         order: &mut Order,
         tick: u64,
-        agents: &mut [Agent],
-        reservations: &mut Reservations,
+        execution: &mut MarketExecution<'_>,
     ) -> Vec<Trade> {
         let mut trades = Vec::new();
         let mut skipped_resting = BTreeSet::new();
@@ -382,7 +408,7 @@ impl OrderBook {
                 price,
                 qty,
             };
-            if apply_trade(&trade, agents, reservations, &resting, order) {
+            if apply_trade(&trade, execution, &resting, order) {
                 order.qty -= qty;
                 let mut remainder = resting;
                 remainder.qty -= qty;
@@ -411,10 +437,15 @@ impl OrderBook {
     }
 }
 
+struct MarketExecution<'a> {
+    agents: &'a mut [Agent],
+    reservations: &'a mut Reservations,
+    money_system: Option<&'a mut MoneySystem>,
+}
+
 fn apply_trade(
     trade: &Trade,
-    agents: &mut [Agent],
-    reservations: &mut Reservations,
+    execution: &mut MarketExecution<'_>,
     bid_order: &Order,
     ask_order: &Order,
 ) -> bool {
@@ -424,22 +455,32 @@ fn apply_trade(
     let Some(payment) = trade.price.mul_qty(trade.qty) else {
         return false;
     };
-    let Some(buyer_pos) = agents.iter().position(|agent| agent.id == trade.buyer) else {
+    let Some(buyer_pos) = execution
+        .agents
+        .iter()
+        .position(|agent| agent.id == trade.buyer)
+    else {
         return false;
     };
-    let Some(seller_pos) = agents.iter().position(|agent| agent.id == trade.seller) else {
+    let Some(seller_pos) = execution
+        .agents
+        .iter()
+        .position(|agent| agent.id == trade.seller)
+    else {
         return false;
     };
     if buyer_pos == seller_pos {
         return false;
     }
 
-    if agents[buyer_pos].gold < payment
-        || !agents[seller_pos].stock.can_remove(trade.good, trade.qty)
+    if execution.agents[buyer_pos].gold < payment
+        || !execution.agents[seller_pos]
+            .stock
+            .can_remove(trade.good, trade.qty)
     {
         return false;
     }
-    if agents[buyer_pos]
+    if execution.agents[buyer_pos]
         .stock
         .get(trade.good)
         .checked_add(trade.qty)
@@ -448,19 +489,30 @@ fn apply_trade(
         return false;
     }
 
-    let new_buyer_gold = agents[buyer_pos]
-        .gold
-        .checked_sub(payment)
-        .expect("payment was checked");
-    let Some(new_seller_gold) = agents[seller_pos].gold.checked_add(payment) else {
-        return false;
-    };
+    if let Some(money_system) = execution.money_system.as_deref_mut() {
+        if money_system
+            .transfer_spendable(trade.buyer, trade.seller, payment)
+            .is_err()
+        {
+            return false;
+        }
+        money_system.reconcile_agent_cache_at(execution.agents, buyer_pos);
+        money_system.reconcile_agent_cache_at(execution.agents, seller_pos);
+    } else {
+        let new_buyer_gold = execution.agents[buyer_pos]
+            .gold
+            .checked_sub(payment)
+            .expect("payment was checked");
+        let Some(new_seller_gold) = execution.agents[seller_pos].gold.checked_add(payment) else {
+            return false;
+        };
+        execution.agents[buyer_pos].gold = new_buyer_gold;
+        execution.agents[seller_pos].gold = new_seller_gold;
+    }
 
-    reservations.release_filled(bid_order, trade.qty);
-    reservations.release_filled(ask_order, trade.qty);
-    let (buyer, seller) = two_agents_mut(agents, buyer_pos, seller_pos);
-    buyer.gold = new_buyer_gold;
-    seller.gold = new_seller_gold;
+    execution.reservations.release_filled(bid_order, trade.qty);
+    execution.reservations.release_filled(ask_order, trade.qty);
+    let (buyer, seller) = two_agents_mut(execution.agents, buyer_pos, seller_pos);
     seller.stock.remove(trade.good, trade.qty);
     buyer.stock.add(trade.good, trade.qty);
     true

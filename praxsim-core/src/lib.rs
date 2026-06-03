@@ -6,6 +6,7 @@
 
 pub mod agent;
 pub mod agio;
+pub mod bank;
 pub mod bundle;
 pub mod capital;
 pub mod expect;

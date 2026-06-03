@@ -3,7 +3,7 @@
 use crate::agent::{Agent, Want, WantKind};
 use crate::good::{Gold, Horizon, Stock, GOLD};
 use crate::project::Tick;
-use crate::purpose::DebtPurpose;
+use crate::purpose::{CreditLender, CreditSource, DebtPurpose};
 use crate::timemarket::{DebtContract, DebtId, DebtState};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,7 +100,7 @@ impl Agent {
     ) -> AgioSchedule {
         let receivables = existing_debts
             .iter()
-            .filter(|debt| debt.is_open() && debt.lender == self.id)
+            .filter(|debt| debt.is_open() && debt.lender == CreditLender::Agent(self.id))
             .cloned()
             .collect::<Vec<_>>();
         let payables = existing_debts
@@ -722,7 +722,7 @@ fn reserve_stock(
 fn hypothetical_debt(tick: Tick, horizon: u8, principal: Gold, due: Gold) -> DebtContract {
     DebtContract {
         id: DebtId(0),
-        lender: crate::agent::AgentId(0),
+        lender: CreditLender::Agent(crate::agent::AgentId(0)),
         borrower: crate::agent::AgentId(0),
         opened_tick: tick,
         due_tick: Tick(tick.0.saturating_add(u64::from(horizon))),
@@ -731,6 +731,7 @@ fn hypothetical_debt(tick: Tick, horizon: u8, principal: Gold, due: Gold) -> Deb
         paid: Gold::ZERO,
         state: DebtState::Open,
         purpose: DebtPurpose::Consumption,
+        funding: CreditSource::Commodity,
     }
 }
 
@@ -740,7 +741,7 @@ mod tests {
     use crate::agent::{Agent, AgentId, Role, Want, WantKind};
     use crate::good::{Gold, Horizon, Stock, GOLD};
     use crate::project::Tick;
-    use crate::purpose::DebtPurpose;
+    use crate::purpose::{CreditLender, CreditSource, DebtPurpose};
     use crate::timemarket::{DebtContract, DebtId, DebtState};
 
     fn want(kind: WantKind, horizon: Horizon) -> Want {
@@ -774,7 +775,7 @@ mod tests {
     fn debt(lender: u32, borrower: u32, due_tick: u64, due: Gold) -> DebtContract {
         DebtContract {
             id: DebtId(1),
-            lender: AgentId(lender),
+            lender: CreditLender::Agent(AgentId(lender)),
             borrower: AgentId(borrower),
             opened_tick: Tick(0),
             due_tick: Tick(due_tick),
@@ -783,6 +784,7 @@ mod tests {
             paid: Gold::ZERO,
             state: DebtState::Open,
             purpose: DebtPurpose::Consumption,
+            funding: CreditSource::Commodity,
         }
     }
 
@@ -894,7 +896,7 @@ mod tests {
         let agent = agent(2, Gold(u64::MAX), scale);
         let debts = vec![DebtContract {
             id: DebtId(1),
-            lender: AgentId(1),
+            lender: CreditLender::Agent(AgentId(1)),
             borrower: AgentId(2),
             opened_tick: Tick(0),
             due_tick: Tick(4),
@@ -903,6 +905,7 @@ mod tests {
             paid: Gold::ZERO,
             state: DebtState::Open,
             purpose: DebtPurpose::Consumption,
+            funding: CreditSource::Commodity,
         }];
 
         let schedule = agent.derive_agio_schedule(&debts, Tick(0));
