@@ -1357,7 +1357,12 @@ fn settle_fiat_debt_m3(
         summary.unpaid = summary.unpaid.saturating_add(owed);
         return;
     }
-    let payment = owed.min(money_system.spendable_total_with_claim_limits(debt.borrower, &[]));
+    // Fiat-credit principal retires ONLY when fiat leaves the borrower and returns to
+    // the issuer. Draw FIAT alone, never specie: specie cannot retire created fiat, so a
+    // borrower holding only specie partially or fully DEFAULTS and the created fiat stays
+    // in circulation as the inflation overhang. This keeps `credit_retired` meaning
+    // "money-stock contraction," matching impl-05.md's "retire the fiat principal."
+    let payment = owed.min(money_system.public_fiat(debt.borrower));
     if payment > Gold::ZERO {
         let principal_left = debt.principal.saturating_sub(debt.paid.min(debt.principal));
         let principal_retired = principal_left.min(payment);
@@ -1371,7 +1376,7 @@ fn settle_fiat_debt_m3(
             return;
         };
         let Some(composition) = staged_money
-            .debit_for_repayment_with_claim_limits(debt.borrower, payment, &[])
+            .debit_fiat_for_repayment(debt.borrower, payment)
             .ok()
         else {
             finish_settlement(debt, summary);
@@ -2795,7 +2800,10 @@ mod tests {
     }
 
     #[test]
-    fn fiat_credit_repayment_can_use_public_specie() {
+    fn fiat_credit_repayment_with_only_specie_defaults() {
+        // Borrower holds specie but not the created fiat (the fiat it borrowed was spent
+        // to agent 3). Specie must NOT retire fiat-credit principal: the debt defaults,
+        // `credit_retired` stays 0, and the created fiat remains in circulation.
         let mut agents = vec![agent(2, Gold(1)), agent(3, Gold::ZERO)];
         let mut money = MoneySystem::from_agents(&agents);
         money.credit_fiat(AgentId(3), Gold(1)).unwrap();
@@ -2828,14 +2836,62 @@ mod tests {
             &mut issuers,
         );
 
-        assert_eq!(summary.settled, 1);
-        assert_eq!(summary.defaulted, 0);
+        assert_eq!(summary.settled, 0);
+        assert_eq!(summary.defaulted, 1);
+        assert_eq!(summary.credit_retired, Gold::ZERO);
+        assert_eq!(money.snapshot().public_specie, Gold(1)); // borrower's specie untouched
+        assert_eq!(money.snapshot().public_fiat, Gold(1)); // created fiat still circulating
+        assert_eq!(money.base.issuer_gold_vault, Gold::ZERO); // no specie vaulted
+        assert_eq!(issuers[0].fiat_credit_outstanding, Gold(1)); // principal unretired
+        assert_eq!(debts[0].state, DebtState::Defaulted);
+        assert!(money.invariants_hold(&agents));
+    }
+
+    #[test]
+    fn fiat_credit_partial_fiat_repayment_retires_only_returned_fiat() {
+        // Borrower borrowed Gold(2) fiat, spent Gold(1) to agent 3, holds Gold(1). It can
+        // only return the Gold(1) fiat it still holds: that retires Gold(1) of principal,
+        // the rest partially defaults, and the unreturned fiat stays in circulation.
+        let mut agents = vec![agent(2, Gold::ZERO), agent(3, Gold::ZERO)];
+        let mut money = MoneySystem::from_agents(&agents);
+        money.credit_fiat(AgentId(2), Gold(1)).unwrap();
+        money.credit_fiat(AgentId(3), Gold(1)).unwrap();
+        money.reconcile_agent_cache(&mut agents);
+        let mut banks = Vec::new();
+        let mut issuers = vec![issuer()];
+        issuers[0]
+            .record_credit_loan(Regime::Fiat, Gold(2))
+            .unwrap();
+        let mut debts = vec![DebtContract {
+            id: DebtId(1),
+            lender: CreditLender::Issuer(IssuerId(1)),
+            borrower: AgentId(2),
+            opened_tick: Tick(0),
+            due_tick: Tick(1),
+            principal: Gold(2),
+            due: Gold(2),
+            paid: Gold::ZERO,
+            state: DebtState::Open,
+            purpose: DebtPurpose::Consumption,
+            funding: CreditSource::FiatCredit(IssuerId(1)),
+        }];
+
+        let summary = settle_due_debts_m3(
+            &mut agents,
+            &mut debts,
+            Tick(1),
+            &mut money,
+            &mut banks,
+            &mut issuers,
+        );
+
+        // credit_retired == fiat_retired: exactly the Gold(1) of fiat the borrower returned.
         assert_eq!(summary.credit_retired, Gold(1));
-        assert_eq!(money.snapshot().public_specie, Gold::ZERO);
-        assert_eq!(money.snapshot().public_fiat, Gold(1));
-        assert_eq!(money.base.issuer_gold_vault, Gold(1));
-        assert_eq!(issuers[0].fiat_credit_outstanding, Gold::ZERO);
-        assert_eq!(debts[0].state, DebtState::Settled);
+        assert_eq!(summary.defaulted, 1); // remaining Gold(1) of principal defaults
+        assert_eq!(money.snapshot().public_fiat, Gold(1)); // agent 3 still holds the overhang
+        assert_eq!(money.base.issuer_gold_vault, Gold::ZERO); // no specie involved
+        assert_eq!(issuers[0].fiat_credit_outstanding, Gold(1)); // unreturned principal
+        assert_eq!(debts[0].state, DebtState::Defaulted);
         assert!(money.invariants_hold(&agents));
     }
 

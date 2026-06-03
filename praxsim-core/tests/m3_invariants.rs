@@ -323,7 +323,10 @@ fn fractional_then_suspension_widens_gap() {
 
 #[test]
 fn golden_m3_series_is_stable() {
-    const EXPECTED: u64 = 0x3ba3_9f31_d55c_7a42;
+    // Updated when credit-channel Cantillon receipts were added (concerns2.md B1): the
+    // fiat-credit boom's first receivers now populate early/late receiver wealth deltas,
+    // which this hash covers. The rest of the M3 series is byte-identical.
+    const EXPECTED: u64 = 0x27c2_820c_7db0_795a;
     let mut scenario = builtin_market_scenario(ScenarioName::FiatCreditExpansion);
     scenario.seed = 31;
     let society = run_m3_with_shadow(scenario);

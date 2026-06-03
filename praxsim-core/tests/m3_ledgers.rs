@@ -268,3 +268,50 @@ fn commodity_credit_neutral_has_no_fiduciary() {
             && record.bank_credit_issued == Gold::ZERO
             && record.bank_loan_trades == 0));
 }
+
+#[test]
+fn bank_credit_first_receiver_is_tagged_on_receipt_tape() {
+    // Bank fiduciary loans clear in fractional-reserve; impl-05.md §5 requires the
+    // borrowers who cross those bank lend orders to be tagged as first receivers.
+    let scenario = builtin_market_scenario(ScenarioName::FractionalReserve);
+    let periods = scenario.periods;
+    let mut society = Society::from_scenario(scenario);
+    society.run(periods);
+
+    let bank_receipts: Vec<_> = society
+        .cantillon_receipts
+        .iter()
+        .filter(|receipt| matches!(receipt.source, CreditSource::BankFiduciary(_)))
+        .collect();
+    assert!(
+        !bank_receipts.is_empty(),
+        "bank-credit first receivers must be tagged on the Cantillon receipt tape"
+    );
+    // amount is the loan principal (trade.present), strictly positive.
+    assert!(bank_receipts
+        .iter()
+        .all(|receipt| receipt.amount > Gold::ZERO));
+}
+
+#[test]
+fn fiat_credit_first_receiver_is_tagged_on_receipt_tape() {
+    // Issuer fiat-credit lines clear during the boom in fiat-credit-expansion; their
+    // borrowers must likewise be tagged as first receivers (impl-05.md §5).
+    let scenario = builtin_market_scenario(ScenarioName::FiatCreditExpansion);
+    let periods = scenario.periods;
+    let mut society = Society::from_scenario(scenario);
+    society.run(periods);
+
+    let fiat_credit_receipts: Vec<_> = society
+        .cantillon_receipts
+        .iter()
+        .filter(|receipt| matches!(receipt.source, CreditSource::FiatCredit(_)))
+        .collect();
+    assert!(
+        !fiat_credit_receipts.is_empty(),
+        "fiat-credit first receivers must be tagged on the Cantillon receipt tape"
+    );
+    assert!(fiat_credit_receipts
+        .iter()
+        .all(|receipt| receipt.amount > Gold::ZERO));
+}

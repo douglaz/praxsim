@@ -471,6 +471,7 @@ impl Society {
         let loan_trade_start = self.loan_trades.len();
         self.post_loan_orders_m3(&loan_schedules);
         let tick_loan_trades = self.loan_trades[loan_trade_start..].to_vec();
+        self.record_credit_cantillon_receipts(&tick_loan_trades);
         let (bank_credit_issued, bank_loan_trades) = bank_credit_stats(&tick_loan_trades);
         let (fiat_credit_issued, fiat_loan_trades) = fiat_credit_stats(&tick_loan_trades);
         self.tick_bank_credit_issued = bank_credit_issued;
@@ -2596,6 +2597,30 @@ impl Society {
             .map(|record| record.m2.abandoned_projects)
             .unwrap_or(0);
         self.project_counts().abandoned.saturating_sub(previous)
+    }
+
+    /// Tag bank-fiduciary and fiat-credit first receivers — the borrowers whose loan
+    /// orders crossed bank/issuer lend orders — on the Cantillon receipt tape, mirroring
+    /// the fiscal-fiat tagging, so early-vs-late receiver reports cover the credit
+    /// channels too (impl-05.md §5). Commodity credit transfers existing money and fiat
+    /// fiscal is already tagged at issuance, so both are skipped.
+    fn record_credit_cantillon_receipts(&mut self, tick_loan_trades: &[LoanTrade]) {
+        let tick = self.tick;
+        let receipts = tick_loan_trades
+            .iter()
+            .filter(|trade| {
+                matches!(
+                    trade.funding,
+                    CreditSource::BankFiduciary(_) | CreditSource::FiatCredit(_)
+                )
+            })
+            .map(|trade| CantillonReceipt {
+                tick,
+                agent: trade.borrower,
+                amount: trade.present,
+                source: trade.funding,
+            });
+        self.cantillon_receipts.extend(receipts);
     }
 
     fn cantillon_cohort_wealth_deltas(&self) -> (i64, i64) {
