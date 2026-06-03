@@ -50,6 +50,14 @@ pub enum BankError {
 
 impl Bank {
     pub fn fiduciary_lend_capacity(&self, regime: Regime) -> Gold {
+        self.fiduciary_lend_capacity_after_tick_issuance(regime, Gold::ZERO)
+    }
+
+    pub fn fiduciary_lend_capacity_after_tick_issuance(
+        &self,
+        regime: Regime,
+        issued_this_tick: Gold,
+    ) -> Gold {
         if !self.policy.enabled
             || self.policy.loan_present == Gold::ZERO
             || self.policy.loan_horizon == 0
@@ -60,10 +68,10 @@ impl Bank {
             return Gold::ZERO;
         }
 
-        let policy_capacity = self.policy.max_new_fiduciary_per_tick;
-        if policy_capacity == Gold::ZERO {
-            return Gold::ZERO;
-        }
+        let policy_capacity = self
+            .policy
+            .max_new_fiduciary_per_tick
+            .saturating_sub(issued_this_tick);
         if !self.convertible || regime == Regime::SuspendedConvertibility {
             return policy_capacity;
         }

@@ -93,6 +93,10 @@ pub struct M3Record {
     pub credit_retired: Gold,
     pub bank_loan_trades: u32,
     pub fiat_loan_trades: u32,
+    pub shadow_natural_rate_bps: Option<i64>,
+    pub shadow_rate_gap_bps: Option<i64>,
+    pub boom_projects_started: u32,
+    pub bust_abandoned_projects: u32,
     pub early_receiver_wealth_delta: i64,
     pub late_receiver_wealth_delta: i64,
 }

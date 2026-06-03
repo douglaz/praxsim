@@ -24,6 +24,7 @@ pub mod record;
 pub mod report;
 pub mod rng;
 pub mod scenario;
+pub mod shadow;
 pub mod sim;
 pub mod society;
 pub mod timemarket;

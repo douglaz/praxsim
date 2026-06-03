@@ -119,6 +119,19 @@ pub fn borrow_to_build_line() -> ProjectLine {
     }
 }
 
+pub fn credit_boom_long_line() -> ProjectLine {
+    ProjectLine {
+        id: ProjectLineId(4),
+        name: "CreditBoomLongTrap",
+        input_goods: Vec::new(),
+        required_labor: 6,
+        period_len: 8,
+        output_good: FOOD,
+        output_qty: 20,
+        salvage_bps: 1000,
+    }
+}
+
 pub fn builtin_project_lines() -> Vec<ProjectLine> {
     vec![dry_fish_short_line(), build_fish_trap_line()]
 }

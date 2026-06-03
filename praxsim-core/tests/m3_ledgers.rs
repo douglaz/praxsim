@@ -8,24 +8,18 @@ use praxsim_core::purpose::CreditSource;
 use praxsim_core::scenario::{builtin_market_scenario, Event, EventKind, ScenarioName};
 use praxsim_core::society::Society;
 
-const M3_SCENARIOS: [(ScenarioName, Regime); 6] = [
-    (ScenarioName::CommodityCreditNeutral, Regime::SoundGold),
-    (
-        ScenarioName::FractionalReserve,
-        Regime::FractionalConvertible,
-    ),
-    (
-        ScenarioName::SuspensionOfConvertibility,
-        Regime::SuspendedConvertibility,
-    ),
-    (ScenarioName::FiatCreditExpansion, Regime::Fiat),
-    (ScenarioName::FiatFiscalCantillon, Regime::Fiat),
-    (ScenarioName::CantillonIsolation, Regime::Fiat),
+const M3_SCENARIOS: [ScenarioName; 6] = [
+    ScenarioName::CommodityCreditNeutral,
+    ScenarioName::FractionalReserve,
+    ScenarioName::SuspensionOfConvertibility,
+    ScenarioName::FiatCreditExpansion,
+    ScenarioName::FiatFiscalCantillon,
+    ScenarioName::CantillonIsolation,
 ];
 
 #[test]
 fn money_ledgers_reconcile_every_tick() {
-    for (name, expected_regime) in M3_SCENARIOS {
+    for name in M3_SCENARIOS {
         let scenario = builtin_market_scenario(name);
         let initial_gold = scenario
             .agents
@@ -44,14 +38,16 @@ fn money_ledgers_reconcile_every_tick() {
             assert_eq!(society.m3_records.len(), usize::try_from(tick + 1).unwrap());
 
             let record = society.m3_records.last().expect("M3 record per tick");
-            assert_eq!(record.regime, expected_regime);
+            assert_eq!(record.regime, expected_regime_for_tick(name, tick));
             assert_eq!(
                 record.public_specie.saturating_add(record.bank_reserves),
                 initial_gold
             );
             if matches!(
                 name,
-                ScenarioName::FiatFiscalCantillon | ScenarioName::CantillonIsolation
+                ScenarioName::FiatCreditExpansion
+                    | ScenarioName::FiatFiscalCantillon
+                    | ScenarioName::CantillonIsolation
             ) {
                 assert_eq!(
                     record.tms,
@@ -69,7 +65,10 @@ fn money_ledgers_reconcile_every_tick() {
             }
             assert_eq!(record.public_fiat, Gold::ZERO);
             assert_eq!(record.time_deposits, Gold::ZERO);
-            if name == ScenarioName::FractionalReserve {
+            if matches!(
+                name,
+                ScenarioName::FractionalReserve | ScenarioName::SuspensionOfConvertibility
+            ) {
                 assert_eq!(
                     record.tms,
                     record.public_specie.saturating_add(record.demand_claims)
@@ -84,6 +83,19 @@ fn money_ledgers_reconcile_every_tick() {
                 assert_eq!(record.m2.total_gold, initial_gold);
             }
         }
+    }
+}
+
+fn expected_regime_for_tick(name: ScenarioName, tick: u64) -> Regime {
+    match name {
+        ScenarioName::SuspensionOfConvertibility if tick >= 4 => Regime::SuspendedConvertibility,
+        ScenarioName::SuspensionOfConvertibility => Regime::FractionalConvertible,
+        ScenarioName::FractionalReserve => Regime::FractionalConvertible,
+        ScenarioName::FiatCreditExpansion
+        | ScenarioName::FiatFiscalCantillon
+        | ScenarioName::CantillonIsolation => Regime::Fiat,
+        ScenarioName::CommodityCreditNeutral => Regime::SoundGold,
+        _ => unreachable!("only M3 scenarios are listed"),
     }
 }
 

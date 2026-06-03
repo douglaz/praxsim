@@ -10,7 +10,7 @@ use praxsim_core::scenario::{
     builtin_market_scenario, builtin_scenario, scenario_infos, ScenarioKind, ScenarioName,
 };
 use praxsim_core::sim::World;
-use praxsim_core::society::Society;
+use praxsim_core::society::{run_m3_with_shadow, Society};
 
 fn main() {
     if let Err(message) = run_cli(env::args().skip(1).collect()) {
@@ -196,9 +196,7 @@ fn run_scenario(args: &[String]) -> Result<(), String> {
             if let Some(seed) = seed {
                 scenario.seed = seed;
             }
-            let periods = scenario.periods;
-            let mut society = Society::from_scenario(scenario);
-            society.run(periods);
+            let society = run_m3_with_shadow(scenario);
             if loan_tape {
                 render_loan_tape(&society.loan_trades)
             } else if labor_tape {

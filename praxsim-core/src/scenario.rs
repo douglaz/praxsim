@@ -103,7 +103,7 @@ pub const BUILTIN_SCENARIOS: &[ScenarioInfo] = &[
     ScenarioInfo {
         name: "commodity-credit-neutral",
         scenario: ScenarioName::CommodityCreditNeutral,
-        description: "M3 placeholder: commodity-credit control with public specie only",
+        description: "commodity-credit control with public specie only",
     },
     ScenarioInfo {
         name: "fractional-reserve",
@@ -113,12 +113,12 @@ pub const BUILTIN_SCENARIOS: &[ScenarioInfo] = &[
     ScenarioInfo {
         name: "suspension-of-convertibility",
         scenario: ScenarioName::SuspensionOfConvertibility,
-        description: "M3 placeholder: public specie only; suspension added in a later phase",
+        description: "fractional banking followed by suspended convertibility and wider credit",
     },
     ScenarioInfo {
         name: "fiat-credit-expansion",
         scenario: ScenarioName::FiatCreditExpansion,
-        description: "M3 placeholder: public specie only; fiat credit added in a later phase",
+        description: "fiat credit boom into long projects, stop, abandonment, and bad debt",
     },
     ScenarioInfo {
         name: "fiat-fiscal-cantillon",
@@ -169,6 +169,10 @@ pub enum EventKind {
     SetReserveRatio {
         bank: BankId,
         ratio: ReserveRatioBps,
+    },
+    SetBankConvertibility {
+        bank: BankId,
+        convertible: bool,
     },
     SetBankCreditPolicy {
         bank: BankId,
@@ -223,7 +227,7 @@ impl ScenarioName {
     pub fn regime(self) -> Regime {
         match self {
             ScenarioName::FractionalReserve => Regime::FractionalConvertible,
-            ScenarioName::SuspensionOfConvertibility => Regime::SuspendedConvertibility,
+            ScenarioName::SuspensionOfConvertibility => Regime::FractionalConvertible,
             ScenarioName::FiatCreditExpansion
             | ScenarioName::FiatFiscalCantillon
             | ScenarioName::CantillonIsolation => Regime::Fiat,
@@ -286,9 +290,9 @@ pub fn builtin_market_scenario(name: ScenarioName) -> MarketScenario {
         ScenarioName::RoundaboutCapital => roundabout_capital(),
         ScenarioName::BorrowToBuild => borrow_to_build(),
         ScenarioName::SoundMoney100Pct => sound_money_100pct(),
-        ScenarioName::CommodityCreditNeutral
-        | ScenarioName::SuspensionOfConvertibility
-        | ScenarioName::FiatCreditExpansion => m3_placeholder(name),
+        ScenarioName::CommodityCreditNeutral => m3_placeholder(name),
+        ScenarioName::SuspensionOfConvertibility => suspension_of_convertibility(),
+        ScenarioName::FiatCreditExpansion => fiat_credit_expansion(),
         ScenarioName::FiatFiscalCantillon => fiat_fiscal_cantillon(),
         ScenarioName::CantillonIsolation => cantillon_isolation(),
         ScenarioName::FractionalReserve => fractional_reserve(),
@@ -752,33 +756,50 @@ fn m3_placeholder(name: ScenarioName) -> MarketScenario {
 }
 
 fn fractional_reserve() -> MarketScenario {
-    let mut scenario = borrow_to_build();
-    scenario.name = scenario_info(ScenarioName::FractionalReserve).name;
-    scenario.scenario = ScenarioName::FractionalReserve;
-    scenario.periods = 24;
-    scenario.agents.push(m2_agent(
-        9,
-        Gold::ZERO,
-        stock(0, 0, 0),
-        scale(&[(WantKind::Good(GOLD), Horizon::Later(7), 6)]),
-        0,
-        vec![Role::Capitalist],
-        Gold(2),
-    ));
-    scenario.agents.push(m2_agent(
-        10,
-        Gold::ZERO,
-        stock(0, 0, 0),
-        scale(&[
-            (WantKind::Good(GOLD), Horizon::Now, 1),
-            (WantKind::Leisure, Horizon::Now, 1),
-        ]),
-        1,
-        vec![Role::Household],
-        Gold(2),
-    ));
-    scenario.agents.push(borrow_to_build_consumer(11));
-    scenario.agents.push(borrow_to_build_consumer(12));
+    let mut agents = Vec::new();
+    agents.extend(organic_credit_pair(1));
+    agents.extend(project_cluster(10, 6, 7, 6, Gold(2)));
+    MarketScenario {
+        name: scenario_info(ScenarioName::FractionalReserve).name,
+        scenario: ScenarioName::FractionalReserve,
+        seed: 24,
+        periods: 24,
+        agents,
+        recipes: Vec::new(),
+        events: vec![
+            Event {
+                tick: Tick(0),
+                kind: EventKind::SetReserveRatio {
+                    bank: BankId(1),
+                    ratio: ReserveRatioBps(0),
+                },
+            },
+            Event {
+                tick: Tick(0),
+                kind: EventKind::SetBankCreditPolicy {
+                    bank: BankId(1),
+                    policy: BankPolicy {
+                        max_new_fiduciary_per_tick: Gold(1),
+                        loan_present: Gold(1),
+                        loan_horizon: 7,
+                        loan_future_due: Gold(1),
+                        enabled: true,
+                    },
+                },
+            },
+        ],
+        money: DesignatedMoney { good: GOLD },
+    }
+}
+
+fn suspension_of_convertibility() -> MarketScenario {
+    let mut scenario = fractional_reserve();
+    scenario.name = scenario_info(ScenarioName::SuspensionOfConvertibility).name;
+    scenario.scenario = ScenarioName::SuspensionOfConvertibility;
+    scenario.periods = 28;
+    scenario
+        .agents
+        .extend(project_cluster(80, 8, 7, 6, Gold(2)));
     scenario.events = vec![
         Event {
             tick: Tick(0),
@@ -800,8 +821,74 @@ fn fractional_reserve() -> MarketScenario {
                 },
             },
         },
+        Event {
+            tick: Tick(4),
+            kind: EventKind::SetRegime(Regime::SuspendedConvertibility),
+        },
+        Event {
+            tick: Tick(4),
+            kind: EventKind::SetBankConvertibility {
+                bank: BankId(1),
+                convertible: false,
+            },
+        },
+        Event {
+            tick: Tick(4),
+            kind: EventKind::SetBankCreditPolicy {
+                bank: BankId(1),
+                policy: BankPolicy {
+                    max_new_fiduciary_per_tick: Gold(3),
+                    loan_present: Gold(1),
+                    loan_horizon: 7,
+                    loan_future_due: Gold(1),
+                    enabled: true,
+                },
+            },
+        },
     ];
     scenario
+}
+
+fn fiat_credit_expansion() -> MarketScenario {
+    let mut agents = Vec::new();
+    agents.extend(organic_credit_pair(1));
+    agents.extend(organic_credit_pair_with_horizon(70, 1));
+    agents.extend(project_cluster(10, 8, 13, 30, Gold(2)));
+    for id in 40..56 {
+        agents.push(project_worker(id));
+    }
+    MarketScenario {
+        name: scenario_info(ScenarioName::FiatCreditExpansion).name,
+        scenario: ScenarioName::FiatCreditExpansion,
+        seed: 31,
+        periods: 26,
+        agents,
+        recipes: Vec::new(),
+        events: vec![
+            Event {
+                tick: Tick(0),
+                kind: EventKind::SetIssuerPolicy {
+                    issuer: IssuerId(1),
+                    policy: IssuerPolicy {
+                        fiscal_enabled: false,
+                        credit_enabled: true,
+                        max_fiscal_issue_per_tick: Gold::ZERO,
+                        max_credit_issue_per_tick: Gold(3),
+                        loan_present: Gold(1),
+                        loan_horizon: 13,
+                        loan_future_due: Gold(1),
+                    },
+                },
+            },
+            Event {
+                tick: Tick(4),
+                kind: EventKind::StopIssuerCredit {
+                    issuer: IssuerId(1),
+                },
+            },
+        ],
+        money: DesignatedMoney { good: GOLD },
+    }
 }
 
 fn fiat_fiscal_cantillon() -> MarketScenario {
@@ -1059,6 +1146,82 @@ fn borrow_to_build_consumer(id: u32) -> Agent {
         stock(0, 0, 0),
         scale(&[(WantKind::Good(FOOD), Horizon::Next, 1)]),
         0,
+        vec![Role::Household],
+        Gold(2),
+    )
+}
+
+fn organic_credit_pair(offset: u32) -> Vec<Agent> {
+    organic_credit_pair_with_horizon(offset, 4)
+}
+
+fn organic_credit_pair_with_horizon(offset: u32, horizon: u8) -> Vec<Agent> {
+    vec![
+        m2_agent(
+            offset,
+            Gold(30),
+            stock(0, 0, 0),
+            scale(&[
+                (WantKind::Good(GOLD), Horizon::Now, 10),
+                (WantKind::Good(GOLD), Horizon::Later(horizon), 36),
+            ]),
+            0,
+            vec![Role::Trader],
+            Gold(2),
+        ),
+        m2_agent(
+            offset + 1,
+            Gold(9),
+            stock(0, 0, 0),
+            scale(&[
+                (WantKind::Good(GOLD), Horizon::Now, 10),
+                (WantKind::Good(GOLD), Horizon::Later(horizon), 3),
+            ]),
+            0,
+            vec![Role::Household],
+            Gold(2),
+        ),
+    ]
+}
+
+fn project_cluster(
+    offset: u32,
+    count: u32,
+    funding_horizon: u8,
+    future_gold_wants: usize,
+    food_expected: Gold,
+) -> Vec<Agent> {
+    let mut agents = Vec::new();
+    for pos in 0..count {
+        let capitalist = offset + pos.saturating_mul(2);
+        agents.push(m2_agent(
+            capitalist,
+            Gold::ZERO,
+            stock(0, 0, 0),
+            scale(&[(
+                WantKind::Good(GOLD),
+                Horizon::Later(funding_horizon),
+                future_gold_wants,
+            )]),
+            0,
+            vec![Role::Capitalist],
+            food_expected,
+        ));
+        agents.push(project_worker(capitalist + 1));
+    }
+    agents
+}
+
+fn project_worker(id: u32) -> Agent {
+    m2_agent(
+        id,
+        Gold::ZERO,
+        stock(0, 0, 0),
+        scale(&[
+            (WantKind::Good(GOLD), Horizon::Now, 1),
+            (WantKind::Leisure, Horizon::Now, 1),
+        ]),
+        1,
         vec![Role::Household],
         Gold(2),
     )

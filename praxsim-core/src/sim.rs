@@ -155,6 +155,7 @@ impl World {
                 }
             }
             EventKind::SetReserveRatio { .. }
+            | EventKind::SetBankConvertibility { .. }
             | EventKind::SetBankCreditPolicy { .. }
             | EventKind::StopBankCredit { .. }
             | EventKind::SetRegime(_)
