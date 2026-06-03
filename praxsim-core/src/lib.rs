@@ -28,3 +28,68 @@ pub mod shadow;
 pub mod sim;
 pub mod society;
 pub mod timemarket;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn m4_source_gate_keeps_metrics_out_of_decisions() {
+        let decision_patterns = m4_decision_patterns();
+
+        for (module, source) in m4_decision_sources() {
+            assert_no_m4_patterns(module, source, decision_patterns.as_slice());
+        }
+
+        let society_source = include_str!("society.rs");
+        for pattern in m4_output_patterns() {
+            assert!(
+                !society_source.contains(&pattern),
+                "society.rs may capture observations, but must not branch on M4 output pattern {pattern}"
+            );
+        }
+    }
+
+    fn m4_decision_patterns() -> Vec<String> {
+        let mut patterns = vec![
+            concat!("metrics", "::").to_string(),
+            concat!("crate", "::", "metrics").to_string(),
+            concat!("sweep", "::").to_string(),
+            concat!("crate", "::", "sweep").to_string(),
+        ];
+        patterns.extend(m4_output_patterns());
+        patterns
+    }
+
+    fn m4_output_patterns() -> Vec<String> {
+        vec![
+            concat!("M4", "Record").to_string(),
+            concat!("Sweep", "Record").to_string(),
+            concat!("real_wealth_", "gini").to_string(),
+            concat!("lor", "enz").to_string(),
+            concat!("idle_labor_", "bps").to_string(),
+            concat!("sector_price_", "dispersion").to_string(),
+        ]
+    }
+
+    fn m4_decision_sources() -> [(&'static str, &'static str); 9] {
+        [
+            ("agent.rs", include_str!("agent.rs")),
+            ("agio.rs", include_str!("agio.rs")),
+            ("bank.rs", include_str!("bank.rs")),
+            ("bundle.rs", include_str!("bundle.rs")),
+            ("capital.rs", include_str!("capital.rs")),
+            ("factor.rs", include_str!("factor.rs")),
+            ("market.rs", include_str!("market.rs")),
+            ("timemarket.rs", include_str!("timemarket.rs")),
+            ("issuer.rs", include_str!("issuer.rs")),
+        ]
+    }
+
+    fn assert_no_m4_patterns(module: &str, source: &str, patterns: &[String]) {
+        for pattern in patterns {
+            assert!(
+                !source.contains(pattern.as_str()),
+                "{module} must not contain M4 measurement pattern {pattern}"
+            );
+        }
+    }
+}

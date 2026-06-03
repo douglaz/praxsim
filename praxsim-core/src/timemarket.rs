@@ -94,11 +94,17 @@ pub struct DebtSettlementSummary {
 pub struct LoanReservations {
     present_gold: Vec<(AgentId, Gold)>,
     future_due: Vec<(AgentId, u8, Gold)>,
-    bank_fiduciary_open: Vec<(BankId, Gold)>,
-    bank_fiduciary_this_tick: Vec<(BankId, Gold)>,
-    issuer_fiat_credit_open: Vec<(IssuerId, Gold)>,
-    issuer_fiat_credit_this_tick: Vec<(IssuerId, Gold)>,
-    policy_lend_order_seqs: BTreeSet<u64>,
+    bank_fiduciary_open: BTreeMap<BankId, Gold>,
+    bank_fiduciary_this_tick: BTreeMap<BankId, Gold>,
+    issuer_fiat_credit_open: BTreeMap<IssuerId, Gold>,
+    issuer_fiat_credit_this_tick: BTreeMap<IssuerId, Gold>,
+    policy_lend_order_open: BTreeMap<u64, Gold>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PolicyCreditCommitPlan {
+    amount: Gold,
+    uses_open_order: bool,
 }
 
 impl LoanReservations {
@@ -207,17 +213,15 @@ impl LoanReservations {
 
     pub fn bank_fiduciary_issued_this_tick(&self, bank: BankId) -> Gold {
         self.bank_fiduciary_this_tick
-            .iter()
-            .find(|(entry, _)| *entry == bank)
-            .map(|(_, amount)| *amount)
+            .get(&bank)
+            .copied()
             .unwrap_or(Gold::ZERO)
     }
 
     pub fn bank_fiduciary_open(&self, bank: BankId) -> Gold {
         self.bank_fiduciary_open
-            .iter()
-            .find(|(entry, _)| *entry == bank)
-            .map(|(_, amount)| *amount)
+            .get(&bank)
+            .copied()
             .unwrap_or(Gold::ZERO)
     }
 
@@ -231,17 +235,15 @@ impl LoanReservations {
 
     pub fn issuer_fiat_credit_issued_this_tick(&self, issuer: IssuerId) -> Gold {
         self.issuer_fiat_credit_this_tick
-            .iter()
-            .find(|(entry, _)| *entry == issuer)
-            .map(|(_, amount)| *amount)
+            .get(&issuer)
+            .copied()
             .unwrap_or(Gold::ZERO)
     }
 
     pub fn issuer_fiat_credit_open(&self, issuer: IssuerId) -> Gold {
         self.issuer_fiat_credit_open
-            .iter()
-            .find(|(entry, _)| *entry == issuer)
-            .map(|(_, amount)| *amount)
+            .get(&issuer)
+            .copied()
             .unwrap_or(Gold::ZERO)
     }
 
@@ -289,14 +291,14 @@ impl LoanReservations {
         order: &LoanOrder,
         regime: Regime,
     ) -> bool {
-        if self.policy_lend_order_seqs.contains(&order.seq) {
+        if self.policy_lend_order_open.contains_key(&order.seq) {
             return true;
         }
         if self.bank_fiduciary_capacity(bank, regime) < order.present {
             return false;
         }
         self.add_bank_fiduciary_open(bank.id, order.present);
-        self.policy_lend_order_seqs.insert(order.seq);
+        self.add_policy_lend_order_open(order.seq, order.present);
         true
     }
 
@@ -306,44 +308,73 @@ impl LoanReservations {
         order: &LoanOrder,
         regime: Regime,
     ) -> bool {
-        if self.policy_lend_order_seqs.contains(&order.seq) {
+        if self.policy_lend_order_open.contains_key(&order.seq) {
             return true;
         }
         if self.issuer_fiat_credit_capacity(issuer, regime) < order.present {
             return false;
         }
         self.add_issuer_fiat_credit_open(issuer.id, order.present);
-        self.policy_lend_order_seqs.insert(order.seq);
+        self.add_policy_lend_order_open(order.seq, order.present);
         true
     }
 
     fn release_bank_fiduciary_order(&mut self, bank: BankId, order: &LoanOrder) {
-        if self.policy_lend_order_seqs.remove(&order.seq) {
-            self.release_bank_fiduciary_open(bank, order.present);
+        let released = self.release_policy_lend_order_open(order.seq);
+        if released > Gold::ZERO {
+            self.release_bank_fiduciary_open(bank, released);
         }
     }
 
     fn release_issuer_fiat_credit_order(&mut self, issuer: IssuerId, order: &LoanOrder) {
-        if self.policy_lend_order_seqs.remove(&order.seq) {
-            self.release_issuer_fiat_credit_open(issuer, order.present);
+        let released = self.release_policy_lend_order_open(order.seq);
+        if released > Gold::ZERO {
+            self.release_issuer_fiat_credit_open(issuer, released);
         }
     }
 
     fn commit_bank_fiduciary(
         &mut self,
+        bank: BankId,
+        order_seq: u64,
+        plan: PolicyCreditCommitPlan,
+    ) {
+        if plan.amount == Gold::ZERO {
+            return;
+        }
+        if plan.uses_open_order {
+            let released = self.release_policy_lend_order_amount(order_seq, plan.amount);
+            debug_assert_eq!(released, plan.amount);
+            self.release_bank_fiduciary_open(bank, released);
+        }
+        let issued = self
+            .bank_fiduciary_this_tick
+            .entry(bank)
+            .or_insert(Gold::ZERO);
+        *issued = issued
+            .checked_add(plan.amount)
+            .expect("bank fiduciary preflight checked per-tick counter capacity");
+    }
+
+    fn bank_fiduciary_commit_plan(
+        &self,
         bank: &Bank,
         regime: Regime,
         order_seq: u64,
         amount: Gold,
-    ) -> bool {
+    ) -> Option<PolicyCreditCommitPlan> {
         if amount == Gold::ZERO {
-            return true;
+            return Some(PolicyCreditCommitPlan {
+                amount,
+                uses_open_order: false,
+            });
         }
-        let uses_open_order = self.policy_lend_order_seqs.contains(&order_seq);
+        let order_open = self.policy_lend_order_open(order_seq);
+        let uses_open_order = order_open > Gold::ZERO;
         let open = self.bank_fiduciary_open(bank.id);
         let usable_open = if uses_open_order {
-            if open < amount {
-                return false;
+            if order_open < amount {
+                return None;
             }
             amount
         } else {
@@ -355,92 +386,131 @@ impl LoanReservations {
                 self.bank_fiduciary_issued_this_tick(bank.id),
             )
             .saturating_sub(open.saturating_sub(usable_open));
-        if capacity < amount {
-            return false;
-        }
-        if uses_open_order {
-            self.policy_lend_order_seqs.remove(&order_seq);
-            self.release_bank_fiduciary_open(bank.id, amount);
-        }
-        if let Some((_, issued)) = self
-            .bank_fiduciary_this_tick
-            .iter_mut()
-            .find(|(entry, _)| *entry == bank.id)
+        if capacity < amount
+            || self
+                .bank_fiduciary_issued_this_tick(bank.id)
+                .checked_add(amount)
+                .is_none()
         {
-            let Some(total) = issued.checked_add(amount) else {
-                return false;
-            };
-            *issued = total;
-        } else {
-            self.bank_fiduciary_this_tick.push((bank.id, amount));
-            self.bank_fiduciary_this_tick
-                .sort_by_key(|(entry, _)| *entry);
+            return None;
         }
-        true
+        Some(PolicyCreditCommitPlan {
+            amount,
+            uses_open_order,
+        })
     }
 
     fn commit_issuer_fiat_credit(
         &mut self,
+        issuer: IssuerId,
+        order_seq: u64,
+        plan: PolicyCreditCommitPlan,
+    ) {
+        if plan.amount == Gold::ZERO {
+            return;
+        }
+        if plan.uses_open_order {
+            let released = self.release_policy_lend_order_amount(order_seq, plan.amount);
+            debug_assert_eq!(released, plan.amount);
+            self.release_issuer_fiat_credit_open(issuer, released);
+        }
+        let issued = self
+            .issuer_fiat_credit_this_tick
+            .entry(issuer)
+            .or_insert(Gold::ZERO);
+        *issued = issued
+            .checked_add(plan.amount)
+            .expect("issuer fiat-credit preflight checked per-tick counter capacity");
+    }
+
+    fn issuer_fiat_credit_commit_plan(
+        &self,
         issuer: &Issuer,
         regime: Regime,
         order_seq: u64,
         amount: Gold,
-    ) -> bool {
+    ) -> Option<PolicyCreditCommitPlan> {
         if amount == Gold::ZERO {
-            return true;
+            return Some(PolicyCreditCommitPlan {
+                amount,
+                uses_open_order: false,
+            });
         }
-        let uses_open_order = self.policy_lend_order_seqs.contains(&order_seq);
+        let order_open = self.policy_lend_order_open(order_seq);
+        let uses_open_order = order_open > Gold::ZERO;
         let open = self.issuer_fiat_credit_open(issuer.id);
         let usable_open = if uses_open_order {
-            if open < amount {
-                return false;
+            if order_open < amount {
+                return None;
             }
             amount
         } else {
             Gold::ZERO
         };
+        let issued_this_tick = self.issuer_fiat_credit_issued_this_tick(issuer.id);
         let capacity = issuer
             .credit_lend_capacity(regime)
-            .saturating_sub(self.issuer_fiat_credit_issued_this_tick(issuer.id))
+            .saturating_sub(issued_this_tick)
             .saturating_sub(open.saturating_sub(usable_open));
-        if capacity < amount {
-            return false;
+        if capacity < amount || issued_this_tick.checked_add(amount).is_none() {
+            return None;
         }
-        if uses_open_order {
-            self.policy_lend_order_seqs.remove(&order_seq);
-            self.release_issuer_fiat_credit_open(issuer.id, amount);
-        }
-        if let Some((_, issued)) = self
-            .issuer_fiat_credit_this_tick
-            .iter_mut()
-            .find(|(entry, _)| *entry == issuer.id)
-        {
-            let Some(total) = issued.checked_add(amount) else {
-                return false;
-            };
-            *issued = total;
-        } else {
-            self.issuer_fiat_credit_this_tick.push((issuer.id, amount));
-            self.issuer_fiat_credit_this_tick
-                .sort_by_key(|(entry, _)| *entry);
-        }
-        true
+        Some(PolicyCreditCommitPlan {
+            amount,
+            uses_open_order,
+        })
     }
 
     fn add_bank_fiduciary_open(&mut self, bank: BankId, amount: Gold) {
-        add_gold_entry(&mut self.bank_fiduciary_open, bank, amount);
+        add_gold_map_entry(&mut self.bank_fiduciary_open, bank, amount);
     }
 
     fn release_bank_fiduciary_open(&mut self, bank: BankId, amount: Gold) {
-        release_gold_entry(&mut self.bank_fiduciary_open, bank, amount);
+        release_gold_map_entry(&mut self.bank_fiduciary_open, bank, amount);
     }
 
     fn add_issuer_fiat_credit_open(&mut self, issuer: IssuerId, amount: Gold) {
-        add_gold_entry(&mut self.issuer_fiat_credit_open, issuer, amount);
+        add_gold_map_entry(&mut self.issuer_fiat_credit_open, issuer, amount);
     }
 
     fn release_issuer_fiat_credit_open(&mut self, issuer: IssuerId, amount: Gold) {
-        release_gold_entry(&mut self.issuer_fiat_credit_open, issuer, amount);
+        release_gold_map_entry(&mut self.issuer_fiat_credit_open, issuer, amount);
+    }
+
+    fn policy_lend_order_open(&self, order_seq: u64) -> Gold {
+        self.policy_lend_order_open
+            .get(&order_seq)
+            .copied()
+            .unwrap_or(Gold::ZERO)
+    }
+
+    fn add_policy_lend_order_open(&mut self, order_seq: u64, amount: Gold) {
+        add_gold_map_entry(&mut self.policy_lend_order_open, order_seq, amount);
+    }
+
+    fn release_policy_lend_order_open(&mut self, order_seq: u64) -> Gold {
+        self.policy_lend_order_open
+            .remove(&order_seq)
+            .unwrap_or(Gold::ZERO)
+    }
+
+    fn release_policy_lend_order_amount(&mut self, order_seq: u64, amount: Gold) -> Gold {
+        if amount == Gold::ZERO {
+            return Gold::ZERO;
+        }
+        let (released, remaining) = {
+            let Some(open) = self.policy_lend_order_open.get_mut(&order_seq) else {
+                return Gold::ZERO;
+            };
+            let released = (*open).min(amount);
+            (released, (*open).saturating_sub(released))
+        };
+        if remaining == Gold::ZERO {
+            self.policy_lend_order_open.remove(&order_seq);
+        } else {
+            self.policy_lend_order_open.insert(order_seq, remaining);
+        }
+        released
     }
 
     fn add_present(&mut self, agent: AgentId, amount: Gold) {
@@ -490,27 +560,23 @@ impl LoanReservations {
     }
 }
 
-fn add_gold_entry<K: Copy + Ord + PartialEq>(entries: &mut Vec<(K, Gold)>, key: K, amount: Gold) {
+fn add_gold_map_entry<K: Copy + Ord>(entries: &mut BTreeMap<K, Gold>, key: K, amount: Gold) {
     if amount == Gold::ZERO {
         return;
     }
-    if let Some((_, existing)) = entries.iter_mut().find(|(entry, _)| *entry == key) {
-        *existing = existing.saturating_add(amount);
-    } else {
-        entries.push((key, amount));
-        entries.sort_by_key(|(entry, _)| *entry);
-    }
+    entries
+        .entry(key)
+        .and_modify(|existing| *existing = existing.saturating_add(amount))
+        .or_insert(amount);
 }
 
-fn release_gold_entry<K: Copy + Ord + PartialEq>(
-    entries: &mut Vec<(K, Gold)>,
-    key: K,
-    amount: Gold,
-) {
-    if let Some((_, existing)) = entries.iter_mut().find(|(entry, _)| *entry == key) {
+fn release_gold_map_entry<K: Copy + Ord>(entries: &mut BTreeMap<K, Gold>, key: K, amount: Gold) {
+    if let Some(existing) = entries.get_mut(&key) {
         *existing = existing.saturating_sub(amount);
     }
-    entries.retain(|(_, amount)| *amount > Gold::ZERO);
+    if entries.get(&key).copied() == Some(Gold::ZERO) {
+        entries.remove(&key);
+    }
 }
 
 pub struct LoanOrderBook {
@@ -1100,6 +1166,12 @@ fn apply_bank_fiduciary_loan(
     let bank_id = application.bank;
     let amount = application.amount;
     let bank_pos = banks.iter().position(|bank| bank.id == bank_id)?;
+    let commit_plan = reservations.bank_fiduciary_commit_plan(
+        &banks[bank_pos],
+        regime,
+        application.order_seq,
+        amount,
+    )?;
     let mut staged_money = money_system.clone();
     let mut staged_bank = banks[bank_pos].clone();
 
@@ -1107,10 +1179,7 @@ fn apply_bank_fiduciary_loan(
         .issue_demand_claim(bank_id, application.borrower, amount, Gold::ZERO)
         .ok()?;
     staged_bank.record_fiduciary_loan(regime, amount).ok()?;
-    if !reservations.commit_bank_fiduciary(&banks[bank_pos], regime, application.order_seq, amount)
-    {
-        return None;
-    }
+    reservations.commit_bank_fiduciary(bank_id, application.order_seq, commit_plan);
 
     *money_system = staged_money;
     banks[bank_pos] = staged_bank;
@@ -1127,6 +1196,12 @@ fn apply_issuer_fiat_credit_loan(
     let issuer_id = application.issuer;
     let amount = application.amount;
     let issuer_pos = issuers.iter().position(|issuer| issuer.id == issuer_id)?;
+    let commit_plan = reservations.issuer_fiat_credit_commit_plan(
+        &issuers[issuer_pos],
+        regime,
+        application.order_seq,
+        amount,
+    )?;
     let mut staged_money = money_system.clone();
     let mut staged_issuer = issuers[issuer_pos].clone();
 
@@ -1134,14 +1209,7 @@ fn apply_issuer_fiat_credit_loan(
         .credit_fiat(application.borrower, amount)
         .ok()?;
     staged_issuer.record_credit_loan(regime, amount).ok()?;
-    if !reservations.commit_issuer_fiat_credit(
-        &issuers[issuer_pos],
-        regime,
-        application.order_seq,
-        amount,
-    ) {
-        return None;
-    }
+    reservations.commit_issuer_fiat_credit(issuer_id, application.order_seq, commit_plan);
 
     *money_system = staged_money;
     issuers[issuer_pos] = staged_issuer;
@@ -1531,8 +1599,10 @@ fn agent_position(index: &[(AgentId, usize)], agent: AgentId) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::{
-        settle_due_debts, settle_due_debts_m3, DebtContract, DebtId, DebtState, LoanM3Context,
-        LoanOrder, LoanOrderBook, LoanReservations, LoanSide,
+        apply_bank_fiduciary_loan, apply_issuer_fiat_credit_loan, settle_due_debts,
+        settle_due_debts_m3, BankCreditApplication, DebtContract, DebtId, DebtState,
+        IssuerCreditApplication, LoanM3Context, LoanOrder, LoanOrderBook, LoanReservations,
+        LoanSide,
     };
     use crate::agent::{Agent, AgentId, Role, Want, WantKind};
     use crate::bank::{Bank, BankPolicy};
@@ -3380,6 +3450,418 @@ mod tests {
         assert_eq!(banks[0].demand_deposits, Gold::ZERO);
         assert_eq!(banks[0].loans_outstanding, Gold::ZERO);
         assert_eq!(banks[0].fiduciary_issued, Gold::ZERO);
+    }
+
+    #[test]
+    fn policy_reserved_bank_fill_updates_tick_counter() {
+        let mut agents = vec![agent(2, Gold::ZERO)];
+        let mut money = MoneySystem::from_agents(&agents);
+        let mut reservations = LoanReservations::new();
+        let mut book = LoanOrderBook::new();
+        let mut debts = Vec::new();
+        let mut next_debt_id = 1;
+        let mut banks = vec![bank()];
+        banks[0].policy.max_new_fiduciary_per_tick = Gold(1);
+
+        let lend = bank_lend(1);
+        assert!(reservations.reserve_order_m3(
+            &agents,
+            &lend,
+            &banks,
+            &[],
+            Regime::FractionalConvertible
+        ));
+        assert!(book
+            .add_order_m3(
+                lend,
+                0,
+                loan_m3_context!(
+                    &mut agents,
+                    &mut reservations,
+                    &mut debts,
+                    &mut next_debt_id,
+                    &mut money,
+                    &mut banks
+                ),
+            )
+            .is_empty());
+        assert_eq!(reservations.bank_fiduciary_open(BankId(1)), Gold(1));
+
+        let borrow = order(2, LoanSide::Borrow, Gold(1), 2);
+        assert!(reservations.reserve_order(&agents, &borrow));
+        let trades = book.add_order_m3(
+            borrow,
+            0,
+            loan_m3_context!(
+                &mut agents,
+                &mut reservations,
+                &mut debts,
+                &mut next_debt_id,
+                &mut money,
+                &mut banks
+            ),
+        );
+
+        assert_eq!(trades.len(), 1);
+        assert_eq!(reservations.bank_fiduciary_open(BankId(1)), Gold::ZERO);
+        assert_eq!(
+            reservations.bank_fiduciary_issued_this_tick(BankId(1)),
+            Gold(1)
+        );
+        assert!(!reservations.reserve_order_m3(
+            &agents,
+            &bank_lend(3),
+            &banks,
+            &[],
+            Regime::FractionalConvertible
+        ));
+    }
+
+    #[test]
+    fn policy_reserved_issuer_fill_updates_tick_counter() {
+        let mut agents = vec![agent(2, Gold::ZERO)];
+        let mut money = MoneySystem::from_agents(&agents);
+        let mut reservations = LoanReservations::new();
+        let mut book = LoanOrderBook::new();
+        let mut debts = Vec::new();
+        let mut next_debt_id = 1;
+        let mut banks = Vec::new();
+        let mut issuers = vec![issuer()];
+        issuers[0].policy.max_credit_issue_per_tick = Gold(1);
+
+        let lend = issuer_lend(1);
+        assert!(reservations.reserve_order_m3(&agents, &lend, &banks, &issuers, Regime::Fiat));
+        assert!(book
+            .add_order_m3(
+                lend,
+                0,
+                LoanM3Context {
+                    agents: &mut agents,
+                    reservations: &mut reservations,
+                    debts: &mut debts,
+                    next_debt_id: &mut next_debt_id,
+                    money_system: &mut money,
+                    banks: &mut banks,
+                    issuers: &mut issuers,
+                    regime: Regime::Fiat,
+                },
+            )
+            .is_empty());
+        assert_eq!(reservations.issuer_fiat_credit_open(IssuerId(1)), Gold(1));
+
+        let borrow = order(2, LoanSide::Borrow, Gold(1), 2);
+        assert!(reservations.reserve_order(&agents, &borrow));
+        let trades = book.add_order_m3(
+            borrow,
+            0,
+            LoanM3Context {
+                agents: &mut agents,
+                reservations: &mut reservations,
+                debts: &mut debts,
+                next_debt_id: &mut next_debt_id,
+                money_system: &mut money,
+                banks: &mut banks,
+                issuers: &mut issuers,
+                regime: Regime::Fiat,
+            },
+        );
+
+        assert_eq!(trades.len(), 1);
+        assert_eq!(
+            reservations.issuer_fiat_credit_open(IssuerId(1)),
+            Gold::ZERO
+        );
+        assert_eq!(
+            reservations.issuer_fiat_credit_issued_this_tick(IssuerId(1)),
+            Gold(1)
+        );
+        assert!(!reservations.reserve_order_m3(
+            &agents,
+            &issuer_lend(3),
+            &banks,
+            &issuers,
+            Regime::Fiat
+        ));
+    }
+
+    #[test]
+    fn bank_policy_reserved_order_can_commit_multiple_partial_fills() {
+        let agents = vec![agent(2, Gold::ZERO), agent(3, Gold::ZERO)];
+        let mut money = MoneySystem::from_agents(&agents);
+        let mut reservations = LoanReservations::new();
+        let mut banks = vec![bank()];
+        banks[0].policy.max_new_fiduciary_per_tick = Gold(2);
+        let mut lend = bank_lend(1);
+        lend.present = Gold(2);
+
+        assert!(reservations.reserve_order_m3(
+            &agents,
+            &lend,
+            &banks,
+            &[],
+            Regime::FractionalConvertible
+        ));
+        assert_eq!(reservations.bank_fiduciary_open(BankId(1)), Gold(2));
+
+        assert!(apply_bank_fiduciary_loan(
+            &mut money,
+            &mut banks,
+            &mut reservations,
+            Regime::FractionalConvertible,
+            BankCreditApplication {
+                bank: BankId(1),
+                order_seq: lend.seq,
+                borrower: AgentId(2),
+                amount: Gold(1),
+            },
+        )
+        .is_some());
+
+        assert_eq!(reservations.bank_fiduciary_open(BankId(1)), Gold(1));
+        assert_eq!(reservations.policy_lend_order_open(lend.seq), Gold(1));
+        assert!(reservations.policy_lend_order_open.contains_key(&lend.seq));
+        assert_eq!(
+            reservations.bank_fiduciary_issued_this_tick(BankId(1)),
+            Gold(1)
+        );
+
+        assert!(apply_bank_fiduciary_loan(
+            &mut money,
+            &mut banks,
+            &mut reservations,
+            Regime::FractionalConvertible,
+            BankCreditApplication {
+                bank: BankId(1),
+                order_seq: lend.seq,
+                borrower: AgentId(3),
+                amount: Gold(1),
+            },
+        )
+        .is_some());
+
+        assert_eq!(reservations.bank_fiduciary_open(BankId(1)), Gold::ZERO);
+        assert_eq!(reservations.policy_lend_order_open(lend.seq), Gold::ZERO);
+        assert!(!reservations.policy_lend_order_open.contains_key(&lend.seq));
+        assert_eq!(
+            reservations.bank_fiduciary_issued_this_tick(BankId(1)),
+            Gold(2)
+        );
+        assert_eq!(money.spendable_total(AgentId(2)), Gold(1));
+        assert_eq!(money.spendable_total(AgentId(3)), Gold(1));
+        assert_eq!(banks[0].fiduciary_issued, Gold(2));
+    }
+
+    #[test]
+    fn issuer_policy_reserved_order_can_commit_multiple_partial_fills() {
+        let agents = vec![agent(2, Gold::ZERO), agent(3, Gold::ZERO)];
+        let mut money = MoneySystem::from_agents(&agents);
+        let mut reservations = LoanReservations::new();
+        let banks = Vec::new();
+        let mut issuers = vec![issuer()];
+        issuers[0].policy.max_credit_issue_per_tick = Gold(2);
+        let mut lend = issuer_lend(1);
+        lend.present = Gold(2);
+
+        assert!(reservations.reserve_order_m3(&agents, &lend, &banks, &issuers, Regime::Fiat));
+        assert_eq!(reservations.issuer_fiat_credit_open(IssuerId(1)), Gold(2));
+
+        assert!(apply_issuer_fiat_credit_loan(
+            &mut money,
+            &mut issuers,
+            &mut reservations,
+            Regime::Fiat,
+            IssuerCreditApplication {
+                issuer: IssuerId(1),
+                order_seq: lend.seq,
+                borrower: AgentId(2),
+                amount: Gold(1),
+            },
+        )
+        .is_some());
+
+        assert_eq!(reservations.issuer_fiat_credit_open(IssuerId(1)), Gold(1));
+        assert_eq!(reservations.policy_lend_order_open(lend.seq), Gold(1));
+        assert!(reservations.policy_lend_order_open.contains_key(&lend.seq));
+        assert_eq!(
+            reservations.issuer_fiat_credit_issued_this_tick(IssuerId(1)),
+            Gold(1)
+        );
+
+        assert!(apply_issuer_fiat_credit_loan(
+            &mut money,
+            &mut issuers,
+            &mut reservations,
+            Regime::Fiat,
+            IssuerCreditApplication {
+                issuer: IssuerId(1),
+                order_seq: lend.seq,
+                borrower: AgentId(3),
+                amount: Gold(1),
+            },
+        )
+        .is_some());
+
+        assert_eq!(
+            reservations.issuer_fiat_credit_open(IssuerId(1)),
+            Gold::ZERO
+        );
+        assert_eq!(reservations.policy_lend_order_open(lend.seq), Gold::ZERO);
+        assert!(!reservations.policy_lend_order_open.contains_key(&lend.seq));
+        assert_eq!(
+            reservations.issuer_fiat_credit_issued_this_tick(IssuerId(1)),
+            Gold(2)
+        );
+        assert_eq!(money.spendable_total(AgentId(2)), Gold(1));
+        assert_eq!(money.spendable_total(AgentId(3)), Gold(1));
+        assert_eq!(issuers[0].fiat_credit_outstanding, Gold(2));
+    }
+
+    #[test]
+    fn bank_fiduciary_counter_overflow_does_not_mutate_ledger() {
+        let mut agents = vec![agent(2, Gold::ZERO)];
+        let mut money = MoneySystem::from_agents(&agents);
+        let mut reservations = LoanReservations::new();
+        let mut book = LoanOrderBook::new();
+        let mut debts = Vec::new();
+        let mut next_debt_id = 1;
+        let mut banks = vec![bank()];
+        banks[0].policy.max_new_fiduciary_per_tick = Gold(u64::MAX);
+
+        let lend = bank_lend(1);
+        assert!(reservations.reserve_order_m3(
+            &agents,
+            &lend,
+            &banks,
+            &[],
+            Regime::FractionalConvertible
+        ));
+        assert!(book
+            .add_order_m3(
+                lend,
+                0,
+                loan_m3_context!(
+                    &mut agents,
+                    &mut reservations,
+                    &mut debts,
+                    &mut next_debt_id,
+                    &mut money,
+                    &mut banks
+                ),
+            )
+            .is_empty());
+        reservations
+            .bank_fiduciary_this_tick
+            .insert(BankId(1), Gold(u64::MAX));
+
+        let money_before = money.clone();
+        let bank_before = banks[0].clone();
+        let open_before = reservations.bank_fiduciary_open(BankId(1));
+        let counter_before = reservations.bank_fiduciary_issued_this_tick(BankId(1));
+        let spendable_before = money.spendable_total(AgentId(2));
+        let debt_count_before = debts.len();
+        let trade_count_before = book.tape.len();
+
+        let borrow = order(2, LoanSide::Borrow, Gold(1), 2);
+        assert!(reservations.reserve_order(&agents, &borrow));
+        let trades = book.add_order_m3(
+            borrow,
+            0,
+            loan_m3_context!(
+                &mut agents,
+                &mut reservations,
+                &mut debts,
+                &mut next_debt_id,
+                &mut money,
+                &mut banks
+            ),
+        );
+
+        assert!(trades.is_empty());
+        assert_eq!(money, money_before);
+        assert_eq!(banks[0], bank_before);
+        assert_eq!(reservations.bank_fiduciary_open(BankId(1)), open_before);
+        assert_eq!(
+            reservations.bank_fiduciary_issued_this_tick(BankId(1)),
+            counter_before
+        );
+        assert_eq!(money.spendable_total(AgentId(2)), spendable_before);
+        assert_eq!(debts.len(), debt_count_before);
+        assert_eq!(book.tape.len(), trade_count_before);
+    }
+
+    #[test]
+    fn issuer_credit_counter_overflow_does_not_mutate_ledger() {
+        let mut agents = vec![agent(2, Gold::ZERO)];
+        let mut money = MoneySystem::from_agents(&agents);
+        let mut reservations = LoanReservations::new();
+        let mut book = LoanOrderBook::new();
+        let mut debts = Vec::new();
+        let mut next_debt_id = 1;
+        let mut banks = Vec::new();
+        let mut issuers = vec![issuer()];
+        issuers[0].policy.max_credit_issue_per_tick = Gold(u64::MAX);
+
+        let lend = issuer_lend(1);
+        assert!(reservations.reserve_order_m3(&agents, &lend, &banks, &issuers, Regime::Fiat));
+        assert!(book
+            .add_order_m3(
+                lend,
+                0,
+                LoanM3Context {
+                    agents: &mut agents,
+                    reservations: &mut reservations,
+                    debts: &mut debts,
+                    next_debt_id: &mut next_debt_id,
+                    money_system: &mut money,
+                    banks: &mut banks,
+                    issuers: &mut issuers,
+                    regime: Regime::Fiat,
+                },
+            )
+            .is_empty());
+        reservations
+            .issuer_fiat_credit_this_tick
+            .insert(IssuerId(1), Gold(u64::MAX));
+
+        let money_before = money.clone();
+        let issuer_before = issuers[0].clone();
+        let open_before = reservations.issuer_fiat_credit_open(IssuerId(1));
+        let counter_before = reservations.issuer_fiat_credit_issued_this_tick(IssuerId(1));
+        let spendable_before = money.spendable_total(AgentId(2));
+        let debt_count_before = debts.len();
+        let trade_count_before = book.tape.len();
+
+        let borrow = order(2, LoanSide::Borrow, Gold(1), 2);
+        assert!(reservations.reserve_order(&agents, &borrow));
+        let trades = book.add_order_m3(
+            borrow,
+            0,
+            LoanM3Context {
+                agents: &mut agents,
+                reservations: &mut reservations,
+                debts: &mut debts,
+                next_debt_id: &mut next_debt_id,
+                money_system: &mut money,
+                banks: &mut banks,
+                issuers: &mut issuers,
+                regime: Regime::Fiat,
+            },
+        );
+
+        assert!(trades.is_empty());
+        assert_eq!(money, money_before);
+        assert_eq!(issuers[0], issuer_before);
+        assert_eq!(
+            reservations.issuer_fiat_credit_open(IssuerId(1)),
+            open_before
+        );
+        assert_eq!(
+            reservations.issuer_fiat_credit_issued_this_tick(IssuerId(1)),
+            counter_before
+        );
+        assert_eq!(money.spendable_total(AgentId(2)), spendable_before);
+        assert_eq!(debts.len(), debt_count_before);
+        assert_eq!(book.tape.len(), trade_count_before);
     }
 
     #[test]

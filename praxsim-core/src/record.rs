@@ -1,5 +1,6 @@
 //! Per-tick observable snapshots.
 
+use crate::agent::{AgentId, Role};
 use crate::good::{Gold, GoodId};
 use crate::money::Regime;
 
@@ -99,4 +100,110 @@ pub struct M3Record {
     pub bust_abandoned_projects: u32,
     pub early_receiver_wealth_delta: i64,
     pub late_receiver_wealth_delta: i64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CantillonCohort {
+    EarlyReceiver,
+    LateReceiver,
+    #[default]
+    NonReceiver,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentWealthRecord {
+    pub tick: u64,
+    pub agent: AgentId,
+    pub cohort: CantillonCohort,
+    pub primary_role: Option<Role>,
+    pub spendable_money: Gold,
+    pub stock_value: u128,
+    pub real_wealth: i128,
+    /// Current holdings plus explicitly consumed goods, valued only at realized
+    /// trade prices. Unpriced consumed goods contribute zero, matching the M3
+    /// realized-basket delta convention.
+    pub realized_delta: i128,
+    pub unpriced_stock_units: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MetricObservation {
+    pub tick: u64,
+    pub agent_wealth: Vec<AgentWealthRecord>,
+    pub labor_capacity: u32,
+    pub labor_used: u32,
+    pub idle_labor_units: u32,
+    pub tick_price_dispersion_bps: Option<u64>,
+    pub cumulative_price_dispersion_bps: Option<u64>,
+    /// Executed spot-good sector dispersion. `None` means fewer than two
+    /// non-money good sectors traded, not that factor/project prices were
+    /// imputed.
+    pub tick_sector_price_dispersion_bps: Option<u64>,
+    /// Executed spot-good sector dispersion through this tick. `None` means
+    /// fewer than two non-money good sectors traded, not that factor/project
+    /// prices were imputed.
+    pub cumulative_sector_price_dispersion_bps: Option<u64>,
+    pub unpriced_stock_units: u32,
+    pub arithmetic_overflowed: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct M4Record {
+    pub tick: u64,
+    pub regime: Regime,
+    pub tms: Gold,
+    pub public_specie: Gold,
+    pub public_fiat: Gold,
+    pub demand_claims: Gold,
+    pub fiduciary: Gold,
+    pub bank_credit_issued: Gold,
+    pub fiat_credit_issued: Gold,
+    pub fiat_fiscal_issued: Gold,
+    pub credit_retired: Gold,
+    pub market_rate_bps: Option<i64>,
+    pub shadow_natural_rate_bps: Option<i64>,
+    pub shadow_rate_gap_bps: Option<i64>,
+    pub structure_length_ticks_x100: u64,
+    pub active_projects: u32,
+    pub waiting_projects: u32,
+    pub mature_projects: u32,
+    pub sold_projects: u32,
+    pub abandoned_projects: u32,
+    pub bust_abandoned_projects: u32,
+    pub capital_labor_consumed: u32,
+    pub capital_goods_consumed: u32,
+    pub debts_defaulted: u32,
+    pub project_debts_defaulted: u32,
+    pub agent_count: u32,
+    pub early_receiver_count: u32,
+    pub late_receiver_count: u32,
+    pub non_receiver_count: u32,
+    pub real_wealth_gini_bps: Option<u32>,
+    pub lorenz_bottom_50_share_bps: Option<u32>,
+    pub lorenz_top_10_share_bps: Option<u32>,
+    pub early_receiver_mean_real_wealth: i128,
+    pub late_receiver_mean_real_wealth: i128,
+    pub non_receiver_mean_real_wealth: i128,
+    pub early_late_real_wealth_gap: i128,
+    /// Mean realized-basket delta for early receivers. Consumed goods without a
+    /// realized trade price are zero-valued by design.
+    pub early_receiver_mean_realized_delta: i128,
+    /// Mean realized-basket delta for late receivers. Consumed goods without a
+    /// realized trade price are zero-valued by design.
+    pub late_receiver_mean_realized_delta: i128,
+    pub tick_price_dispersion_bps: Option<u64>,
+    pub cumulative_price_dispersion_bps: Option<u64>,
+    /// Executed spot-good sector dispersion. `None` means fewer than two
+    /// non-money good sectors traded, not that factor/project prices were
+    /// imputed.
+    pub tick_sector_price_dispersion_bps: Option<u64>,
+    /// Executed spot-good sector dispersion through this tick. `None` means
+    /// fewer than two non-money good sectors traded, not that factor/project
+    /// prices were imputed.
+    pub cumulative_sector_price_dispersion_bps: Option<u64>,
+    pub unpriced_stock_units: u32,
+    pub labor_capacity: u32,
+    pub labor_used: u32,
+    pub idle_labor_units: u32,
+    pub idle_labor_bps: Option<u32>,
 }

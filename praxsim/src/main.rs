@@ -2,15 +2,16 @@ use std::env;
 use std::fs;
 use std::process;
 
+use praxsim_core::metrics::build_m4_records;
 use praxsim_core::report::{
-    render, render_labor_tape, render_loan_tape, render_m2, render_m3, render_market, render_tape,
-    OutputFormat,
+    render, render_labor_tape, render_loan_tape, render_m2, render_m3, render_m4, render_market,
+    render_tape, OutputFormat,
 };
 use praxsim_core::scenario::{
     builtin_market_scenario, builtin_scenario, scenario_infos, ScenarioKind, ScenarioName,
 };
 use praxsim_core::sim::World;
-use praxsim_core::society::{run_m3_with_shadow, Society};
+use praxsim_core::society::{run_m3_with_shadow, run_m3_with_shadow_without_metrics, Society};
 
 fn main() {
     if let Err(message) = run_cli(env::args().skip(1).collect()) {
@@ -41,8 +42,82 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
             Ok(())
         }
         "run" => run_scenario(&args[1..]),
+        "metrics" => run_metrics(&args[1..]),
         other => Err(format!("unknown command '{other}'")),
     }
+}
+
+fn run_metrics(args: &[String]) -> Result<(), String> {
+    let Some(name) = args.first() else {
+        return Err("missing scenario".to_string());
+    };
+    let scenario_name =
+        ScenarioName::parse(name).ok_or_else(|| format!("unknown scenario '{name}'"))?;
+    if scenario_name.kind() != ScenarioKind::MarketM3 {
+        return Err("metrics is available for M3 scenarios in M4".to_string());
+    }
+
+    let mut format = OutputFormat::Table;
+    let mut output_file = None;
+    let mut periods = None;
+    let mut seed = None;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-p" => {
+                let value = take_value(args, i, "-p", false)?;
+                periods = Some(
+                    value
+                        .parse::<u64>()
+                        .map_err(|_| "invalid period count".to_string())?,
+                );
+                i += 2;
+            }
+            "-s" => {
+                let value = take_value(args, i, "-s", false)?;
+                seed = Some(
+                    value
+                        .parse::<u64>()
+                        .map_err(|_| "invalid seed".to_string())?,
+                );
+                i += 2;
+            }
+            "-f" => {
+                let value = take_value(args, i, "-f", false)?;
+                format = match value.as_str() {
+                    "table" => OutputFormat::Table,
+                    "csv" => OutputFormat::Csv,
+                    _ => return Err("invalid format".to_string()),
+                };
+                i += 2;
+            }
+            "-o" => {
+                output_file = Some(take_value(args, i, "-o", true)?.clone());
+                i += 2;
+            }
+            flag => return Err(format!("unknown flag '{flag}'")),
+        }
+    }
+
+    let mut scenario = builtin_market_scenario(scenario_name);
+    if let Some(periods) = periods {
+        scenario.periods = periods;
+    }
+    if let Some(seed) = seed {
+        scenario.seed = seed;
+    }
+    let society = run_m3_with_shadow(scenario);
+    let records = build_m4_records(&society)?;
+    let rendered = render_m4(&records, format);
+
+    if let Some(path) = output_file {
+        fs::write(path, rendered).map_err(|err| err.to_string())?;
+    } else {
+        print!("{rendered}");
+    }
+
+    Ok(())
 }
 
 fn run_scenario(args: &[String]) -> Result<(), String> {
@@ -196,7 +271,7 @@ fn run_scenario(args: &[String]) -> Result<(), String> {
             if let Some(seed) = seed {
                 scenario.seed = seed;
             }
-            let society = run_m3_with_shadow(scenario);
+            let society = run_m3_with_shadow_without_metrics(scenario);
             if loan_tape {
                 render_loan_tape(&society.loan_trades)
             } else if labor_tape {
@@ -239,6 +314,7 @@ fn help_text() -> String {
         "  prax help",
         "  prax scenarios",
         "  prax run <scenario> [-p PERIODS] [-s SEED] [-f table|csv] [--tape] [--loan-tape] [--labor-tape] [--spot-tape] [-o FILE]",
+        "  prax metrics <scenario> [-p PERIODS] [-s SEED] [-f table|csv] [-o FILE]",
         "  note: built-ins do not draw random numbers; -s is accepted for seed plumbing.",
         "",
         "examples:",
@@ -247,6 +323,7 @@ fn help_text() -> String {
         "  prax run crusoe-abandon -f csv",
         "  prax run market-price-discovery --tape",
         "  prax run sound-money-100pct --loan-tape",
+        "  prax metrics fiat-credit-expansion -f table",
         "",
     ]
     .join("\n")
@@ -383,6 +460,42 @@ mod tests {
                 "--labor-tape",
             ])),
             Err("M2 tape flags are mutually exclusive".to_string())
+        );
+    }
+
+    #[test]
+    fn metrics_cli_outputs_csv_header() {
+        let path = std::env::temp_dir().join(format!(
+            "praxsim-cli-{}-metrics-cli-outputs-csv-header.csv",
+            std::process::id()
+        ));
+        let path_string = path.to_string_lossy().into_owned();
+
+        run_cli(args(&[
+            "metrics",
+            "fiat-credit-expansion",
+            "-p",
+            "1",
+            "-f",
+            "csv",
+            "-o",
+            &path_string,
+        ]))
+        .unwrap();
+
+        let output = fs::read_to_string(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        let header = output.lines().next().unwrap_or_default();
+        assert!(header.starts_with("tick,regime,tms,public_specie"));
+        assert!(header.contains("real_wealth_gini_bps"));
+        assert!(header.contains("idle_labor_bps"));
+    }
+
+    #[test]
+    fn metrics_cli_rejects_non_m3_scenario() {
+        assert_eq!(
+            run_cli(args(&["metrics", "sound-money-100pct"])),
+            Err("metrics is available for M3 scenarios in M4".to_string())
         );
     }
 }

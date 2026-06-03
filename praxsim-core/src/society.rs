@@ -23,12 +23,12 @@ use crate::ledger::{BankId, MoneySystem};
 use crate::market::{Order, OrderBook, OrderSide, Reservations, Trade};
 use crate::metrics::{
     cumulative_project_profit, proxy_trades_from_schedules, structure_length_ticks_x100,
-    weighted_loan_bps,
+    weighted_loan_bps, MetricObservationAccumulator, MetricObservationInput,
 };
 use crate::money::{DesignatedMoney, MoneyRegime, Regime};
 use crate::project::{Recipe, RecipeId, Tick};
 use crate::purpose::{CreditLender, CreditSource, DebtPurpose, LoanPurpose, ProjectPlanId};
-use crate::record::{M2Record, M3Record, MarketRecord};
+use crate::record::{M2Record, M3Record, MarketRecord, MetricObservation};
 use crate::rng::Rng;
 use crate::scenario::{Event, EventKind, MarketScenario, ScenarioKind, ScenarioName};
 use crate::shadow::ShadowSeries;
@@ -106,7 +106,12 @@ pub struct Society {
     pub records: Vec<MarketRecord>,
     pub m2_records: Vec<M2Record>,
     pub m3_records: Vec<M3Record>,
+    m3_shadow_attached: bool,
+    pub metric_observations: Vec<MetricObservation>,
+    metric_observation_accumulator: Option<MetricObservationAccumulator>,
+    metric_consumed_goods: Vec<(AgentId, GoodId, u32)>,
     pub trades: Vec<Trade>,
+    realized_prices: BTreeMap<GoodId, Gold>,
     pub loan_trades: Vec<LoanTrade>,
     pub labor_trades: Vec<LaborTrade>,
     pub debts: Vec<DebtContract>,
@@ -190,7 +195,12 @@ impl Society {
             records: Vec::new(),
             m2_records: Vec::new(),
             m3_records: Vec::new(),
+            m3_shadow_attached: false,
+            metric_observations: Vec::new(),
+            metric_observation_accumulator: None,
+            metric_consumed_goods: Vec::new(),
             trades: Vec::new(),
+            realized_prices: BTreeMap::new(),
             loan_trades: Vec::new(),
             labor_trades: Vec::new(),
             debts: Vec::new(),
@@ -244,6 +254,12 @@ impl Society {
         }
     }
 
+    pub fn enable_metric_observations(&mut self) {
+        self.metric_observations.clear();
+        self.metric_consumed_goods.clear();
+        self.metric_observation_accumulator = Some(MetricObservationAccumulator::default());
+    }
+
     pub fn attach_shadow(&mut self, shadow: &ShadowSeries) {
         assert_eq!(
             shadow.natural_rate_bps.len(),
@@ -263,10 +279,16 @@ impl Society {
                 _ => None,
             };
         }
+        self.m3_shadow_attached = true;
+    }
+
+    pub(crate) fn m3_shadow_attached(&self) -> bool {
+        self.m3_shadow_attached
     }
 
     fn attach_sound_money_m3_view(&mut self) {
         if !self.m3_records.is_empty() {
+            self.m3_shadow_attached = true;
             return;
         }
         let mut project_starts_by_tick = BTreeMap::new();
@@ -317,6 +339,7 @@ impl Society {
                 late_receiver_wealth_delta: 0,
             });
         }
+        self.m3_shadow_attached = true;
     }
 
     pub fn step(&mut self) {
@@ -430,7 +453,9 @@ impl Society {
             self.agents[index].clear_satisfaction();
             self.agents[index].recompute_satisfaction();
             let (_, mut provisions) = self.agents[index].consume_now_wants_with_provisions();
+            let consumed_provisions = provisions.clone();
             self.allocate_direct_labor(index, &mut provisions);
+            self.record_metric_consumption(index, &consumed_provisions);
             self.agents[index].recompute_satisfaction_with_provisions(&provisions);
             self.restore_reserved_assets(index, reserved_assets);
         }
@@ -486,14 +511,16 @@ impl Society {
 
         self.records
             .push(self.build_record(expired_orders, &tick_trades));
-        self.build_m2_record(
+        let m2 = self.build_m2_record(
             &tick_trades,
             &tick_labor_trades,
             &tick_loan_trades,
             market_rate_bps,
             natural_rate_proxy_bps,
             rate_gap_bps,
-        )
+        );
+        self.capture_metric_observation(&tick_trades);
+        m2
     }
 
     fn run_m2_tick(&mut self) -> M2Record {
@@ -929,6 +956,7 @@ impl Society {
             if self.m2_enabled {
                 self.attribute_project_sale(&trade);
             }
+            self.record_realized_trade_price(&trade);
             self.trades.push(trade);
         }
         self.sync_live_quotes();
@@ -1123,6 +1151,13 @@ impl Society {
                 }
             }
         }
+    }
+
+    fn record_realized_trade_price(&mut self, trade: &Trade) {
+        if trade.qty == 0 {
+            return;
+        }
+        self.realized_prices.insert(trade.good, trade.price);
     }
 
     fn mature_waiting_projects(&mut self) {
@@ -1812,6 +1847,68 @@ impl Society {
             .find(|(entry, _)| *entry == agent)
             .map(|(_, labor)| *labor)
             .unwrap_or(0)
+    }
+
+    fn capture_metric_observation(&mut self, tick_trades: &[Trade]) {
+        if self.metric_observation_accumulator.is_none() {
+            return;
+        }
+
+        let labor_capacity = self.agents.iter().fold(0u32, |total, agent| {
+            total.saturating_add(agent.labor_capacity)
+        });
+        let labor_used = self
+            .tick_labor_used
+            .iter()
+            .fold(0u32, |total, (_, used)| total.saturating_add(*used));
+        #[cfg(debug_assertions)]
+        {
+            let labor_used_by_agent = self.agents.iter().fold(0u32, |total, agent| {
+                total.saturating_add(self.tick_labor_used(agent.id))
+            });
+            debug_assert_eq!(labor_used, labor_used_by_agent);
+        }
+        debug_assert!(labor_used <= labor_capacity);
+
+        let accumulator = self
+            .metric_observation_accumulator
+            .as_mut()
+            .expect("metric accumulator exists after early return");
+        let observation = accumulator.observe(MetricObservationInput {
+            tick: self.tick.0,
+            agents: &self.agents,
+            initial_agents: &self.initial_agents,
+            money_system: self.money_system.as_ref(),
+            receipts: &self.cantillon_receipts,
+            trades: &self.trades,
+            tick_trades,
+            consumed_goods: &self.metric_consumed_goods,
+            money_good: self.money.money_good(),
+            stock_goods: &self.market_goods,
+            labor_capacity,
+            labor_used,
+        });
+        self.metric_observations.push(observation);
+        self.metric_consumed_goods.clear();
+    }
+
+    fn record_metric_consumption(&mut self, agent_index: usize, provisions: &TickProvisions) {
+        if self.metric_observation_accumulator.is_none() {
+            return;
+        }
+        let agent_id = self.agents[agent_index].id;
+        let metric_consumed_goods = &mut self.metric_consumed_goods;
+        for (want, qty) in self.agents[agent_index]
+            .scale
+            .iter()
+            .zip(&provisions.allocated)
+        {
+            if let WantKind::Good(good) = want.kind {
+                if *qty > 0 {
+                    metric_consumed_goods.push((agent_id, good, *qty));
+                }
+            }
+        }
     }
 
     fn add_tick_labor_used(&mut self, agent: AgentId, labor: u32) {
@@ -2692,11 +2789,10 @@ impl Society {
     }
 
     fn realized_prices(&self) -> Vec<(GoodId, Gold)> {
-        let mut prices = Vec::new();
-        for trade in &self.trades {
-            set_last_price(&mut prices, trade.good, trade.price);
-        }
-        prices
+        self.realized_prices
+            .iter()
+            .map(|(good, price)| (*good, *price))
+            .collect()
     }
 
     fn build_record(&self, expired_orders: u32, tick_trades: &[Trade]) -> MarketRecord {
@@ -3006,11 +3102,26 @@ impl Society {
     }
 }
 
+/// Run a scenario, attach the credit-disabled shadow series for M3 records, and
+/// capture per-tick metric observations for the M4 metrics builder.
 pub fn run_m3_with_shadow(scenario: MarketScenario) -> Society {
+    run_m3_with_shadow_impl(scenario, true)
+}
+
+/// Run a scenario and attach the credit-disabled shadow series without capturing
+/// per-tick metric observations.
+pub fn run_m3_with_shadow_without_metrics(scenario: MarketScenario) -> Society {
+    run_m3_with_shadow_impl(scenario, false)
+}
+
+fn run_m3_with_shadow_impl(scenario: MarketScenario, capture_metrics: bool) -> Society {
     let periods = scenario.periods;
     let sound_money_view = scenario.scenario == ScenarioName::SoundMoney100Pct;
     if scenario.scenario.kind() != ScenarioKind::MarketM3 {
         let mut society = Society::from_scenario(scenario);
+        if capture_metrics {
+            society.enable_metric_observations();
+        }
         society.run(periods);
         if sound_money_view {
             society.attach_sound_money_m3_view();
@@ -3020,6 +3131,9 @@ pub fn run_m3_with_shadow(scenario: MarketScenario) -> Society {
 
     let shadow_scenario = scenario.clone();
     let mut society = Society::from_scenario(scenario);
+    if capture_metrics {
+        society.enable_metric_observations();
+    }
     society.run(periods);
     let shadow = crate::shadow::run_credit_disabled_shadow(&shadow_scenario);
     society.attach_shadow(&shadow);

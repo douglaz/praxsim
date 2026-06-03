@@ -3,7 +3,7 @@
 use crate::factor::LaborTrade;
 use crate::good::{good_name, Gold};
 use crate::market::Trade;
-use crate::record::{M2Record, M3Record, MarketRecord, Record};
+use crate::record::{M2Record, M3Record, M4Record, MarketRecord, Record};
 use crate::timemarket::LoanTrade;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +57,13 @@ pub fn render_m3(records: &[M3Record], format: OutputFormat) -> String {
     match format {
         OutputFormat::Table => render_m3_table(records),
         OutputFormat::Csv => render_m3_csv(records),
+    }
+}
+
+pub fn render_m4(records: &[M4Record], format: OutputFormat) -> String {
+    match format {
+        OutputFormat::Table => render_m4_table(records),
+        OutputFormat::Csv => render_m4_csv(records),
     }
 }
 
@@ -566,6 +573,239 @@ fn render_m3_csv(records: &[M3Record]) -> String {
     out
 }
 
+const M4_TABLE_COLUMNS: [(&str, usize); 22] = [
+    ("tick", 4),
+    ("regime", 10),
+    ("tms", 4),
+    ("sh_gap", 6),
+    ("len_x100", 8),
+    ("active", 6),
+    ("bust", 4),
+    ("lost_lab", 8),
+    ("defaults", 8),
+    ("gini", 5),
+    ("bottom50", 8),
+    ("top10", 5),
+    ("early_rw", 8),
+    ("late_rw", 7),
+    ("non_rw", 6),
+    ("e_l_gap", 7),
+    ("early_rd", 8),
+    ("late_rd", 7),
+    ("px_disp", 7),
+    ("sec_spot", 8),
+    ("idle_bps", 8),
+    ("unpriced", 8),
+];
+
+const M4_CSV_COLUMNS: &[&str] = &[
+    "tick",
+    "regime",
+    "tms",
+    "public_specie",
+    "public_fiat",
+    "demand_claims",
+    "fiduciary",
+    "bank_credit_issued",
+    "fiat_credit_issued",
+    "fiat_fiscal_issued",
+    "credit_retired",
+    "market_rate_bps",
+    "shadow_natural_rate_bps",
+    "shadow_rate_gap_bps",
+    "structure_length_ticks_x100",
+    "active_projects",
+    "waiting_projects",
+    "mature_projects",
+    "sold_projects",
+    "abandoned_projects",
+    "bust_abandoned_projects",
+    "capital_labor_consumed",
+    "capital_goods_consumed",
+    "debts_defaulted",
+    "project_debts_defaulted",
+    "agent_count",
+    "early_receiver_count",
+    "late_receiver_count",
+    "non_receiver_count",
+    "real_wealth_gini_bps",
+    "lorenz_bottom_50_share_bps",
+    "lorenz_top_10_share_bps",
+    "early_receiver_mean_real_wealth",
+    "late_receiver_mean_real_wealth",
+    "non_receiver_mean_real_wealth",
+    "early_late_real_wealth_gap",
+    "early_receiver_mean_realized_delta",
+    "late_receiver_mean_realized_delta",
+    "tick_price_dispersion_bps",
+    "cumulative_price_dispersion_bps",
+    "tick_sector_price_dispersion_bps",
+    "cumulative_sector_price_dispersion_bps",
+    "unpriced_stock_units",
+    "labor_capacity",
+    "labor_used",
+    "idle_labor_units",
+    "idle_labor_bps",
+];
+
+fn render_m4_table(records: &[M4Record]) -> String {
+    let mut out = String::new();
+    push_m4_table_row(
+        &mut out,
+        &M4_TABLE_COLUMNS
+            .iter()
+            .map(|(label, _)| (*label).to_string())
+            .collect::<Vec<_>>(),
+    );
+    for record in records {
+        push_m4_table_row(&mut out, &m4_table_record_values(record));
+    }
+    if m4_table_needs_sector_note(records) {
+        out.push_str("# sec_spot blank: fewer than two non-money spot-good sectors traded; ");
+        out.push_str("factor/project prices are not imputed.\n");
+    }
+    out
+}
+
+fn m4_table_needs_sector_note(records: &[M4Record]) -> bool {
+    !records.is_empty()
+        && records.iter().all(|record| {
+            record.tick_sector_price_dispersion_bps.is_none()
+                && record.cumulative_sector_price_dispersion_bps.is_none()
+        })
+}
+
+fn push_m4_table_row(out: &mut String, values: &[String]) {
+    for (index, ((label, min_width), value)) in M4_TABLE_COLUMNS.iter().zip(values).enumerate() {
+        if index > 0 {
+            out.push(' ');
+        }
+        let width = (*min_width).max(label.len());
+        out.push_str(&format!("{value:>width$}"));
+    }
+    out.push('\n');
+}
+
+fn m4_table_record_values(record: &M4Record) -> Vec<String> {
+    vec![
+        record.tick.to_string(),
+        regime_name(record.regime).to_string(),
+        record.tms.0.to_string(),
+        i64_or_dash(record.shadow_rate_gap_bps),
+        record.structure_length_ticks_x100.to_string(),
+        record.active_projects.to_string(),
+        record.bust_abandoned_projects.to_string(),
+        record.capital_labor_consumed.to_string(),
+        record.debts_defaulted.to_string(),
+        u32_or_dash(record.real_wealth_gini_bps),
+        u32_or_dash(record.lorenz_bottom_50_share_bps),
+        u32_or_dash(record.lorenz_top_10_share_bps),
+        cohort_mean_or_dash(
+            record.early_receiver_count,
+            record.early_receiver_mean_real_wealth,
+        ),
+        cohort_mean_or_dash(
+            record.late_receiver_count,
+            record.late_receiver_mean_real_wealth,
+        ),
+        cohort_mean_or_dash(
+            record.non_receiver_count,
+            record.non_receiver_mean_real_wealth,
+        ),
+        if record.early_receiver_count == 0 || record.late_receiver_count == 0 {
+            "-".to_string()
+        } else {
+            record.early_late_real_wealth_gap.to_string()
+        },
+        cohort_mean_or_dash(
+            record.early_receiver_count,
+            record.early_receiver_mean_realized_delta,
+        ),
+        cohort_mean_or_dash(
+            record.late_receiver_count,
+            record.late_receiver_mean_realized_delta,
+        ),
+        u64_or_dash(record.cumulative_price_dispersion_bps),
+        u64_or_dash(record.cumulative_sector_price_dispersion_bps),
+        u32_or_dash(record.idle_labor_bps),
+        record.unpriced_stock_units.to_string(),
+    ]
+}
+
+fn render_m4_csv(records: &[M4Record]) -> String {
+    let mut out = String::new();
+    out.push_str(&M4_CSV_COLUMNS.join(","));
+    out.push('\n');
+    for record in records {
+        out.push_str(&format!(
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+            record.tick,
+            regime_name(record.regime),
+            record.tms.0,
+            record.public_specie.0,
+            record.public_fiat.0,
+            record.demand_claims.0,
+            record.fiduciary.0,
+            record.bank_credit_issued.0,
+            record.fiat_credit_issued.0,
+            record.fiat_fiscal_issued.0,
+            record.credit_retired.0,
+            csv_i64(record.market_rate_bps),
+            csv_i64(record.shadow_natural_rate_bps),
+            csv_i64(record.shadow_rate_gap_bps),
+            record.structure_length_ticks_x100,
+            record.active_projects,
+            record.waiting_projects,
+            record.mature_projects,
+            record.sold_projects,
+            record.abandoned_projects,
+            record.bust_abandoned_projects,
+            record.capital_labor_consumed,
+            record.capital_goods_consumed,
+            record.debts_defaulted,
+            record.project_debts_defaulted,
+            record.agent_count,
+            record.early_receiver_count,
+            record.late_receiver_count,
+            record.non_receiver_count,
+            csv_u32(record.real_wealth_gini_bps),
+            csv_u32(record.lorenz_bottom_50_share_bps),
+            csv_u32(record.lorenz_top_10_share_bps),
+            csv_cohort_i128(
+                record.early_receiver_count,
+                record.early_receiver_mean_real_wealth,
+            ),
+            csv_cohort_i128(
+                record.late_receiver_count,
+                record.late_receiver_mean_real_wealth,
+            ),
+            csv_cohort_i128(
+                record.non_receiver_count,
+                record.non_receiver_mean_real_wealth,
+            ),
+            csv_early_late_gap(record),
+            csv_cohort_i128(
+                record.early_receiver_count,
+                record.early_receiver_mean_realized_delta,
+            ),
+            csv_cohort_i128(
+                record.late_receiver_count,
+                record.late_receiver_mean_realized_delta,
+            ),
+            csv_u64(record.tick_price_dispersion_bps),
+            csv_u64(record.cumulative_price_dispersion_bps),
+            csv_u64(record.tick_sector_price_dispersion_bps),
+            csv_u64(record.cumulative_sector_price_dispersion_bps),
+            record.unpriced_stock_units,
+            record.labor_capacity,
+            record.labor_used,
+            record.idle_labor_units,
+            csv_u32(record.idle_labor_bps),
+        ));
+    }
+    out
+}
+
 fn regime_name(regime: crate::money::Regime) -> &'static str {
     match regime {
         crate::money::Regime::SoundGold => "sound-gold",
@@ -581,14 +821,58 @@ fn i64_or_dash(value: Option<i64>) -> String {
         .unwrap_or_else(|| "-".to_string())
 }
 
+fn u32_or_dash(value: Option<u32>) -> String {
+    value
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "-".to_string())
+}
+
+fn u64_or_dash(value: Option<u64>) -> String {
+    value
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "-".to_string())
+}
+
+fn cohort_mean_or_dash(count: u32, value: i128) -> String {
+    if count == 0 {
+        "-".to_string()
+    } else {
+        value.to_string()
+    }
+}
+
 fn csv_i64(value: Option<i64>) -> String {
     value.map(|value| value.to_string()).unwrap_or_default()
 }
 
+fn csv_u32(value: Option<u32>) -> String {
+    value.map(|value| value.to_string()).unwrap_or_default()
+}
+
+fn csv_u64(value: Option<u64>) -> String {
+    value.map(|value| value.to_string()).unwrap_or_default()
+}
+
+fn csv_cohort_i128(count: u32, value: i128) -> String {
+    if count == 0 {
+        String::new()
+    } else {
+        value.to_string()
+    }
+}
+
+fn csv_early_late_gap(record: &M4Record) -> String {
+    if record.early_receiver_count == 0 || record.late_receiver_count == 0 {
+        String::new()
+    } else {
+        record.early_late_real_wealth_gap.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{render, OutputFormat};
-    use crate::record::Record;
+    use super::{render, render_m4, OutputFormat};
+    use crate::record::{M4Record, Record};
 
     #[test]
     fn csv_render_includes_header_and_record() {
@@ -637,5 +921,133 @@ mod tests {
 
         assert!(output.starts_with("tick food wood nets labor leisure"));
         assert!(output.contains("   1    2"));
+    }
+
+    #[test]
+    fn m4_table_marks_empty_cohort_means_as_dash() {
+        let output = render_m4(
+            &[M4Record {
+                agent_count: 1,
+                non_receiver_count: 1,
+                ..M4Record::default()
+            }],
+            OutputFormat::Table,
+        );
+        let headers = output
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect::<Vec<_>>();
+        let row = output
+            .lines()
+            .nth(1)
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect::<Vec<_>>();
+        let early = headers
+            .iter()
+            .position(|header| *header == "early_rw")
+            .unwrap();
+        let late = headers
+            .iter()
+            .position(|header| *header == "late_rw")
+            .unwrap();
+        let gap = headers
+            .iter()
+            .position(|header| *header == "e_l_gap")
+            .unwrap();
+
+        assert_eq!(row[early], "-");
+        assert_eq!(row[late], "-");
+        assert_eq!(row[gap], "-");
+    }
+
+    #[test]
+    fn m4_table_includes_non_receiver_and_realized_delta_metrics() {
+        let output = render_m4(
+            &[M4Record {
+                agent_count: 3,
+                early_receiver_count: 1,
+                late_receiver_count: 1,
+                non_receiver_count: 1,
+                early_receiver_mean_real_wealth: 11,
+                late_receiver_mean_real_wealth: 7,
+                non_receiver_mean_real_wealth: 5,
+                early_receiver_mean_realized_delta: 3,
+                late_receiver_mean_realized_delta: -2,
+                early_late_real_wealth_gap: 4,
+                ..M4Record::default()
+            }],
+            OutputFormat::Table,
+        );
+        let headers = output
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect::<Vec<_>>();
+        let row = output
+            .lines()
+            .nth(1)
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect::<Vec<_>>();
+
+        for (header, expected) in [("non_rw", "5"), ("early_rd", "3"), ("late_rd", "-2")] {
+            let index = headers
+                .iter()
+                .position(|candidate| *candidate == header)
+                .unwrap();
+            assert_eq!(row[index], expected);
+        }
+    }
+
+    #[test]
+    fn m4_table_documents_blank_sector_spot_dispersion() {
+        let output = render_m4(&[M4Record::default()], OutputFormat::Table);
+
+        assert!(
+            output.contains("# sec_spot blank: fewer than two non-money spot-good sectors traded")
+        );
+    }
+
+    #[test]
+    fn m4_csv_blanks_empty_cohort_metrics() {
+        let output = render_m4(
+            &[M4Record {
+                agent_count: 1,
+                early_receiver_count: 1,
+                early_receiver_mean_real_wealth: 7,
+                early_receiver_mean_realized_delta: 3,
+                ..M4Record::default()
+            }],
+            OutputFormat::Csv,
+        );
+        let headers = output
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .split(',')
+            .collect::<Vec<_>>();
+        let row = output
+            .lines()
+            .nth(1)
+            .unwrap_or_default()
+            .split(',')
+            .collect::<Vec<_>>();
+        let column = |name: &str| {
+            headers
+                .iter()
+                .position(|header| *header == name)
+                .unwrap_or_else(|| panic!("missing M4 CSV column {name}"))
+        };
+
+        assert_eq!(row[column("early_receiver_mean_real_wealth")], "7");
+        assert_eq!(row[column("late_receiver_mean_real_wealth")], "");
+        assert_eq!(row[column("non_receiver_mean_real_wealth")], "");
+        assert_eq!(row[column("early_late_real_wealth_gap")], "");
+        assert_eq!(row[column("early_receiver_mean_realized_delta")], "3");
+        assert_eq!(row[column("late_receiver_mean_realized_delta")], "");
     }
 }
