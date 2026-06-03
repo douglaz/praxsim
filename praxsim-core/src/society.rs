@@ -30,7 +30,7 @@ use crate::project::{Recipe, RecipeId, Tick};
 use crate::purpose::{CreditLender, CreditSource, DebtPurpose, LoanPurpose, ProjectPlanId};
 use crate::record::{M2Record, M3Record, MarketRecord};
 use crate::rng::Rng;
-use crate::scenario::{Event, EventKind, MarketScenario, ScenarioKind};
+use crate::scenario::{Event, EventKind, MarketScenario, ScenarioKind, ScenarioName};
 use crate::shadow::ShadowSeries;
 use crate::sim::{direct_recipe_candidates, execute_direct_recipe_for_agent, DirectRecipeAction};
 use crate::timemarket::{
@@ -262,6 +262,60 @@ impl Society {
                 (Some(shadow), Some(market)) => Some(shadow - market),
                 _ => None,
             };
+        }
+    }
+
+    fn attach_sound_money_m3_view(&mut self) {
+        if !self.m3_records.is_empty() {
+            return;
+        }
+        let mut project_starts_by_tick = BTreeMap::new();
+        for project in &self.m2_projects {
+            let count = project_starts_by_tick
+                .entry(project.started_at.0)
+                .or_insert(0u32);
+            *count = count.saturating_add(1);
+        }
+
+        let mut expected_tick = self.m2_records.first().map(|record| record.tick);
+        let mut previous_abandoned = 0u32;
+        for m2 in &self.m2_records {
+            let expected = expected_tick.expect("sound-money M3 view has M2 records");
+            assert_eq!(
+                m2.tick, expected,
+                "sound-money M3 view expects one chronological M2 record per tick"
+            );
+            expected_tick = m2.tick.checked_add(1);
+            assert!(
+                m2.abandoned_projects >= previous_abandoned,
+                "sound-money M3 view expects cumulative abandoned project counts"
+            );
+            let boom_projects_started = project_starts_by_tick.get(&m2.tick).copied().unwrap_or(0);
+            let bust_abandoned_projects = m2.abandoned_projects - previous_abandoned;
+            previous_abandoned = m2.abandoned_projects;
+            self.m3_records.push(M3Record {
+                m2: m2.clone(),
+                regime: Regime::SoundGold,
+                public_specie: m2.total_gold,
+                public_fiat: Gold::ZERO,
+                demand_claims: Gold::ZERO,
+                bank_reserves: Gold::ZERO,
+                fiduciary: Gold::ZERO,
+                time_deposits: Gold::ZERO,
+                tms: m2.total_gold,
+                bank_credit_issued: Gold::ZERO,
+                fiat_credit_issued: Gold::ZERO,
+                fiat_fiscal_issued: Gold::ZERO,
+                credit_retired: Gold::ZERO,
+                bank_loan_trades: 0,
+                fiat_loan_trades: 0,
+                shadow_natural_rate_bps: m2.natural_rate_proxy_bps,
+                shadow_rate_gap_bps: m2.rate_gap_bps,
+                boom_projects_started,
+                bust_abandoned_projects,
+                early_receiver_wealth_delta: 0,
+                late_receiver_wealth_delta: 0,
+            });
         }
     }
 
@@ -2929,9 +2983,13 @@ impl Society {
 
 pub fn run_m3_with_shadow(scenario: MarketScenario) -> Society {
     let periods = scenario.periods;
+    let sound_money_view = scenario.scenario == ScenarioName::SoundMoney100Pct;
     if scenario.scenario.kind() != ScenarioKind::MarketM3 {
         let mut society = Society::from_scenario(scenario);
         society.run(periods);
+        if sound_money_view {
+            society.attach_sound_money_m3_view();
+        }
         return society;
     }
 

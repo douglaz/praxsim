@@ -290,7 +290,7 @@ pub fn builtin_market_scenario(name: ScenarioName) -> MarketScenario {
         ScenarioName::RoundaboutCapital => roundabout_capital(),
         ScenarioName::BorrowToBuild => borrow_to_build(),
         ScenarioName::SoundMoney100Pct => sound_money_100pct(),
-        ScenarioName::CommodityCreditNeutral => m3_placeholder(name),
+        ScenarioName::CommodityCreditNeutral => commodity_credit_neutral(),
         ScenarioName::SuspensionOfConvertibility => suspension_of_convertibility(),
         ScenarioName::FiatCreditExpansion => fiat_credit_expansion(),
         ScenarioName::FiatFiscalCantillon => fiat_fiscal_cantillon(),
@@ -748,10 +748,10 @@ fn sound_money_100pct() -> MarketScenario {
     }
 }
 
-fn m3_placeholder(name: ScenarioName) -> MarketScenario {
-    let mut scenario = sound_money_100pct();
-    scenario.name = scenario_info(name).name;
-    scenario.scenario = name;
+fn commodity_credit_neutral() -> MarketScenario {
+    let mut scenario = time_market_basic();
+    scenario.name = scenario_info(ScenarioName::CommodityCreditNeutral).name;
+    scenario.scenario = ScenarioName::CommodityCreditNeutral;
     scenario
 }
 

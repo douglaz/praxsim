@@ -22,6 +22,25 @@ directory's `plan.md`; this repository is the executable kernel.
   ordinal borrow/build/sell/repay counterfactual, never a scalar present-value —
   reserves that gold for the chosen project, sells real output, and settles the
   project debt. Still sound commodity money (banks/fiat begin in M3).
+- M3 adds ledger-tracked money composition: public specie, bank demand claims,
+  fiat, reserves, time deposits, TMS, commodity credit vs circulation credit,
+  banks and fiduciary media, an issuer and fiat base, named first-receiver
+  Cantillon routing, a sound/fractional/suspended/fiat regime ladder, a
+  credit-disabled shadow counterfactual, and ABCT boom/bust records.
+
+## M3 scenarios
+
+M3 table output includes money composition, bank/fiat credit, project cycle
+counts, capital consumption, Cantillon deltas, and the shadow rate gap.
+
+| Scenario | Description | Example |
+| --- | --- | --- |
+| `commodity-credit-neutral` | Sound-gold commodity credit without fiduciary or fiat expansion. | `cargo run -p praxsim -- run commodity-credit-neutral -f table` |
+| `fractional-reserve` | Convertible bank demand-claim credit that opens a shadow loan-rate gap. | `cargo run -p praxsim -- run fractional-reserve -f table` |
+| `suspension-of-convertibility` | Fractional banking followed by suspended redemption and wider credit. | `cargo run -p praxsim -- run suspension-of-convertibility -f table` |
+| `fiat-credit-expansion` | Fiat credit boom, stop, abandonment, and capital consumption. | `cargo run -p praxsim -- run fiat-credit-expansion -f table` |
+| `fiat-fiscal-cantillon` | Fiat fiscal issuance routed to named first receivers without forced credit bust. | `cargo run -p praxsim -- run fiat-fiscal-cantillon -f table` |
+| `cantillon-isolation` | Narrow first-receiver fiat injection and realized wealth redistribution. | `cargo run -p praxsim -- run cantillon-isolation -f table` |
 
 ## Commands
 
@@ -40,4 +59,10 @@ cargo run -p praxsim -- run sound-money-100pct --labor-tape
 cargo run -p praxsim -- run sound-money-100pct --spot-tape
 cargo run -p praxsim -- run borrow-to-build -f table
 cargo run -p praxsim -- run borrow-to-build --loan-tape
+cargo run -p praxsim -- run commodity-credit-neutral -f table
+cargo run -p praxsim -- run fractional-reserve -f table
+cargo run -p praxsim -- run suspension-of-convertibility -f table
+cargo run -p praxsim -- run fiat-credit-expansion -f table
+cargo run -p praxsim -- run fiat-fiscal-cantillon -f table
+cargo run -p praxsim -- run cantillon-isolation -f table
 ```

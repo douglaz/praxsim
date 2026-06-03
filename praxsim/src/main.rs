@@ -304,6 +304,34 @@ mod tests {
     }
 
     #[test]
+    fn sound_money_table_keeps_m2_view() {
+        let path = std::env::temp_dir().join(format!(
+            "praxsim-cli-{}-sound-money-m2-view.csv",
+            std::process::id()
+        ));
+        let path_string = path.to_string_lossy().into_owned();
+
+        run_cli(args(&[
+            "run",
+            "sound-money-100pct",
+            "-p",
+            "1",
+            "-f",
+            "csv",
+            "-o",
+            &path_string,
+        ]))
+        .unwrap();
+
+        let output = fs::read_to_string(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        let header = output.lines().next().unwrap_or_default();
+        assert!(header.contains("natural_rate_proxy_bps"));
+        assert!(!header.contains("public_specie"));
+        assert!(!header.contains("shadow_rate_gap_bps"));
+    }
+
+    #[test]
     fn run_rejects_unknown_scenario() {
         assert_eq!(
             run_cli(args(&["run", "unknown"])),
