@@ -229,6 +229,12 @@ impl MoneySystem {
             .unwrap_or(Gold::ZERO)
     }
 
+    pub fn public_fiat(&self, agent: AgentId) -> Gold {
+        self.balance(agent)
+            .map(|balance| balance.public_fiat)
+            .unwrap_or(Gold::ZERO)
+    }
+
     pub fn credit_specie(&mut self, agent: AgentId, amount: Gold) -> Result<(), MoneyError> {
         if amount == Gold::ZERO {
             self.ensure_balance(agent);
@@ -399,6 +405,27 @@ impl MoneySystem {
         Ok(composition)
     }
 
+    pub fn debit_fiat_for_repayment(
+        &mut self,
+        from: AgentId,
+        amount: Gold,
+    ) -> Result<MoneyComposition, MoneyError> {
+        let available = self.public_fiat(from);
+        if available < amount {
+            return Err(MoneyError::InsufficientFunds {
+                agent: from,
+                requested: amount,
+                available,
+            });
+        }
+        let composition = MoneyComposition {
+            fiat: amount,
+            ..MoneyComposition::default()
+        };
+        self.apply_debit(from, &composition)?;
+        Ok(composition)
+    }
+
     pub fn debit_for_repayment_with_claim_limits(
         &mut self,
         from: AgentId,
@@ -477,6 +504,39 @@ impl MoneySystem {
             .ok_or(MoneyError::Overflow)?;
         self.refresh_fiduciary();
         Ok(amount)
+    }
+
+    pub fn absorb_issuer_payment(
+        &mut self,
+        composition: &MoneyComposition,
+    ) -> Result<Gold, MoneyError> {
+        if !composition.claims.is_empty() {
+            return Err(MoneyError::ReconciliationFailed);
+        }
+        self.base.issuer_gold_vault = self
+            .base
+            .issuer_gold_vault
+            .checked_add(composition.specie)
+            .ok_or(MoneyError::Overflow)?;
+        self.retire_fiat_from_payment(composition)
+    }
+
+    fn retire_fiat_from_payment(
+        &mut self,
+        composition: &MoneyComposition,
+    ) -> Result<Gold, MoneyError> {
+        if !composition.claims.is_empty() {
+            return Err(MoneyError::ReconciliationFailed);
+        }
+        if composition.fiat == Gold::ZERO {
+            return Ok(Gold::ZERO);
+        }
+        self.base.issuer_fiat_unissued = self
+            .base
+            .issuer_fiat_unissued
+            .checked_add(composition.fiat)
+            .ok_or(MoneyError::Overflow)?;
+        Ok(composition.fiat)
     }
 
     pub fn absorb_bank_payment(
@@ -638,6 +698,13 @@ impl MoneySystem {
                 .unwrap_or(Some(Gold::ZERO));
             spendable.is_some_and(|spendable| agent.gold == spendable)
         });
+        let mut agent_ids = agents.iter().map(|agent| agent.id).collect::<Vec<_>>();
+        agent_ids.sort();
+        agent_ids.dedup();
+        let balances_have_agents = self
+            .balances
+            .iter()
+            .all(|balance| agent_ids.binary_search(&balance.agent).is_ok());
 
         public_specie_reconciles
             && public_fiat_reconciles
@@ -645,6 +712,7 @@ impl MoneySystem {
             && fiduciary_reconciles
             && tms_reconciles
             && agent_caches_reconcile
+            && balances_have_agents
     }
 
     fn checked_snapshot(&self) -> Option<MoneyStock> {
@@ -995,7 +1063,7 @@ fn sum_agent_gold(agents: &[Agent]) -> Gold {
 
 #[cfg(test)]
 mod tests {
-    use super::{BankId, MoneyError, MoneyStock, MoneySystem};
+    use super::{BankId, MoneyComposition, MoneyError, MoneyStock, MoneySystem};
     use crate::agent::{Agent, AgentId, Role};
     use crate::bank::{Bank, BankPolicy};
     use crate::good::{Gold, Stock};
@@ -1248,5 +1316,35 @@ mod tests {
             MoneySystem::from_agents_with_banks(&agents, &banks),
             Err(MoneyError::Overflow)
         );
+    }
+
+    #[test]
+    fn phantom_agent_balance_fails_reconciliation() {
+        let mut agents = vec![agent(1, Gold::ZERO)];
+        let mut system = MoneySystem::from_agents(&agents);
+
+        system.credit_fiat(AgentId(99), Gold(1)).unwrap();
+        system.reconcile_agent_cache(&mut agents);
+
+        assert!(!system.invariants_hold(&agents));
+    }
+
+    #[test]
+    fn issuer_payment_absorbs_specie_into_vault() {
+        let mut agents = vec![agent(1, Gold(2))];
+        let mut system = MoneySystem::from_agents(&agents);
+        let composition = MoneyComposition {
+            specie: Gold(1),
+            ..MoneyComposition::default()
+        };
+
+        system.apply_debit(AgentId(1), &composition).unwrap();
+        let fiat_retired = system.absorb_issuer_payment(&composition).unwrap();
+        system.reconcile_agent_cache(&mut agents);
+
+        assert_eq!(fiat_retired, Gold::ZERO);
+        assert_eq!(system.base.issuer_gold_vault, Gold(1));
+        assert_eq!(system.snapshot().public_specie, Gold(1));
+        assert!(system.invariants_hold(&agents));
     }
 }

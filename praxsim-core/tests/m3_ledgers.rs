@@ -1,6 +1,11 @@
+use praxsim_core::agent::AgentId;
+use praxsim_core::cantillon::CantillonRoute;
 use praxsim_core::good::Gold;
+use praxsim_core::ledger::IssuerId;
 use praxsim_core::money::Regime;
-use praxsim_core::scenario::{builtin_market_scenario, ScenarioName};
+use praxsim_core::project::Tick;
+use praxsim_core::purpose::CreditSource;
+use praxsim_core::scenario::{builtin_market_scenario, Event, EventKind, ScenarioName};
 use praxsim_core::society::Society;
 
 const M3_SCENARIOS: [(ScenarioName, Regime); 6] = [
@@ -44,6 +49,24 @@ fn money_ledgers_reconcile_every_tick() {
                 record.public_specie.saturating_add(record.bank_reserves),
                 initial_gold
             );
+            if matches!(
+                name,
+                ScenarioName::FiatFiscalCantillon | ScenarioName::CantillonIsolation
+            ) {
+                assert_eq!(
+                    record.tms,
+                    record
+                        .public_specie
+                        .saturating_add(record.public_fiat)
+                        .saturating_add(record.demand_claims)
+                );
+                assert_eq!(record.demand_claims, Gold::ZERO);
+                assert_eq!(record.bank_reserves, Gold::ZERO);
+                assert_eq!(record.fiduciary, Gold::ZERO);
+                assert_eq!(record.time_deposits, Gold::ZERO);
+                assert_eq!(record.m2.total_gold, initial_gold);
+                continue;
+            }
             assert_eq!(record.public_fiat, Gold::ZERO);
             assert_eq!(record.time_deposits, Gold::ZERO);
             if name == ScenarioName::FractionalReserve {
@@ -62,6 +85,120 @@ fn money_ledgers_reconcile_every_tick() {
             }
         }
     }
+}
+
+#[test]
+fn fiscal_cantillon_redistributes_without_forced_bust_or_credit_expansion() {
+    for name in [
+        ScenarioName::FiatFiscalCantillon,
+        ScenarioName::CantillonIsolation,
+    ] {
+        let scenario = builtin_market_scenario(name);
+        let periods = scenario.periods;
+        let mut society = Society::from_scenario(scenario);
+
+        society.run(periods);
+
+        assert!(society
+            .cantillon_receipts
+            .iter()
+            .any(|receipt| matches!(receipt.source, CreditSource::FiatFiscal(_))));
+        assert!(society
+            .m3_records
+            .iter()
+            .any(|record| record.fiat_fiscal_issued > Gold::ZERO));
+        assert!(society
+            .m3_records
+            .iter()
+            .any(|record| record.public_fiat > Gold::ZERO && record.tms > Gold::ZERO));
+        assert!(society.m3_records.iter().all(|record| {
+            record.bank_credit_issued == Gold::ZERO
+                && record.fiat_credit_issued == Gold::ZERO
+                && record.bank_loan_trades == 0
+                && record.fiat_loan_trades == 0
+                && record.m2.capital_labor_consumed == 0
+                && record.m2.capital_goods_consumed == 0
+                && record.m2.abandoned_projects == 0
+        }));
+
+        let final_record = society.m3_records.last().expect("scenario records");
+        assert!(
+            final_record.early_receiver_wealth_delta > final_record.late_receiver_wealth_delta,
+            "{name:?} early receiver delta should exceed late/non-receiver delta"
+        );
+    }
+}
+
+#[test]
+fn fiat_fiscal_cantillon_first_receivers_spend_before_later_receivers() {
+    let scenario = builtin_market_scenario(ScenarioName::FiatFiscalCantillon);
+    let periods = scenario.periods;
+    let mut society = Society::from_scenario(scenario);
+
+    society.run(periods);
+
+    let first_tick = society
+        .cantillon_receipts
+        .iter()
+        .map(|receipt| receipt.tick.0)
+        .min()
+        .expect("receipt tape");
+    let mut early = society
+        .cantillon_receipts
+        .iter()
+        .filter(|receipt| receipt.tick.0 == first_tick)
+        .map(|receipt| receipt.agent)
+        .collect::<Vec<_>>();
+    early.sort();
+    early.dedup();
+    let mut late = society
+        .cantillon_receipts
+        .iter()
+        .filter(|receipt| receipt.tick.0 > first_tick && !early.contains(&receipt.agent))
+        .map(|receipt| receipt.agent)
+        .collect::<Vec<_>>();
+    late.sort();
+    late.dedup();
+
+    let early_spend_tick = society
+        .trades
+        .iter()
+        .filter(|trade| early.contains(&trade.buyer))
+        .map(|trade| trade.tick)
+        .min()
+        .expect("early receivers spend");
+    let late_spend_tick = society
+        .trades
+        .iter()
+        .filter(|trade| late.contains(&trade.buyer))
+        .map(|trade| trade.tick)
+        .min()
+        .expect("later receivers spend");
+
+    assert!(early_spend_tick < late_spend_tick);
+}
+
+#[test]
+fn fiscal_issuer_cap_is_enforced_across_same_tick_prints() {
+    let mut scenario = builtin_market_scenario(ScenarioName::CantillonIsolation);
+    scenario.events.push(Event {
+        tick: Tick(0),
+        kind: EventKind::FiatPrint {
+            issuer: IssuerId(1),
+            amount: Gold(1),
+            route: CantillonRoute::Agents(vec![AgentId(2)]),
+        },
+    });
+    let periods = scenario.periods;
+    let mut society = Society::from_scenario(scenario);
+
+    society.run(periods);
+
+    let first_record = society.m3_records.first().expect("M3 record");
+    let final_record = society.m3_records.last().expect("M3 record");
+    assert_eq!(first_record.fiat_fiscal_issued, Gold(4));
+    assert_eq!(final_record.public_fiat, Gold(4));
+    assert_eq!(society.cantillon_receipts.len(), 1);
 }
 
 #[test]

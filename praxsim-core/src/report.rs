@@ -422,7 +422,7 @@ fn render_m2_csv(records: &[M2Record]) -> String {
     out
 }
 
-const M3_TABLE_COLUMNS: [(&str, usize); 16] = [
+const M3_TABLE_COLUMNS: [(&str, usize); 21] = [
     ("tick", 4),
     ("regime", 10),
     ("gold", 4),
@@ -437,8 +437,13 @@ const M3_TABLE_COLUMNS: [(&str, usize); 16] = [
     ("time_dep", 8),
     ("tms", 4),
     ("bank_iss", 8),
+    ("fiat_cr", 7),
+    ("fiat_fisc", 9),
     ("retired", 7),
     ("bank_ln", 7),
+    ("fiat_ln", 7),
+    ("early", 6),
+    ("late", 5),
 ];
 
 fn render_m3_table(records: &[M3Record]) -> String {
@@ -483,17 +488,22 @@ fn m3_table_record_values(record: &M3Record) -> Vec<String> {
         record.time_deposits.0.to_string(),
         record.tms.0.to_string(),
         record.bank_credit_issued.0.to_string(),
+        record.fiat_credit_issued.0.to_string(),
+        record.fiat_fiscal_issued.0.to_string(),
         record.credit_retired.0.to_string(),
         record.bank_loan_trades.to_string(),
+        record.fiat_loan_trades.to_string(),
+        record.early_receiver_wealth_delta.to_string(),
+        record.late_receiver_wealth_delta.to_string(),
     ]
 }
 
 fn render_m3_csv(records: &[M3Record]) -> String {
     let mut out = String::new();
-    out.push_str("tick,regime,total_gold,spot_trades,labor_trades,loan_trades,public_specie,public_fiat,demand_claims,bank_reserves,fiduciary,time_deposits,tms,bank_credit_issued,credit_retired,bank_loan_trades\n");
+    out.push_str("tick,regime,total_gold,spot_trades,labor_trades,loan_trades,public_specie,public_fiat,demand_claims,bank_reserves,fiduciary,time_deposits,tms,bank_credit_issued,fiat_credit_issued,fiat_fiscal_issued,credit_retired,bank_loan_trades,fiat_loan_trades,early_receiver_wealth_delta,late_receiver_wealth_delta\n");
     for record in records {
         out.push_str(&format!(
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
             record.m2.tick,
             regime_name(record.regime),
             record.m2.total_gold.0,
@@ -508,8 +518,13 @@ fn render_m3_csv(records: &[M3Record]) -> String {
             record.time_deposits.0,
             record.tms.0,
             record.bank_credit_issued.0,
+            record.fiat_credit_issued.0,
+            record.fiat_fiscal_issued.0,
             record.credit_retired.0,
             record.bank_loan_trades,
+            record.fiat_loan_trades,
+            record.early_receiver_wealth_delta,
+            record.late_receiver_wealth_delta,
         ));
     }
     out

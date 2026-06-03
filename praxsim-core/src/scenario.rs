@@ -2,9 +2,11 @@
 
 use crate::agent::{Agent, AgentId, Role, Want, WantKind};
 use crate::bank::BankPolicy;
+use crate::cantillon::CantillonRoute;
 use crate::expect::PriceBelief;
 use crate::good::{Gold, Horizon, Stock, FOOD, GOLD, NET, WOOD};
-use crate::ledger::BankId;
+use crate::issuer::IssuerPolicy;
+use crate::ledger::{BankId, IssuerId};
 use crate::money::{DesignatedMoney, Regime, ReserveRatioBps};
 use crate::project::{
     build_net_template, builtin_project_templates, builtin_recipes, Project, ProjectId,
@@ -121,12 +123,12 @@ pub const BUILTIN_SCENARIOS: &[ScenarioInfo] = &[
     ScenarioInfo {
         name: "fiat-fiscal-cantillon",
         scenario: ScenarioName::FiatFiscalCantillon,
-        description: "M3 placeholder: public specie only; fiscal fiat added in a later phase",
+        description: "fiscal fiat routed to first receivers who spend through spot markets",
     },
     ScenarioInfo {
         name: "cantillon-isolation",
         scenario: ScenarioName::CantillonIsolation,
-        description: "M3 placeholder: public specie only; routing added in a later phase",
+        description: "single narrow fiat injection showing first-receiver redistribution",
     },
 ];
 
@@ -163,6 +165,7 @@ pub struct Event {
 #[derive(Clone, Debug)]
 pub enum EventKind {
     DisableRecipe(RecipeId),
+    SetRegime(Regime),
     SetReserveRatio {
         bank: BankId,
         ratio: ReserveRatioBps,
@@ -173,6 +176,18 @@ pub enum EventKind {
     },
     StopBankCredit {
         bank: BankId,
+    },
+    FiatPrint {
+        issuer: IssuerId,
+        amount: Gold,
+        route: CantillonRoute,
+    },
+    SetIssuerPolicy {
+        issuer: IssuerId,
+        policy: IssuerPolicy,
+    },
+    StopIssuerCredit {
+        issuer: IssuerId,
     },
 }
 
@@ -273,9 +288,9 @@ pub fn builtin_market_scenario(name: ScenarioName) -> MarketScenario {
         ScenarioName::SoundMoney100Pct => sound_money_100pct(),
         ScenarioName::CommodityCreditNeutral
         | ScenarioName::SuspensionOfConvertibility
-        | ScenarioName::FiatCreditExpansion
-        | ScenarioName::FiatFiscalCantillon
-        | ScenarioName::CantillonIsolation => m3_placeholder(name),
+        | ScenarioName::FiatCreditExpansion => m3_placeholder(name),
+        ScenarioName::FiatFiscalCantillon => fiat_fiscal_cantillon(),
+        ScenarioName::CantillonIsolation => cantillon_isolation(),
         ScenarioName::FractionalReserve => fractional_reserve(),
         ScenarioName::CrusoeSurvival
         | ScenarioName::CrusoeCapital
@@ -787,6 +802,134 @@ fn fractional_reserve() -> MarketScenario {
         },
     ];
     scenario
+}
+
+fn fiat_fiscal_cantillon() -> MarketScenario {
+    let mut scenario = cantillon_spot_market(ScenarioName::FiatFiscalCantillon);
+    scenario.periods = 10;
+    scenario.events = vec![
+        Event {
+            tick: Tick(0),
+            kind: EventKind::SetIssuerPolicy {
+                issuer: IssuerId(1),
+                policy: fiscal_issuer_policy(Gold(10)),
+            },
+        },
+        Event {
+            tick: Tick(0),
+            kind: EventKind::FiatPrint {
+                issuer: IssuerId(1),
+                amount: Gold(10),
+                route: CantillonRoute::Agents(vec![AgentId(1), AgentId(2)]),
+            },
+        },
+        Event {
+            tick: Tick(2),
+            kind: EventKind::FiatPrint {
+                issuer: IssuerId(1),
+                amount: Gold(6),
+                route: CantillonRoute::Helicopter,
+            },
+        },
+    ];
+    scenario
+}
+
+fn cantillon_isolation() -> MarketScenario {
+    let mut scenario = cantillon_spot_market(ScenarioName::CantillonIsolation);
+    scenario.periods = 8;
+    scenario.events = vec![
+        Event {
+            tick: Tick(0),
+            kind: EventKind::SetIssuerPolicy {
+                issuer: IssuerId(1),
+                policy: fiscal_issuer_policy(Gold(4)),
+            },
+        },
+        Event {
+            tick: Tick(0),
+            kind: EventKind::FiatPrint {
+                issuer: IssuerId(1),
+                amount: Gold(4),
+                route: CantillonRoute::Agents(vec![AgentId(1)]),
+            },
+        },
+    ];
+    scenario
+}
+
+fn cantillon_spot_market(name: ScenarioName) -> MarketScenario {
+    MarketScenario {
+        name: scenario_info(name).name,
+        scenario: name,
+        seed: 30,
+        periods: 8,
+        agents: vec![
+            cantillon_buyer(1),
+            cantillon_buyer(2),
+            cantillon_late_buyer(3),
+            cantillon_late_buyer(4),
+            cantillon_seller(5, 5),
+            cantillon_seller(6, 5),
+        ],
+        recipes: Vec::new(),
+        events: Vec::new(),
+        money: DesignatedMoney { good: GOLD },
+    }
+}
+
+fn fiscal_issuer_policy(max_fiscal_issue_per_tick: Gold) -> IssuerPolicy {
+    IssuerPolicy {
+        fiscal_enabled: true,
+        credit_enabled: false,
+        max_fiscal_issue_per_tick,
+        max_credit_issue_per_tick: Gold::ZERO,
+        loan_present: Gold::ZERO,
+        loan_horizon: 0,
+        loan_future_due: Gold::ZERO,
+    }
+}
+
+fn cantillon_buyer(id: u32) -> Agent {
+    m2_agent(
+        id,
+        Gold::ZERO,
+        stock(0, 0, 0),
+        scale(&[
+            (WantKind::Good(FOOD), Horizon::Next, 2),
+            (WantKind::Good(GOLD), Horizon::Later(4), 2),
+        ]),
+        0,
+        vec![Role::Consumer],
+        Gold(2),
+    )
+}
+
+fn cantillon_late_buyer(id: u32) -> Agent {
+    m2_agent(
+        id,
+        Gold::ZERO,
+        stock(0, 0, 0),
+        scale(&[
+            (WantKind::Good(FOOD), Horizon::Next, 2),
+            (WantKind::Good(GOLD), Horizon::Later(4), 2),
+        ]),
+        0,
+        vec![Role::Consumer],
+        Gold(2),
+    )
+}
+
+fn cantillon_seller(id: u32, food: u32) -> Agent {
+    m2_agent(
+        id,
+        Gold::ZERO,
+        stock(food, 0, 0),
+        scale(&[(WantKind::Good(GOLD), Horizon::Later(4), 12)]),
+        0,
+        vec![Role::Trader],
+        Gold(1),
+    )
 }
 
 fn roundabout_agents(offset: u32) -> Vec<Agent> {

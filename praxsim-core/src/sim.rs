@@ -156,7 +156,11 @@ impl World {
             }
             EventKind::SetReserveRatio { .. }
             | EventKind::SetBankCreditPolicy { .. }
-            | EventKind::StopBankCredit { .. } => {}
+            | EventKind::StopBankCredit { .. }
+            | EventKind::SetRegime(_)
+            | EventKind::FiatPrint { .. }
+            | EventKind::SetIssuerPolicy { .. }
+            | EventKind::StopIssuerCredit { .. } => {}
         }
     }
 

@@ -15,6 +15,7 @@ pub struct M2ProjectId(pub u64);
 pub enum CreditSource {
     Commodity,
     BankFiduciary(BankId),
+    FiatFiscal(IssuerId),
     FiatCredit(IssuerId),
 }
 
@@ -79,6 +80,7 @@ impl fmt::Display for CreditSource {
         match self {
             CreditSource::Commodity => f.write_str("Commodity"),
             CreditSource::BankFiduciary(bank) => write!(f, "BankFiduciary({})", bank.0),
+            CreditSource::FiatFiscal(issuer) => write!(f, "FiatFiscal({})", issuer.0),
             CreditSource::FiatCredit(issuer) => write!(f, "FiatCredit({})", issuer.0),
         }
     }

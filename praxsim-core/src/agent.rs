@@ -1,5 +1,7 @@
 //! The acting man: ordinal value scale, wants, satisfaction, and consumption.
 
+use std::fmt;
+
 use crate::expect::PriceBelief;
 use crate::good::{Gold, GoodId, Horizon, Stock, FOOD, GOLD};
 
@@ -26,6 +28,21 @@ pub enum Role {
     Producer,
     Trader,
     Capitalist,
+    Worker,
+    Consumer,
+}
+
+impl fmt::Display for Role {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Role::Household => f.write_str("Household"),
+            Role::Producer => f.write_str("Producer"),
+            Role::Trader => f.write_str("Trader"),
+            Role::Capitalist => f.write_str("Capitalist"),
+            Role::Worker => f.write_str("Worker"),
+            Role::Consumer => f.write_str("Consumer"),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

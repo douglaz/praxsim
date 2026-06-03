@@ -6,6 +6,7 @@ use crate::agent::{Agent, AgentId, Role, TickProvisions, WantKind};
 use crate::agio::AgioSchedule;
 use crate::bank::{Bank, BankPolicy};
 use crate::bundle::{appraise_project_bundle, ProjectBundleCandidate, ProjectBundleEndowment};
+use crate::cantillon::{CantillonReceipt, CantillonRouter};
 use crate::capital::{
     abandon_project, aggregate_input_goods, borrow_to_build_line, builtin_project_lines,
     committed_input_goods, find_line, mature_project, record_project_sale, start_project,
@@ -17,6 +18,7 @@ use crate::factor::{
     FactorSide, LaborBook, LaborMarketView, LaborOrder, LaborReservations, LaborTrade,
 };
 use crate::good::{Gold, GoodId, Stock, FOOD, NET, WOOD};
+use crate::issuer::{Issuer, IssuerPolicy};
 use crate::ledger::{BankId, MoneySystem};
 use crate::market::{Order, OrderBook, OrderSide, Reservations, Trade};
 use crate::metrics::{
@@ -97,6 +99,7 @@ struct AgentDebtView {
 pub struct Society {
     pub tick: Tick,
     pub agents: Vec<Agent>,
+    initial_agents: Vec<Agent>,
     pub recipes: Vec<Recipe>,
     pub books: Vec<OrderBook>,
     pub records: Vec<MarketRecord>,
@@ -107,6 +110,8 @@ pub struct Society {
     pub labor_trades: Vec<LaborTrade>,
     pub debts: Vec<DebtContract>,
     pub banks: Vec<Bank>,
+    pub issuers: Vec<Issuer>,
+    pub cantillon_receipts: Vec<CantillonReceipt>,
     pub m2_projects: Vec<M2Project>,
     pub project_funding_plans: Vec<ProjectFundingPlan>,
     pub project_output_lots: Vec<ProjectOutputLot>,
@@ -125,7 +130,11 @@ pub struct Society {
     pub money_system: Option<MoneySystem>,
     tick_credit_retired: Gold,
     tick_bank_credit_issued: Gold,
+    tick_fiat_credit_issued: Gold,
+    tick_fiat_fiscal_issued: Gold,
+    tick_fiat_fiscal_issued_by_issuer: Vec<(crate::ledger::IssuerId, Gold)>,
     tick_bank_loan_trades: u32,
+    tick_fiat_loan_trades: u32,
     money: DesignatedMoney,
     market_goods: Vec<GoodId>,
     max_good_id: u16,
@@ -158,6 +167,8 @@ impl Society {
         let m3_enabled = scenario_kind == ScenarioKind::MarketM3;
         let agents = scenario.agents;
         let banks = banks_for_scenario(scenario.scenario);
+        let issuers = issuers_for_scenario(scenario.scenario);
+        let initial_agents = agents.clone();
         let money_system = if m3_enabled {
             Some(
                 MoneySystem::from_agents_with_banks(&agents, &banks)
@@ -172,6 +183,7 @@ impl Society {
         Self {
             tick: Tick(0),
             agents,
+            initial_agents,
             recipes: scenario.recipes,
             books,
             records: Vec::new(),
@@ -182,6 +194,8 @@ impl Society {
             labor_trades: Vec::new(),
             debts: Vec::new(),
             banks,
+            issuers,
+            cantillon_receipts: Vec::new(),
             m2_projects: Vec::new(),
             project_funding_plans: Vec::new(),
             project_output_lots: Vec::new(),
@@ -199,7 +213,11 @@ impl Society {
             money_system,
             tick_credit_retired: Gold::ZERO,
             tick_bank_credit_issued: Gold::ZERO,
+            tick_fiat_credit_issued: Gold::ZERO,
+            tick_fiat_fiscal_issued: Gold::ZERO,
+            tick_fiat_fiscal_issued_by_issuer: Vec::new(),
             tick_bank_loan_trades: 0,
+            tick_fiat_loan_trades: 0,
             money: scenario.money,
             market_goods,
             max_good_id,
@@ -299,8 +317,12 @@ impl Society {
         self.tick_self_funded_project_starts.clear();
         self.tick_credit_retired = Gold::ZERO;
         self.tick_bank_credit_issued = Gold::ZERO;
+        self.tick_fiat_credit_issued = Gold::ZERO;
+        self.tick_fiat_fiscal_issued = Gold::ZERO;
+        self.tick_fiat_fiscal_issued_by_issuer.clear();
         self.tick_bank_loan_trades = 0;
-        self.loan_reservations.reset_tick_bank_fiduciary();
+        self.tick_fiat_loan_trades = 0;
+        self.loan_reservations.reset_tick_lender_capacity();
         self.apply_events();
         let settlement = {
             let money_system = self
@@ -313,6 +335,7 @@ impl Society {
                 self.tick,
                 money_system,
                 &mut self.banks,
+                &mut self.issuers,
             )
         };
         self.tick_credit_retired = settlement.credit_retired;
@@ -373,8 +396,11 @@ impl Society {
         self.post_loan_orders_m3(&loan_schedules);
         let tick_loan_trades = self.loan_trades[loan_trade_start..].to_vec();
         let (bank_credit_issued, bank_loan_trades) = bank_credit_stats(&tick_loan_trades);
+        let (fiat_credit_issued, fiat_loan_trades) = fiat_credit_stats(&tick_loan_trades);
         self.tick_bank_credit_issued = bank_credit_issued;
         self.tick_bank_loan_trades = bank_loan_trades;
+        self.tick_fiat_credit_issued = fiat_credit_issued;
+        self.tick_fiat_loan_trades = fiat_loan_trades;
         let market_rate_bps = weighted_loan_bps(&tick_loan_trades);
         let rate_gap_bps = match (natural_rate_proxy_bps, market_rate_bps) {
             (Some(proxy), Some(market)) => Some(proxy - market),
@@ -521,6 +547,9 @@ impl Society {
                     recipe.enabled = false;
                 }
             }
+            EventKind::SetRegime(regime) => {
+                self.regime = regime;
+            }
             EventKind::SetReserveRatio { bank, ratio } => {
                 if let Some(entry) = self.banks.iter_mut().find(|entry| entry.id == bank) {
                     entry.reserve_ratio_bps = ratio;
@@ -536,7 +565,75 @@ impl Society {
                     entry.policy.enabled = false;
                 }
             }
+            EventKind::FiatPrint {
+                issuer,
+                amount,
+                route,
+            } => self.apply_fiat_print(issuer, amount, &route),
+            EventKind::SetIssuerPolicy { issuer, policy } => {
+                if let Some(entry) = self.issuers.iter_mut().find(|entry| entry.id == issuer) {
+                    entry.policy = policy;
+                }
+            }
+            EventKind::StopIssuerCredit { issuer } => {
+                if let Some(entry) = self.issuers.iter_mut().find(|entry| entry.id == issuer) {
+                    entry.policy.credit_enabled = false;
+                }
+            }
         }
+    }
+
+    fn apply_fiat_print(
+        &mut self,
+        issuer_id: crate::ledger::IssuerId,
+        amount: Gold,
+        route: &crate::cantillon::CantillonRoute,
+    ) {
+        if amount == Gold::ZERO {
+            return;
+        }
+        let Some(issuer_pos) = self
+            .issuers
+            .iter()
+            .position(|issuer| issuer.id == issuer_id)
+        else {
+            return;
+        };
+        let credits = CantillonRouter::route(route, &self.agents, amount);
+        if credits.is_empty() {
+            return;
+        }
+        let source = CreditSource::FiatFiscal(issuer_id);
+        let mut staged_issuer = self.issuers[issuer_pos].clone();
+        let already_issued =
+            fiscal_issued_this_tick(&self.tick_fiat_fiscal_issued_by_issuer, issuer_id);
+        if already_issued.saturating_add(amount) > staged_issuer.policy.max_fiscal_issue_per_tick {
+            return;
+        }
+        if staged_issuer.fiscal_issue(self.regime, amount).is_err() {
+            return;
+        }
+        let Some(mut staged_money) = self.money_system.clone() else {
+            return;
+        };
+        for (agent, share) in &credits {
+            if staged_money.credit_fiat(*agent, *share).is_err() {
+                return;
+            }
+        }
+        self.issuers[issuer_pos] = staged_issuer;
+        self.money_system = Some(staged_money);
+        if let Some(money_system) = &self.money_system {
+            money_system.reconcile_agent_cache(&mut self.agents);
+        }
+        self.tick_fiat_fiscal_issued = self.tick_fiat_fiscal_issued.saturating_add(amount);
+        record_fiscal_issued_this_tick(
+            &mut self.tick_fiat_fiscal_issued_by_issuer,
+            issuer_id,
+            amount,
+        );
+        self.cantillon_receipts
+            .extend(CantillonRouter::receipts(self.tick, &credits, source));
     }
 
     fn purge_expired_orders(&mut self) -> u32 {
@@ -1720,7 +1817,12 @@ impl Society {
             }
         }
         self.post_bank_lend_orders();
+        self.post_issuer_lend_orders();
         self.post_project_funding_borrows();
+        self.post_consumption_borrows(schedules);
+    }
+
+    fn post_consumption_borrows(&mut self, schedules: &[(AgentId, AgioSchedule)]) {
         for (agent, initial_schedule) in schedules {
             let mut schedule = initial_schedule.clone();
             for horizon in [1u8, 2, 4, 7] {
@@ -1791,6 +1893,7 @@ impl Society {
                 &self.agents,
                 &order,
                 &self.banks,
+                &self.issuers,
                 self.regime,
             ) {
                 continue;
@@ -1810,6 +1913,85 @@ impl Society {
                         next_debt_id: &mut self.next_debt_id,
                         money_system,
                         banks: &mut self.banks,
+                        issuers: &mut self.issuers,
+                        regime: self.regime,
+                    },
+                )
+            };
+            self.apply_project_loan_trades(&trades);
+            self.loan_trades.extend(trades);
+        }
+    }
+
+    fn post_issuer_lend_orders(&mut self) {
+        let orders = self
+            .issuers
+            .iter()
+            .filter_map(|issuer| {
+                let capacity = issuer.credit_lend_capacity(self.regime);
+                if capacity < issuer.policy.loan_present {
+                    return None;
+                }
+                let lender = CreditLender::Issuer(issuer.id);
+                let funding = CreditSource::FiatCredit(issuer.id);
+                if self.loan_book.has_live_lender(
+                    lender,
+                    issuer.policy.loan_present,
+                    issuer.policy.loan_horizon,
+                    funding,
+                ) {
+                    return None;
+                }
+                Some((
+                    issuer.id,
+                    issuer.policy.loan_present,
+                    issuer.policy.loan_future_due,
+                    issuer.policy.loan_horizon,
+                    lender,
+                    funding,
+                ))
+            })
+            .collect::<Vec<_>>();
+
+        for (issuer, present, future_limit, horizon, lender, funding) in orders {
+            self.seq += 1;
+            let order = LoanOrder {
+                agent: issuer_order_agent(issuer),
+                lender,
+                side: LoanSide::Lend,
+                present,
+                future_limit,
+                horizon,
+                seq: self.seq,
+                expires_tick: self.tick.0 + ORDER_TTL,
+                purpose: LoanPurpose::Consumption,
+                funding,
+            };
+            if !self.loan_reservations.reserve_order_m3(
+                &self.agents,
+                &order,
+                &self.banks,
+                &self.issuers,
+                self.regime,
+            ) {
+                continue;
+            }
+            let trades = {
+                let money_system = self
+                    .money_system
+                    .as_mut()
+                    .expect("M3 issuer order requires money system");
+                self.loan_book.add_order_m3(
+                    order,
+                    self.tick.0,
+                    LoanM3Context {
+                        agents: &mut self.agents,
+                        reservations: &mut self.loan_reservations,
+                        debts: &mut self.debts,
+                        next_debt_id: &mut self.next_debt_id,
+                        money_system,
+                        banks: &mut self.banks,
+                        issuers: &mut self.issuers,
                         regime: self.regime,
                     },
                 )
@@ -1864,6 +2046,7 @@ impl Society {
                     next_debt_id: &mut self.next_debt_id,
                     money_system,
                     banks: &mut self.banks,
+                    issuers: &mut self.issuers,
                     regime: self.regime,
                 },
             )
@@ -2106,6 +2289,8 @@ impl Society {
             .as_ref()
             .map(MoneySystem::snapshot)
             .unwrap_or_default();
+        let (early_receiver_wealth_delta, late_receiver_wealth_delta) =
+            self.cantillon_cohort_wealth_deltas();
         M3Record {
             m2,
             regime: self.regime,
@@ -2117,9 +2302,90 @@ impl Society {
             time_deposits: stock.time_deposits,
             tms: stock.tms(),
             bank_credit_issued: self.tick_bank_credit_issued,
+            fiat_credit_issued: self.tick_fiat_credit_issued,
+            fiat_fiscal_issued: self.tick_fiat_fiscal_issued,
             credit_retired: self.tick_credit_retired,
             bank_loan_trades: self.tick_bank_loan_trades,
+            fiat_loan_trades: self.tick_fiat_loan_trades,
+            early_receiver_wealth_delta,
+            late_receiver_wealth_delta,
         }
+    }
+
+    fn cantillon_cohort_wealth_deltas(&self) -> (i64, i64) {
+        let Some(first_tick) = self
+            .cantillon_receipts
+            .iter()
+            .map(|receipt| receipt.tick)
+            .min_by_key(|tick| tick.0)
+        else {
+            return (0, 0);
+        };
+        let mut early = self
+            .cantillon_receipts
+            .iter()
+            .filter(|receipt| receipt.tick == first_tick)
+            .map(|receipt| receipt.agent)
+            .collect::<Vec<_>>();
+        early.sort();
+        early.dedup();
+        if early.is_empty() {
+            return (0, 0);
+        }
+
+        let mut late = self
+            .cantillon_receipts
+            .iter()
+            .filter(|receipt| receipt.tick.0 > first_tick.0)
+            .map(|receipt| receipt.agent)
+            .filter(|agent| !early.contains(agent))
+            .collect::<Vec<_>>();
+        late.sort();
+        late.dedup();
+        (
+            self.mean_realized_basket_delta(&early),
+            self.mean_realized_basket_delta(&late),
+        )
+    }
+
+    fn mean_realized_basket_delta(&self, cohort: &[AgentId]) -> i64 {
+        if cohort.is_empty() {
+            return 0;
+        }
+        let prices = self.realized_prices();
+        let mut total = 0i64;
+        let mut count = 0i64;
+        for agent in cohort {
+            let Some(current) = self.agents.iter().find(|entry| entry.id == *agent) else {
+                continue;
+            };
+            let Some(initial) = self.initial_agents.iter().find(|entry| entry.id == *agent) else {
+                continue;
+            };
+            let current_value = realized_basket_value(current, &prices);
+            let initial_value = realized_basket_value(initial, &prices);
+            let consumed_value =
+                realized_consumed_basket_value(*agent, current, initial, &prices, &self.trades);
+            total = total.saturating_add(
+                current_value
+                    .saturating_sub(initial_value)
+                    .saturating_add(consumed_value),
+            );
+            count += 1;
+        }
+        if count == 0 {
+            0
+        } else {
+            total / count
+        }
+    }
+
+    fn realized_prices(&self) -> Vec<(GoodId, Gold)> {
+        let mut prices = Vec::new();
+        for trade in &self.trades {
+            set_last_price(&mut prices, trade.good, trade.price);
+        }
+        prices
     }
 
     fn build_record(&self, expired_orders: u32, tick_trades: &[Trade]) -> MarketRecord {
@@ -2453,8 +2719,68 @@ fn banks_for_scenario(scenario: crate::scenario::ScenarioName) -> Vec<Bank> {
     }
 }
 
+fn issuers_for_scenario(scenario: crate::scenario::ScenarioName) -> Vec<Issuer> {
+    match scenario {
+        crate::scenario::ScenarioName::FiatCreditExpansion
+        | crate::scenario::ScenarioName::FiatFiscalCantillon
+        | crate::scenario::ScenarioName::CantillonIsolation => vec![Issuer {
+            id: crate::ledger::IssuerId(1),
+            fiat_issued: Gold::ZERO,
+            fiat_retired: Gold::ZERO,
+            fiat_credit_outstanding: Gold::ZERO,
+            policy: IssuerPolicy::default(),
+        }],
+        _ => Vec::new(),
+    }
+}
+
+const BANK_ORDER_AGENT_OFFSET: u32 = 0;
+const ISSUER_ORDER_AGENT_OFFSET: u32 = 1;
+
 fn bank_order_agent(bank: BankId) -> AgentId {
-    AgentId(u32::MAX.saturating_sub(bank.0))
+    synthetic_order_agent(bank.0, BANK_ORDER_AGENT_OFFSET)
+}
+
+fn issuer_order_agent(issuer: crate::ledger::IssuerId) -> AgentId {
+    synthetic_order_agent(issuer.0, ISSUER_ORDER_AGENT_OFFSET)
+}
+
+fn synthetic_order_agent(id: u32, offset: u32) -> AgentId {
+    let scaled = id
+        .checked_mul(2)
+        .and_then(|value| value.checked_add(offset))
+        .unwrap_or(u32::MAX);
+    AgentId(u32::MAX.saturating_sub(scaled))
+}
+
+fn fiscal_issued_this_tick(
+    issued_by_issuer: &[(crate::ledger::IssuerId, Gold)],
+    issuer: crate::ledger::IssuerId,
+) -> Gold {
+    issued_by_issuer
+        .iter()
+        .find(|(entry, _)| *entry == issuer)
+        .map(|(_, amount)| *amount)
+        .unwrap_or(Gold::ZERO)
+}
+
+fn record_fiscal_issued_this_tick(
+    issued_by_issuer: &mut Vec<(crate::ledger::IssuerId, Gold)>,
+    issuer: crate::ledger::IssuerId,
+    amount: Gold,
+) {
+    if amount == Gold::ZERO {
+        return;
+    }
+    if let Some((_, issued)) = issued_by_issuer
+        .iter_mut()
+        .find(|(entry, _)| *entry == issuer)
+    {
+        *issued = issued.saturating_add(amount);
+    } else {
+        issued_by_issuer.push((issuer, amount));
+        issued_by_issuer.sort_by_key(|(entry, _)| *entry);
+    }
 }
 
 fn bank_credit_stats(trades: &[LoanTrade]) -> (Gold, u32) {
@@ -2462,6 +2788,18 @@ fn bank_credit_stats(trades: &[LoanTrade]) -> (Gold, u32) {
     let mut count = 0u32;
     for trade in trades {
         if matches!(trade.funding, CreditSource::BankFiduciary(_)) {
+            issued = issued.saturating_add(trade.present);
+            count = count.saturating_add(1);
+        }
+    }
+    (issued, count)
+}
+
+fn fiat_credit_stats(trades: &[LoanTrade]) -> (Gold, u32) {
+    let mut issued = Gold::ZERO;
+    let mut count = 0u32;
+    for trade in trades {
+        if matches!(trade.funding, CreditSource::FiatCredit(_)) {
             issued = issued.saturating_add(trade.present);
             count = count.saturating_add(1);
         }
@@ -2524,6 +2862,52 @@ fn set_last_price(prices: &mut Vec<(GoodId, Gold)>, good: GoodId, price: Gold) {
         prices.push((good, price));
         prices.sort_by_key(|(entry, _)| *entry);
     }
+}
+
+fn realized_basket_value(agent: &Agent, prices: &[(GoodId, Gold)]) -> i64 {
+    let mut value = i64::try_from(agent.gold.0).unwrap_or(i64::MAX);
+    for (good, price) in prices {
+        let qty = u64::from(agent.stock.get(*good));
+        let good_value = qty.saturating_mul(price.0);
+        value = value.saturating_add(i64::try_from(good_value).unwrap_or(i64::MAX));
+    }
+    value
+}
+
+fn realized_consumed_basket_value(
+    agent: AgentId,
+    current: &Agent,
+    initial: &Agent,
+    prices: &[(GoodId, Gold)],
+    trades: &[Trade],
+) -> i64 {
+    let mut value = 0i64;
+    for (good, price) in prices {
+        let acquired = u64::from(initial.stock.get(*good))
+            .saturating_add(traded_qty(trades, agent, *good, true));
+        let held_or_sold = u64::from(current.stock.get(*good))
+            .saturating_add(traded_qty(trades, agent, *good, false));
+        let consumed = acquired.saturating_sub(held_or_sold);
+        let good_value = consumed.saturating_mul(price.0);
+        value = value.saturating_add(i64::try_from(good_value).unwrap_or(i64::MAX));
+    }
+    value
+}
+
+fn traded_qty(trades: &[Trade], agent: AgentId, good: GoodId, bought: bool) -> u64 {
+    trades
+        .iter()
+        .filter(|trade| {
+            trade.good == good
+                && (if bought {
+                    trade.buyer == agent
+                } else {
+                    trade.seller == agent
+                })
+        })
+        .fold(0u64, |total, trade| {
+            total.saturating_add(u64::from(trade.qty))
+        })
 }
 
 fn project_lines_for_scenario(scenario: crate::scenario::ScenarioName) -> Vec<ProjectLine> {
@@ -3131,5 +3515,17 @@ mod tests {
         assert_eq!(society.m2_projects[0].state, M2ProjectState::Abandoned);
         assert_eq!(society.agents[0].stock.get(WOOD), 4);
         assert_eq!(society.capital_goods_consumed, 4);
+    }
+
+    #[test]
+    fn synthetic_bank_and_issuer_order_agents_do_not_collide() {
+        assert_ne!(
+            bank_order_agent(BankId(1001)),
+            issuer_order_agent(crate::ledger::IssuerId(1))
+        );
+        assert_ne!(
+            bank_order_agent(BankId(1)),
+            issuer_order_agent(crate::ledger::IssuerId(1))
+        );
     }
 }

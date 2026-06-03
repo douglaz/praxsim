@@ -88,6 +88,11 @@ pub struct M3Record {
     pub time_deposits: Gold,
     pub tms: Gold,
     pub bank_credit_issued: Gold,
+    pub fiat_credit_issued: Gold,
+    pub fiat_fiscal_issued: Gold,
     pub credit_retired: Gold,
     pub bank_loan_trades: u32,
+    pub fiat_loan_trades: u32,
+    pub early_receiver_wealth_delta: i64,
+    pub late_receiver_wealth_delta: i64,
 }
