@@ -1114,14 +1114,16 @@ fn build_m4_record(m3: &M3Record, observation: &MetricObservation) -> Result<M4R
 enum M4Sector {
     Consumer,
     Capital,
-    Other(GoodId),
+    // impl-06.md: every good outside the consumer/capital map collapses into ONE "other"
+    // sector, not a per-good sector — so a basket of unknown goods is a single sector.
+    Other,
 }
 
 fn sector_for(good: GoodId) -> M4Sector {
     match good {
         FOOD => M4Sector::Consumer,
         WOOD | NET => M4Sector::Capital,
-        _ => M4Sector::Other(good),
+        _ => M4Sector::Other,
     }
 }
 
@@ -2667,8 +2669,10 @@ mod tests {
     }
 
     #[test]
-    fn sector_price_dispersion_keeps_unknown_goods_distinct() {
-        let trades = [
+    fn sector_price_dispersion_aggregates_unknown_goods_into_one_sector() {
+        // impl-06.md: every unknown good maps to ONE "other" sector. Two unknown goods
+        // alone are a single non-money sector, so dispersion is None.
+        let two_unknowns = [
             Trade {
                 tick: 0,
                 good: GoodId(4),
@@ -2686,8 +2690,39 @@ mod tests {
                 qty: 1,
             },
         ];
+        assert_eq!(sector_price_dispersion_bps(&two_unknowns, GOLD), None);
 
-        assert_eq!(sector_price_dispersion_bps(&trades, GOLD), Some(5_000));
+        // Add a FOOD (consumer) trade: now two sectors, Consumer and the aggregated
+        // Other. The two unknowns aggregate to avg (10+30)/2 = 20, equal to the FOOD
+        // price, so dispersion is 0 — proving they collapsed into one sector (distinct
+        // per-good sectors would give a nonzero value).
+        let with_consumer = [
+            Trade {
+                tick: 0,
+                good: FOOD,
+                buyer: AgentId(1),
+                seller: AgentId(2),
+                price: Gold(20),
+                qty: 1,
+            },
+            Trade {
+                tick: 0,
+                good: GoodId(4),
+                buyer: AgentId(1),
+                seller: AgentId(2),
+                price: Gold(10),
+                qty: 1,
+            },
+            Trade {
+                tick: 0,
+                good: GoodId(5),
+                buyer: AgentId(2),
+                seller: AgentId(1),
+                price: Gold(30),
+                qty: 1,
+            },
+        ];
+        assert_eq!(sector_price_dispersion_bps(&with_consumer, GOLD), Some(0));
     }
 
     #[test]
