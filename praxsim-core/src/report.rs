@@ -1,10 +1,13 @@
 //! Output rendering for records.
 
+use crate::barter::{BarterReason, BarterTrade};
 use crate::factor::LaborTrade;
-use crate::good::{good_name, Gold};
+use crate::good::{good_name, Gold, GoodId};
 use crate::market::Trade;
+use crate::menger::SaleabilitySnapshot;
 use crate::record::{
-    BankAuditRecord, M2Record, M3Record, M4Record, MarketRecord, MoneyAuditRecord, Record,
+    BankAuditRecord, M2Record, M3Record, M4Record, MarketRecord, MoneyAuditRecord, Record, V2Phase,
+    V2Record,
 };
 use crate::sweep::{SweepKey, SweepRecord};
 use crate::timemarket::LoanTrade;
@@ -70,6 +73,13 @@ pub fn render_m4(records: &[M4Record], format: OutputFormat) -> String {
     }
 }
 
+pub fn render_v2(records: &[V2Record], format: OutputFormat) -> String {
+    match format {
+        OutputFormat::Table => render_v2_table(records),
+        OutputFormat::Csv => render_v2_csv(records),
+    }
+}
+
 pub fn render_sweep(records: &[SweepRecord], format: OutputFormat) -> String {
     match format {
         OutputFormat::Table => render_sweep_table(records),
@@ -89,6 +99,47 @@ pub fn render_tape(trades: &[Trade]) -> String {
             trade.seller.0,
             trade.price.0,
             trade.qty
+        ));
+    }
+    out
+}
+
+pub fn render_barter_tape(trades: &[BarterTrade]) -> String {
+    let mut out = String::new();
+    out.push_str("tick,a,b,a_gives,b_gives,qty,a_reason,b_reason\n");
+    for trade in trades {
+        out.push_str(&format!(
+            "{},{},{},{},{},{},{},{}\n",
+            trade.tick,
+            trade.a.0,
+            trade.b.0,
+            good_name(trade.a_gives),
+            good_name(trade.b_gives),
+            trade.qty,
+            barter_reason_name(trade.a_reason),
+            barter_reason_name(trade.b_reason)
+        ));
+    }
+    out
+}
+
+pub fn render_saleability_tape(snapshots: &[SaleabilitySnapshot]) -> String {
+    let mut sorted = snapshots.to_vec();
+    sorted.sort_by_key(|snapshot| (snapshot.tick, snapshot.good));
+
+    let mut out = String::new();
+    out.push_str("tick,good,acceptances,acceptance_share_bps,acceptor_agents,counterpart_goods,eligible,winner\n");
+    for snapshot in sorted {
+        out.push_str(&format!(
+            "{},{},{},{},{},{},{},{}\n",
+            snapshot.tick,
+            good_name(snapshot.good),
+            snapshot.acceptances,
+            snapshot.acceptance_share_bps,
+            snapshot.acceptor_agents,
+            snapshot.counterpart_goods,
+            snapshot.eligible,
+            snapshot.winner
         ));
     }
     out
@@ -340,6 +391,90 @@ fn render_market_csv(records: &[MarketRecord]) -> String {
     out
 }
 
+const V2_TABLE_COLUMNS: [(&str, usize); 13] = [
+    ("tick", 4),
+    ("phase", 6),
+    ("money", 6),
+    ("promote", 7),
+    ("barter", 6),
+    ("spot", 4),
+    ("lead", 6),
+    ("share", 5),
+    ("runner", 6),
+    ("units", 5),
+    ("bids", 4),
+    ("asks", 4),
+    ("expired", 7),
+];
+
+fn render_v2_table(records: &[V2Record]) -> String {
+    let mut out = String::new();
+    push_v2_table_row(
+        &mut out,
+        &V2_TABLE_COLUMNS
+            .iter()
+            .map(|(label, _)| (*label).to_string())
+            .collect::<Vec<_>>(),
+    );
+    for record in records {
+        push_v2_table_row(&mut out, &v2_table_record_values(record));
+    }
+    out
+}
+
+fn push_v2_table_row(out: &mut String, values: &[String]) {
+    for (index, ((label, min_width), value)) in V2_TABLE_COLUMNS.iter().zip(values).enumerate() {
+        if index > 0 {
+            out.push(' ');
+        }
+        let width = (*min_width).max(label.len());
+        out.push_str(&format!("{value:>width$}"));
+    }
+    out.push('\n');
+}
+
+fn v2_table_record_values(record: &V2Record) -> Vec<String> {
+    vec![
+        record.tick.to_string(),
+        v2_phase_name(record.phase).to_string(),
+        good_or_dash(record.money_good),
+        record.promoted_this_tick.to_string(),
+        record.barter_trades.to_string(),
+        record.spot_trades.to_string(),
+        good_or_dash(record.candidate_good),
+        u16_or_dash(record.candidate_share_bps),
+        u16_or_dash(record.runner_up_share_bps),
+        record.total_money_units.0.to_string(),
+        record.bid_count.to_string(),
+        record.ask_count.to_string(),
+        record.expired_orders.to_string(),
+    ]
+}
+
+fn render_v2_csv(records: &[V2Record]) -> String {
+    let mut out = String::new();
+    out.push_str("tick,phase,money_good,promoted_this_tick,barter_trades,spot_trades,candidate_good,candidate_share_bps,runner_up_share_bps,total_money_units,bid_count,ask_count,expired_orders\n");
+    for record in records {
+        out.push_str(&format!(
+            "{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+            record.tick,
+            v2_phase_name(record.phase),
+            csv_good(record.money_good),
+            record.promoted_this_tick,
+            record.barter_trades,
+            record.spot_trades,
+            csv_good(record.candidate_good),
+            csv_u16(record.candidate_share_bps),
+            csv_u16(record.runner_up_share_bps),
+            record.total_money_units.0,
+            record.bid_count,
+            record.ask_count,
+            record.expired_orders,
+        ));
+    }
+    out
+}
+
 fn gold_or_dash(gold: Option<Gold>) -> String {
     gold.map(|gold| gold.0.to_string())
         .unwrap_or_else(|| "-".to_string())
@@ -347,6 +482,40 @@ fn gold_or_dash(gold: Option<Gold>) -> String {
 
 fn csv_gold(gold: Option<Gold>) -> String {
     gold.map(|gold| gold.0.to_string()).unwrap_or_default()
+}
+
+fn good_or_dash(good: Option<GoodId>) -> String {
+    good.map(good_name)
+        .map(str::to_string)
+        .unwrap_or_else(|| "-".to_string())
+}
+
+fn csv_good(good: Option<GoodId>) -> &'static str {
+    good.map(good_name).unwrap_or_default()
+}
+
+fn u16_or_dash(value: Option<u16>) -> String {
+    value
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "-".to_string())
+}
+
+fn csv_u16(value: Option<u16>) -> String {
+    value.map(|value| value.to_string()).unwrap_or_default()
+}
+
+fn v2_phase_name(phase: V2Phase) -> &'static str {
+    match phase {
+        V2Phase::Barter => "barter",
+        V2Phase::Money => "money",
+    }
+}
+
+fn barter_reason_name(reason: BarterReason) -> String {
+    match reason {
+        BarterReason::DirectWant => "direct".to_string(),
+        BarterReason::IndirectFor { target } => format!("indirect_for:{}", good_name(target)),
+    }
 }
 
 const M2_TABLE_COLUMNS: [(&str, usize); 30] = [

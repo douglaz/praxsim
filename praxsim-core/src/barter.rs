@@ -71,6 +71,25 @@ impl BarterBook {
             .fold(0u32, u32::saturating_add)
     }
 
+    pub fn reserved_stock_for(&self, agent: AgentId) -> Vec<(GoodId, u32)> {
+        let mut reserved: Vec<(GoodId, u32)> = Vec::new();
+        for reservation in self
+            .reservations
+            .iter()
+            .filter(|reservation| reservation.agent == agent)
+        {
+            if let Some((_, qty)) = reserved
+                .iter_mut()
+                .find(|(good, _)| *good == reservation.good)
+            {
+                *qty = (*qty).saturating_add(reservation.qty);
+            } else {
+                reserved.push((reservation.good, reservation.qty));
+            }
+        }
+        reserved
+    }
+
     pub fn post_offer(&mut self, agents: &[Agent], offer: BarterOffer, tick: u64) -> bool {
         self.post_offer_with_provisional_leader(agents, offer, tick, None)
     }
@@ -134,6 +153,10 @@ impl BarterBook {
         count
     }
 
+    pub fn cancel_invalid(&mut self, agents: &[Agent], provisional_leader: Option<GoodId>) {
+        self.cancel_invalid_offers(agents, provisional_leader);
+    }
+
     pub fn clear_matches(&mut self, agents: &mut [Agent], tick: u64) -> Vec<BarterTrade> {
         self.clear_matches_with_provisional_leader(agents, tick, None)
     }
@@ -148,6 +171,7 @@ impl BarterBook {
         self.cancel_invalid_offers(agents, provisional_leader);
         let mut trades = Vec::new();
         let mut skipped_pairs = Vec::new();
+        let mut needs_final_revalidation = false;
 
         while let Some((a_index, b_index)) = self.next_match_indices(&skipped_pairs) {
             let a_offer = self.offers[a_index].clone();
@@ -195,8 +219,12 @@ impl BarterBook {
             });
             self.fill_offer(a_offer.seq, qty);
             self.fill_offer(b_offer.seq, qty);
-            self.cancel_invalid_offers(agents, provisional_leader);
+            needs_final_revalidation = true;
             skipped_pairs.clear();
+        }
+
+        if needs_final_revalidation {
+            self.cancel_invalid_offers(agents, provisional_leader);
         }
 
         trades
@@ -258,11 +286,15 @@ impl BarterBook {
     }
 
     fn cancel_invalid_offers(&mut self, agents: &[Agent], provisional_leader: Option<GoodId>) {
+        let agents_by_id = agents
+            .iter()
+            .map(|agent| (agent.id, agent))
+            .collect::<BTreeMap<_, _>>();
         let mut kept_offers = Vec::new();
         let mut kept_reservations = Vec::new();
 
         for offer in &self.offers {
-            let Some(agent) = agents.iter().find(|agent| agent.id == offer.agent) else {
+            let Some(agent) = agents_by_id.get(&offer.agent).copied() else {
                 continue;
             };
             let available_stock =

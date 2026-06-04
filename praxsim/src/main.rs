@@ -4,8 +4,9 @@ use std::process;
 
 use praxsim_core::metrics::build_m4_records;
 use praxsim_core::report::{
-    render, render_bank_tape, render_labor_tape, render_loan_tape, render_m2, render_m3, render_m4,
-    render_market, render_money_tape, render_sweep, render_tape, OutputFormat,
+    render, render_bank_tape, render_barter_tape, render_labor_tape, render_loan_tape, render_m2,
+    render_m3, render_m4, render_market, render_money_tape, render_saleability_tape, render_sweep,
+    render_tape, render_v2, OutputFormat,
 };
 use praxsim_core::scenario::{
     builtin_market_scenario, builtin_scenario, scenario_infos, ScenarioKind, ScenarioName,
@@ -218,6 +219,8 @@ fn run_scenario(args: &[String]) -> Result<(), String> {
     let mut spot_tape = false;
     let mut money_tape = false;
     let mut bank_tape = false;
+    let mut barter_tape = false;
+    let mut saleability_tape = false;
     let mut periods = None;
     let mut seed = None;
 
@@ -279,11 +282,26 @@ fn run_scenario(args: &[String]) -> Result<(), String> {
                 bank_tape = true;
                 i += 1;
             }
+            "--barter-tape" => {
+                barter_tape = true;
+                i += 1;
+            }
+            "--saleability-tape" => {
+                saleability_tape = true;
+                i += 1;
+            }
             flag => return Err(format!("unknown flag '{flag}'")),
         }
     }
     let all_tape_flags = [
-        tape, loan_tape, labor_tape, spot_tape, money_tape, bank_tape,
+        tape,
+        loan_tape,
+        labor_tape,
+        spot_tape,
+        money_tape,
+        bank_tape,
+        barter_tape,
+        saleability_tape,
     ]
     .into_iter()
     .filter(|enabled| *enabled)
@@ -291,11 +309,18 @@ fn run_scenario(args: &[String]) -> Result<(), String> {
     if all_tape_flags > 1 {
         return Err("only one tape may be selected".to_string());
     }
-    if (money_tape || bank_tape) && scenario_name.kind() != ScenarioKind::MarketM3 {
+    let scenario_kind = scenario_name.kind();
+    if (barter_tape || saleability_tape) && scenario_kind != ScenarioKind::MarketV2 {
+        return Err("V2 tapes are only available for V2 scenarios".to_string());
+    }
+    if (money_tape || bank_tape) && scenario_kind == ScenarioKind::MarketV2 {
+        return Err("M3 audit tapes are not available for V2 scenarios".to_string());
+    }
+    if (money_tape || bank_tape) && scenario_kind != ScenarioKind::MarketM3 {
         return Err("M3 audit tapes are only available for M3 scenarios".to_string());
     }
 
-    let rendered = match scenario_name.kind() {
+    let rendered = match scenario_kind {
         ScenarioKind::AutarkyM0 => {
             if tape {
                 return Err("--tape is only available for M1 market scenarios".to_string());
@@ -327,7 +352,8 @@ fn run_scenario(args: &[String]) -> Result<(), String> {
                 scenario.seed = seed;
             }
             let periods = scenario.periods;
-            let mut society = Society::from_scenario(scenario);
+            let mut society =
+                Society::try_from_scenario(scenario).map_err(|err| err.to_string())?;
             society.run(periods);
             if tape {
                 render_tape(&society.trades)
@@ -347,7 +373,8 @@ fn run_scenario(args: &[String]) -> Result<(), String> {
                 scenario.seed = seed;
             }
             let periods = scenario.periods;
-            let mut society = Society::from_scenario(scenario);
+            let mut society =
+                Society::try_from_scenario(scenario).map_err(|err| err.to_string())?;
             society.run(periods);
             if loan_tape {
                 render_loan_tape(&society.loan_trades)
@@ -372,7 +399,8 @@ fn run_scenario(args: &[String]) -> Result<(), String> {
             }
             if money_tape || bank_tape {
                 let periods = scenario.periods;
-                let mut society = Society::from_scenario(scenario);
+                let mut society =
+                    Society::try_from_scenario(scenario).map_err(|err| err.to_string())?;
                 if money_tape {
                     society.enable_money_audit();
                 }
@@ -397,6 +425,34 @@ fn run_scenario(args: &[String]) -> Result<(), String> {
             } else {
                 let society = run_m3_with_shadow_without_metrics(scenario);
                 render_m3(&society.m3_records, format)
+            }
+        }
+        ScenarioKind::MarketV2 => {
+            if tape {
+                return Err("--tape is only available for M1 market scenarios".to_string());
+            }
+            if loan_tape || labor_tape {
+                return Err("M2 tapes are only available for M2 market scenarios".to_string());
+            }
+            let mut scenario = builtin_market_scenario(scenario_name);
+            if let Some(periods) = periods {
+                scenario.periods = periods;
+            }
+            if let Some(seed) = seed {
+                scenario.seed = seed;
+            }
+            let periods = scenario.periods;
+            let mut society =
+                Society::try_from_scenario(scenario).map_err(|err| err.to_string())?;
+            society.run(periods);
+            if barter_tape {
+                render_barter_tape(&society.barter_trades)
+            } else if saleability_tape {
+                render_saleability_tape(&society.saleability_snapshots)
+            } else if spot_tape {
+                render_tape(&society.trades)
+            } else {
+                render_v2(&society.v2_records, format)
             }
         }
     };
@@ -455,7 +511,7 @@ fn help_text() -> String {
         "prax commands:",
         "  prax help",
         "  prax scenarios",
-        "  prax run <scenario> [-p PERIODS] [-s SEED] [-f table|csv] [--tape] [--loan-tape] [--labor-tape] [--spot-tape] [--money-tape] [--bank-tape] [-o FILE]",
+        "  prax run <scenario> [-p PERIODS] [-s SEED] [-f table|csv] [--tape] [--loan-tape] [--labor-tape] [--spot-tape] [--money-tape] [--bank-tape] [--barter-tape] [--saleability-tape] [-o FILE]",
         "  prax metrics <scenario> [-p PERIODS] [-s SEED] [-f table|csv] [-o FILE]",
         "  prax sweep <scenario> --vary KEY=VALUES [--vary KEY=VALUES ...] [-p PERIODS] [-s SEED] [-f table|csv] [-o FILE]",
         "  sweep keys: issuer-credit-per-tick, bank-credit-per-tick, reserve-ratio-bps, fiscal-print",
@@ -466,6 +522,9 @@ fn help_text() -> String {
         "  prax run crusoe-capital -f table",
         "  prax run crusoe-abandon -f csv",
         "  prax run market-price-discovery --tape",
+        "  prax run menger-salt-money --barter-tape",
+        "  prax run menger-salt-money --saleability-tape",
+        "  prax run menger-salt-money --spot-tape",
         "  prax run sound-money-100pct --loan-tape",
         "  prax run fiat-credit-expansion --money-tape",
         "  prax run fractional-reserve --bank-tape",
@@ -489,7 +548,7 @@ fn scenarios_text() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{help_text, run_cli, take_value};
+    use super::{help_text, run_cli, scenarios_text, take_value};
     use std::fs;
 
     fn args(values: &[&str]) -> Vec<String> {
@@ -618,6 +677,93 @@ mod tests {
         assert!(help.contains("bank-credit-per-tick"));
         assert!(help.contains("reserve-ratio-bps"));
         assert!(help.contains("fiscal-print"));
+    }
+
+    #[test]
+    fn cli_lists_menger_salt_money() {
+        let scenarios = scenarios_text();
+
+        assert!(scenarios.contains("menger-salt-money"));
+        assert!(scenarios.contains("salt becomes commodity money"));
+    }
+
+    #[test]
+    fn cli_rejects_barter_tape_for_m1_m2_m3() {
+        for scenario in [
+            "market-price-discovery",
+            "sound-money-100pct",
+            "fiat-credit-expansion",
+        ] {
+            assert_eq!(
+                run_cli(args(&["run", scenario, "--barter-tape"])),
+                Err("V2 tapes are only available for V2 scenarios".to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn cli_rejects_money_tape_for_v2() {
+        assert_eq!(
+            run_cli(args(&["run", "menger-salt-money", "--money-tape"])),
+            Err("M3 audit tapes are not available for V2 scenarios".to_string())
+        );
+    }
+
+    #[test]
+    fn cli_menger_csv_has_stable_header() {
+        let path =
+            std::env::temp_dir().join(format!("praxsim-cli-{}-menger-v2.csv", std::process::id()));
+        let path_string = path.to_string_lossy().into_owned();
+
+        run_cli(args(&[
+            "run",
+            "menger-salt-money",
+            "-f",
+            "csv",
+            "-o",
+            &path_string,
+        ]))
+        .unwrap();
+
+        let output = fs::read_to_string(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        assert_eq!(
+            output.lines().next(),
+            Some("tick,phase,money_good,promoted_this_tick,barter_trades,spot_trades,candidate_good,candidate_share_bps,runner_up_share_bps,total_money_units,bid_count,ask_count,expired_orders")
+        );
+    }
+
+    #[test]
+    fn cli_menger_tapes_have_stable_headers() {
+        for (flag, header) in [
+            (
+                "--barter-tape",
+                "tick,a,b,a_gives,b_gives,qty,a_reason,b_reason",
+            ),
+            (
+                "--saleability-tape",
+                "tick,good,acceptances,acceptance_share_bps,acceptor_agents,counterpart_goods,eligible,winner",
+            ),
+        ] {
+            let path = std::env::temp_dir().join(format!(
+                "praxsim-cli-{}-menger-{flag}.csv",
+                std::process::id()
+            ));
+            let path_string = path.to_string_lossy().into_owned();
+
+            run_cli(args(&[
+                "run",
+                "menger-salt-money",
+                flag,
+                "-o",
+                &path_string,
+            ]))
+            .unwrap();
+
+            let output = fs::read_to_string(&path).unwrap();
+            let _ = fs::remove_file(&path);
+            assert_eq!(output.lines().next(), Some(header));
+        }
     }
 
     #[test]

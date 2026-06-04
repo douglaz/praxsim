@@ -93,7 +93,7 @@ pub struct MengerianConfig {
     pub lead_margin_bps: u16,
     pub min_acceptor_agents: u16,
     pub min_counterpart_goods: u16,
-    pub stability_ticks: u8,
+    pub stability_ticks: u32,
     pub indirect_min_acceptance_share_bps: u16,
 }
 

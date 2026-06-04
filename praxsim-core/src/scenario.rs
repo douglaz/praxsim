@@ -4,10 +4,10 @@ use crate::agent::{Agent, AgentId, Role, Want, WantKind};
 use crate::bank::BankPolicy;
 use crate::cantillon::CantillonRoute;
 use crate::expect::PriceBelief;
-use crate::good::{Gold, Horizon, Stock, FOOD, GOLD, NET, WOOD};
+use crate::good::{Gold, Horizon, Stock, CLOTH, FOOD, GOLD, NET, ORE, SALT, WOOD};
 use crate::issuer::IssuerPolicy;
 use crate::ledger::{BankId, IssuerId};
-use crate::money::{DesignatedMoney, MarketMoneyConfig, Regime, ReserveRatioBps};
+use crate::money::{DesignatedMoney, MarketMoneyConfig, MengerianConfig, Regime, ReserveRatioBps};
 use crate::project::{
     build_net_template, builtin_project_templates, builtin_recipes, Project, ProjectId,
     ProjectState, ProjectTemplate, Recipe, RecipeId, Tick,
@@ -31,6 +31,7 @@ pub enum ScenarioName {
     FiatCreditExpansion,
     FiatFiscalCantillon,
     CantillonIsolation,
+    MengerSaltMoney,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +40,7 @@ pub enum ScenarioKind {
     MarketM1,
     MarketM2,
     MarketM3,
+    MarketV2,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,6 +131,12 @@ pub const BUILTIN_SCENARIOS: &[ScenarioInfo] = &[
         name: "cantillon-isolation",
         scenario: ScenarioName::CantillonIsolation,
         description: "single narrow fiat injection showing first-receiver redistribution",
+    },
+    ScenarioInfo {
+        name: "menger-salt-money",
+        scenario: ScenarioName::MengerSaltMoney,
+        description:
+            "barter society where salt becomes commodity money through realized saleability",
     },
 ];
 
@@ -221,6 +229,7 @@ impl ScenarioName {
             | ScenarioName::FiatCreditExpansion
             | ScenarioName::FiatFiscalCantillon
             | ScenarioName::CantillonIsolation => ScenarioKind::MarketM3,
+            ScenarioName::MengerSaltMoney => ScenarioKind::MarketV2,
         }
     }
 
@@ -241,7 +250,8 @@ impl ScenarioName {
             | ScenarioName::RoundaboutCapital
             | ScenarioName::BorrowToBuild
             | ScenarioName::SoundMoney100Pct
-            | ScenarioName::CommodityCreditNeutral => Regime::SoundGold,
+            | ScenarioName::CommodityCreditNeutral
+            | ScenarioName::MengerSaltMoney => Regime::SoundGold,
         }
     }
 }
@@ -275,7 +285,8 @@ pub fn builtin_scenario(name: ScenarioName) -> Scenario {
         | ScenarioName::SuspensionOfConvertibility
         | ScenarioName::FiatCreditExpansion
         | ScenarioName::FiatFiscalCantillon
-        | ScenarioName::CantillonIsolation => {
+        | ScenarioName::CantillonIsolation
+        | ScenarioName::MengerSaltMoney => {
             panic!("market scenarios use builtin_market_scenario")
         }
     }
@@ -296,6 +307,7 @@ pub fn builtin_market_scenario(name: ScenarioName) -> MarketScenario {
         ScenarioName::FiatFiscalCantillon => fiat_fiscal_cantillon(),
         ScenarioName::CantillonIsolation => cantillon_isolation(),
         ScenarioName::FractionalReserve => fractional_reserve(),
+        ScenarioName::MengerSaltMoney => menger_salt_money(),
         ScenarioName::CrusoeSurvival
         | ScenarioName::CrusoeCapital
         | ScenarioName::CrusoeAbandon => {
@@ -316,6 +328,16 @@ fn stock(food: u32, wood: u32, nets: u32) -> Stock {
     stock.add(FOOD, food);
     stock.add(WOOD, wood);
     stock.add(NET, nets);
+    stock
+}
+
+fn v2_stock(food: u32, wood: u32, salt: u32, cloth: u32, ore: u32) -> Stock {
+    let mut stock = Stock::new(ORE.0);
+    stock.add(FOOD, food);
+    stock.add(WOOD, wood);
+    stock.add(SALT, salt);
+    stock.add(CLOTH, cloth);
+    stock.add(ORE, ore);
     stock
 }
 
@@ -616,6 +638,111 @@ fn market_no_mutual_benefit() -> MarketScenario {
         recipes: builtin_recipes(),
         events: Vec::new(),
         money: MarketMoneyConfig::Designated(DesignatedMoney { good: GOLD }),
+    }
+}
+
+fn menger_salt_money() -> MarketScenario {
+    MarketScenario {
+        name: scenario_info(ScenarioName::MengerSaltMoney).name,
+        scenario: ScenarioName::MengerSaltMoney,
+        seed: 50,
+        periods: 12,
+        agents: vec![
+            v2_agent(
+                1,
+                v2_stock(3, 0, 0, 0, 0),
+                scale(&[
+                    (WantKind::Good(SALT), Horizon::Next, 3),
+                    (WantKind::Good(WOOD), Horizon::Next, 1),
+                ]),
+            ),
+            v2_agent(
+                2,
+                v2_stock(3, 0, 0, 0, 0),
+                scale(&[
+                    (WantKind::Good(SALT), Horizon::Next, 3),
+                    (WantKind::Good(CLOTH), Horizon::Next, 1),
+                ]),
+            ),
+            v2_agent(
+                3,
+                v2_stock(0, 3, 0, 0, 0),
+                scale(&[
+                    (WantKind::Good(SALT), Horizon::Next, 3),
+                    (WantKind::Good(FOOD), Horizon::Next, 1),
+                ]),
+            ),
+            v2_agent(
+                4,
+                v2_stock(0, 3, 0, 0, 0),
+                scale(&[
+                    (WantKind::Good(SALT), Horizon::Next, 3),
+                    (WantKind::Good(CLOTH), Horizon::Next, 1),
+                ]),
+            ),
+            v2_agent(
+                5,
+                v2_stock(0, 0, 0, 3, 0),
+                scale(&[
+                    (WantKind::Good(SALT), Horizon::Next, 3),
+                    (WantKind::Good(FOOD), Horizon::Next, 1),
+                ]),
+            ),
+            v2_agent(
+                6,
+                v2_stock(0, 0, 0, 0, 1),
+                scale(&[(WantKind::Good(WOOD), Horizon::Next, 1)]),
+            ),
+            v2_agent(
+                7,
+                v2_stock(0, 0, 8, 0, 0),
+                scale(&[
+                    (WantKind::Good(FOOD), Horizon::Next, 1),
+                    (WantKind::Good(WOOD), Horizon::Next, 1),
+                    (WantKind::Good(ORE), Horizon::Next, 1),
+                    (WantKind::Good(FOOD), Horizon::Next, 1),
+                    (WantKind::Good(WOOD), Horizon::Next, 1),
+                    (WantKind::Good(CLOTH), Horizon::Next, 1),
+                ]),
+            ),
+            v2_agent(
+                8,
+                v2_stock(0, 0, 8, 0, 0),
+                scale(&[
+                    (WantKind::Good(FOOD), Horizon::Next, 1),
+                    (WantKind::Good(WOOD), Horizon::Next, 1),
+                    (WantKind::Good(CLOTH), Horizon::Next, 1),
+                    (WantKind::Good(FOOD), Horizon::Next, 1),
+                    (WantKind::Good(WOOD), Horizon::Next, 1),
+                    (WantKind::Good(ORE), Horizon::Next, 1),
+                ]),
+            ),
+            v2_agent(
+                9,
+                v2_stock(2, 2, 0, 1, 0),
+                scale(&[(WantKind::Good(SALT), Horizon::Later(4), 6)]),
+            ),
+            v2_agent(
+                10,
+                v2_stock(0, 0, 0, 1, 3),
+                scale(&[
+                    (WantKind::Good(WOOD), Horizon::Next, 1),
+                    (WantKind::Good(SALT), Horizon::Later(4), 6),
+                ]),
+            ),
+        ],
+        recipes: Vec::new(),
+        events: Vec::new(),
+        money: MarketMoneyConfig::Emergent(MengerianConfig {
+            candidate_goods: vec![FOOD, WOOD, SALT, CLOTH, ORE],
+            min_total_acceptances: 12,
+            promotion_threshold_bps: 4_500,
+            lead_margin_bps: 1_500,
+            min_acceptor_agents: 3,
+            min_counterpart_goods: 2,
+            stability_ticks: 2,
+            indirect_min_acceptance_share_bps: 3_000,
+        }),
     }
 }
 
@@ -1259,6 +1386,27 @@ fn market_agent(
         scale,
         stock,
         gold,
+        labor_capacity: 0,
+        hunger_deficit: 0,
+        roles: vec![Role::Trader],
+        expect,
+    }
+}
+
+fn v2_agent(id: u32, stock: Stock, scale: Vec<Want>) -> Agent {
+    let belief_slots = [GOLD, FOOD, WOOD, NET, SALT, CLOTH, ORE]
+        .into_iter()
+        .map(|good| good.0)
+        .max()
+        .map(|max| usize::from(max) + 1)
+        .unwrap_or(0);
+    let expect = vec![PriceBelief::new(Gold(2), Gold(1)); belief_slots];
+
+    Agent {
+        id: AgentId(id),
+        scale,
+        stock,
+        gold: Gold::ZERO,
         labor_capacity: 0,
         hunger_deficit: 0,
         roles: vec![Role::Trader],

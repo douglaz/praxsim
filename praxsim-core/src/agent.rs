@@ -142,7 +142,15 @@ impl Agent {
         self.recompute_satisfaction_for_money(GOLD);
     }
 
+    pub fn recompute_satisfaction_without_money(&mut self) {
+        self.recompute_satisfaction_with_optional_money(None);
+    }
+
     pub fn recompute_satisfaction_for_money(&mut self, money_good: GoodId) {
+        self.recompute_satisfaction_with_optional_money(Some(money_good));
+    }
+
+    fn recompute_satisfaction_with_optional_money(&mut self, money_good: Option<GoodId>) {
         self.clear_satisfaction();
 
         let mut reserved = Vec::new();
@@ -151,7 +159,7 @@ impl Agent {
         let mut money_blocked = false;
         for want in &mut self.scale {
             if let WantKind::Good(good) = want.kind {
-                if good == money_good {
+                if Some(good) == money_good {
                     if money_blocked {
                         continue;
                     }
@@ -201,6 +209,38 @@ impl Agent {
             want.kind == WantKind::Good(good)
                 && !provisions.provided.get(index).copied().unwrap_or(false)
         })
+    }
+
+    pub(crate) fn near_unsatisfied_goods_without_money(&self) -> Vec<GoodId> {
+        let provisions = barter_provisioning(&self.scale, &self.stock);
+        let max_good_id = self
+            .scale
+            .iter()
+            .filter_map(|want| match want.kind {
+                WantKind::Good(good) => Some(usize::from(good.0)),
+                WantKind::Leisure => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let mut first_unprovided_goods = vec![false; max_good_id.saturating_add(1)];
+        let mut near_goods = Vec::new();
+        for (index, want) in self.scale.iter().enumerate() {
+            let WantKind::Good(good) = want.kind else {
+                continue;
+            };
+            if want.satisfied
+                || !matches!(want.horizon, Horizon::Now | Horizon::Next)
+                || provisions.provided.get(index).copied().unwrap_or(false)
+            {
+                continue;
+            }
+            let seen = &mut first_unprovided_goods[usize::from(good.0)];
+            if !*seen {
+                *seen = true;
+                near_goods.push(good);
+            }
+        }
+        near_goods
     }
 
     pub(crate) fn stock_reserved_for_near_wants_for_money(
@@ -489,12 +529,21 @@ impl Agent {
         self.consume_now_wants_with_provisions_for_money(GOLD)
     }
 
+    pub(crate) fn consume_now_wants_with_provisions_without_money(
+        &mut self,
+    ) -> (Consumption, TickProvisions) {
+        let (consumption, allocations) = self.consume_now_wants_with_allocations(None);
+        let provisions = self.provisions_after_consumption(&allocations);
+        self.recompute_satisfaction_with_provisions_without_money(&provisions);
+
+        (consumption, provisions)
+    }
+
     pub(crate) fn consume_now_wants_with_provisions_for_money(
         &mut self,
         money_good: GoodId,
     ) -> (Consumption, TickProvisions) {
-        let (consumption, allocations) =
-            self.consume_now_wants_with_allocations_for_money(money_good);
+        let (consumption, allocations) = self.consume_now_wants_with_allocations(Some(money_good));
         let provisions = self.provisions_after_consumption(&allocations);
         self.recompute_satisfaction_with_provisions_for_money(&provisions, money_good);
 
@@ -505,10 +554,28 @@ impl Agent {
         self.recompute_satisfaction_with_provisions_for_money(provisions, GOLD);
     }
 
+    pub(crate) fn recompute_satisfaction_with_provisions_without_money(
+        &mut self,
+        provisions: &TickProvisions,
+    ) {
+        self.recompute_satisfaction_with_provisions_with_optional_money(provisions, None);
+    }
+
     pub(crate) fn recompute_satisfaction_with_provisions_for_money(
         &mut self,
         provisions: &TickProvisions,
         money_good: GoodId,
+    ) {
+        self.recompute_satisfaction_with_provisions_with_optional_money(
+            provisions,
+            Some(money_good),
+        );
+    }
+
+    fn recompute_satisfaction_with_provisions_with_optional_money(
+        &mut self,
+        provisions: &TickProvisions,
+        money_good: Option<GoodId>,
     ) {
         self.clear_satisfaction();
 
@@ -524,7 +591,7 @@ impl Agent {
         for (index, want) in self.scale.iter_mut().enumerate() {
             if provisions.provided.get(index).copied().unwrap_or(false) {
                 if let WantKind::Good(good) = want.kind {
-                    if good == money_good {
+                    if Some(good) == money_good {
                         if self.gold.saturating_sub(reserved_money).0 >= u64::from(want.qty) {
                             reserved_money =
                                 reserved_money.saturating_add(Gold(u64::from(want.qty)));
@@ -537,7 +604,7 @@ impl Agent {
             }
 
             if let WantKind::Good(good) = want.kind {
-                if good == money_good {
+                if Some(good) == money_good {
                     if money_blocked {
                         continue;
                     }
@@ -581,9 +648,9 @@ impl Agent {
         }
     }
 
-    fn consume_now_wants_with_allocations_for_money(
+    fn consume_now_wants_with_allocations(
         &mut self,
-        money_good: GoodId,
+        money_good: Option<GoodId>,
     ) -> (Consumption, Vec<u32>) {
         let mut consumption = Consumption::default();
         let mut allocations = vec![0; self.scale.len()];
@@ -592,14 +659,14 @@ impl Agent {
         for (index, want) in self.scale.iter_mut().enumerate() {
             if want.satisfied {
                 if let WantKind::Good(good) = want.kind {
-                    if good != money_good && matches!(want.horizon, Horizon::Next) {
+                    if Some(good) != money_good && matches!(want.horizon, Horizon::Next) {
                         reserve(&mut reserved, good, want.qty);
                     }
                 }
                 continue;
             }
             if let WantKind::Good(good) = want.kind {
-                if good == money_good {
+                if Some(good) == money_good {
                     continue;
                 }
                 if matches!(want.horizon, Horizon::Next) {
@@ -1386,6 +1453,44 @@ mod tests {
             agent.reservation_ask(FOOD, 1),
             agent.reservation_ask_for_money(FOOD, 1, GOLD)
         );
+    }
+
+    #[test]
+    fn near_unsatisfied_goods_skip_later_before_deduping() {
+        let agent = market_agent(
+            Gold::ZERO,
+            Stock::new(6),
+            vec![
+                good_want(SALT, Horizon::Later(1)),
+                good_want(SALT, Horizon::Now),
+                good_want(CLOTH, Horizon::Next),
+                good_want(SALT, Horizon::Next),
+            ],
+        );
+
+        assert_eq!(
+            agent.near_unsatisfied_goods_without_money(),
+            vec![SALT, CLOTH]
+        );
+    }
+
+    #[test]
+    fn near_unsatisfied_goods_ignore_already_satisfied_current_wants() {
+        let agent = market_agent(
+            Gold::ZERO,
+            Stock::new(6),
+            vec![
+                Want {
+                    kind: WantKind::Good(SALT),
+                    horizon: Horizon::Now,
+                    qty: 1,
+                    satisfied: true,
+                },
+                good_want(CLOTH, Horizon::Next),
+            ],
+        );
+
+        assert_eq!(agent.near_unsatisfied_goods_without_money(), vec![CLOTH]);
     }
 
     #[test]

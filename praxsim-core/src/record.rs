@@ -6,6 +6,31 @@ use crate::ledger::BankId;
 use crate::money::Regime;
 use crate::money::ReserveRatioBps;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum V2Phase {
+    #[default]
+    Barter,
+    Money,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct V2Record {
+    pub tick: u64,
+    pub phase: V2Phase,
+    pub money_good: Option<GoodId>,
+    pub promoted_this_tick: bool,
+    pub barter_trades: u32,
+    pub spot_trades: u32,
+    pub candidate_good: Option<GoodId>,
+    pub candidate_share_bps: Option<u16>,
+    pub runner_up_share_bps: Option<u16>,
+    pub total_money_units: Gold,
+    pub bid_count: u32,
+    pub ask_count: u32,
+    /// Expired barter offers during `Barter`, expired spot orders during `Money`.
+    pub expired_orders: u32,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Record {
     pub tick: u64,

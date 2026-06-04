@@ -39,7 +39,12 @@ mod tests {
         let decision_patterns = m4_decision_patterns();
 
         for (module, source) in m4_decision_sources() {
-            assert_no_m4_patterns(module, source, decision_patterns.as_slice());
+            assert_no_patterns(
+                module,
+                source,
+                decision_patterns.as_slice(),
+                "M4 measurement pattern",
+            );
         }
 
         let society_source = include_str!("society.rs");
@@ -48,6 +53,38 @@ mod tests {
                 !society_source.contains(&pattern),
                 "society.rs may capture observations, but must not branch on M4 output pattern {pattern}"
             );
+        }
+    }
+
+    #[test]
+    fn m5_source_gate_keeps_v2_out_of_banking_modules() {
+        let v2_import_patterns = [
+            concat!("crate", "::", "barter").to_string(),
+            concat!("barter", "::").to_string(),
+            concat!("crate", "::", "menger").to_string(),
+            concat!("menger", "::").to_string(),
+        ];
+        for (module, source) in m5_banking_sources() {
+            assert_no_patterns(
+                module,
+                source,
+                &v2_import_patterns,
+                "M5 barter or saleability import",
+            );
+        }
+
+        let saleability_patterns = [
+            concat!("Saleability", "Tracker").to_string(),
+            concat!("Saleability", "Snapshot").to_string(),
+            concat!("Mengerian", "Emergence").to_string(),
+            concat!("Mengerian", "Config").to_string(),
+        ];
+        for (module, source) in [
+            ("bank.rs", include_str!("bank.rs")),
+            ("issuer.rs", include_str!("issuer.rs")),
+            ("ledger.rs", include_str!("ledger.rs")),
+        ] {
+            assert_no_patterns(module, source, &saleability_patterns, "M5 saleability type");
         }
     }
 
@@ -89,11 +126,21 @@ mod tests {
         ]
     }
 
-    fn assert_no_m4_patterns(module: &str, source: &str, patterns: &[String]) {
+    fn m5_banking_sources() -> [(&'static str, &'static str); 5] {
+        [
+            ("bank.rs", include_str!("bank.rs")),
+            ("issuer.rs", include_str!("issuer.rs")),
+            ("ledger.rs", include_str!("ledger.rs")),
+            ("timemarket.rs", include_str!("timemarket.rs")),
+            ("shadow.rs", include_str!("shadow.rs")),
+        ]
+    }
+
+    fn assert_no_patterns(module: &str, source: &str, patterns: &[String], label: &str) {
         for pattern in patterns {
             assert!(
                 !source.contains(pattern.as_str()),
-                "{module} must not contain M4 measurement pattern {pattern}"
+                "{module} must not contain {label} {pattern}"
             );
         }
     }

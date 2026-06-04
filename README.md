@@ -30,6 +30,31 @@ directory's `plan.md`; this repository is the executable kernel.
 - M4 adds a read-only quantitative instrument for M3: distribution, price, labor,
   money-audit, bank-audit, and parameter-sweep reports. These measurements never
   feed back into agent decisions.
+- M5 adds a barter-to-commodity-money V2 milestone: agents start with no
+  designated money, trade goods for goods, derive saleability only from realized
+  barter acceptance, promote SALT to commodity money, and then trade other goods
+  against the emerged salt money. This is not a banking or fiat milestone; SALT
+  is the proving commodity because physical gold is still represented by the
+  existing money-balance field.
+
+## V2 scenario
+
+| Scenario | Description | Example |
+| --- | --- | --- |
+| `menger-salt-money` | Barter society where salt becomes commodity money through realized saleability. | `cargo run -p praxsim -- run menger-salt-money -f table` |
+
+V2 reports include the barter phase, the promotion tick, the emerged money good,
+post-promotion spot trades, live quote counts, and the conserved money-unit total.
+The V2 tapes expose realized barter swaps, saleability snapshots, and post-money
+spot trades:
+
+```bash
+cargo run -p praxsim -- run menger-salt-money -f table
+cargo run -p praxsim -- run menger-salt-money -f csv
+cargo run -p praxsim -- run menger-salt-money --barter-tape
+cargo run -p praxsim -- run menger-salt-money --saleability-tape
+cargo run -p praxsim -- run menger-salt-money --spot-tape
+```
 
 ## M3 scenarios
 
@@ -70,6 +95,11 @@ cargo run -p praxsim -- run fiat-credit-expansion -f table
 cargo run -p praxsim -- run fiat-credit-expansion --money-tape
 cargo run -p praxsim -- run fiat-fiscal-cantillon -f table
 cargo run -p praxsim -- run cantillon-isolation -f table
+cargo run -p praxsim -- run menger-salt-money -f table
+cargo run -p praxsim -- run menger-salt-money -f csv
+cargo run -p praxsim -- run menger-salt-money --barter-tape
+cargo run -p praxsim -- run menger-salt-money --saleability-tape
+cargo run -p praxsim -- run menger-salt-money --spot-tape
 cargo run -p praxsim -- metrics fiat-credit-expansion -f table
 cargo run -p praxsim -- metrics fiat-fiscal-cantillon -f csv
 cargo run -p praxsim -- sweep fiat-credit-expansion --vary issuer-credit-per-tick=0,1,2,3 -f csv

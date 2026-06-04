@@ -38,6 +38,14 @@ pub struct SaleabilityTracker {
     total_acceptances: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SaleabilityLeader {
+    pub good: GoodId,
+    pub share_bps: u16,
+    pub runner_up_share_bps: u16,
+    pub tied_best: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CandidateStats {
     good: GoodId,
@@ -46,13 +54,20 @@ struct CandidateStats {
     counterpart_goods: Vec<GoodId>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct StableWinnerEvaluation {
+    stable_winner: Option<GoodId>,
+    stable_winner_ticks: u32,
+    promotion_candidate: Option<GoodId>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MengerianEmergence {
     config: MengerianConfig,
     tracker: SaleabilityTracker,
     promoted_good: Option<GoodId>,
     stable_winner: Option<GoodId>,
-    stable_winner_ticks: u8,
+    stable_winner_ticks: u32,
     promoted_at_tick: Option<u64>,
 }
 
@@ -111,34 +126,34 @@ impl SaleabilityTracker {
     }
 
     pub fn winner(&self, config: &MengerianConfig) -> Option<GoodId> {
-        let (best_good, best_share, runner_up_share, tied_best) = self.leader_shares()?;
-        if tied_best || best_share <= runner_up_share {
+        let leader = self.leader_shares()?;
+        if leader.tied_best || leader.share_bps <= leader.runner_up_share_bps {
             return None;
         }
-        if best_share.saturating_sub(runner_up_share) < config.lead_margin_bps {
+        if leader.share_bps.saturating_sub(leader.runner_up_share_bps) < config.lead_margin_bps {
             return None;
         }
-        let stats = self.stats(best_good)?;
-        if self.base_eligible(stats, best_share, config) {
-            Some(best_good)
+        let stats = self.stats(leader.good)?;
+        if self.base_eligible(stats, leader.share_bps, config) {
+            Some(leader.good)
         } else {
             None
         }
     }
 
     pub fn provisional_leader(&self, config: &MengerianConfig) -> Option<GoodId> {
-        let (best_good, best_share, runner_up_share, tied_best) = self.leader_shares()?;
-        if tied_best || best_share <= runner_up_share {
+        let leader = self.leader_shares()?;
+        if leader.tied_best || leader.share_bps <= leader.runner_up_share_bps {
             return None;
         }
-        let stats = self.stats(best_good)?;
-        if best_share < config.indirect_min_acceptance_share_bps
+        let stats = self.stats(leader.good)?;
+        if leader.share_bps < config.indirect_min_acceptance_share_bps
             || len_to_u16(stats.acceptor_agents.len()) < config.min_acceptor_agents
             || len_to_u16(stats.counterpart_goods.len()) < config.min_counterpart_goods
         {
             return None;
         }
-        Some(best_good)
+        Some(leader.good)
     }
 
     fn observe_acceptance(&mut self, accepted: GoodId, acceptor: AgentId, counterpart: GoodId) {
@@ -174,7 +189,7 @@ impl SaleabilityTracker {
             && len_to_u16(stats.counterpart_goods.len()) >= config.min_counterpart_goods
     }
 
-    fn leader_shares(&self) -> Option<(GoodId, u16, u16, bool)> {
+    pub fn leader_shares(&self) -> Option<SaleabilityLeader> {
         let mut best: Option<(GoodId, u16)> = None;
         let mut runner_up_share = 0u16;
         let mut tied_best = false;
@@ -200,7 +215,12 @@ impl SaleabilityTracker {
             }
         }
 
-        best.map(|(good, share)| (good, share, runner_up_share, tied_best))
+        best.map(|(good, share)| SaleabilityLeader {
+            good,
+            share_bps: share,
+            runner_up_share_bps: runner_up_share,
+            tied_best,
+        })
     }
 }
 
@@ -231,6 +251,10 @@ impl MengerianEmergence {
         &self.tracker
     }
 
+    pub fn leader_shares(&self) -> Option<SaleabilityLeader> {
+        self.tracker.leader_shares()
+    }
+
     pub fn current_money_good(&self) -> Option<GoodId> {
         self.promoted_good
     }
@@ -247,27 +271,63 @@ impl MengerianEmergence {
         self.tracker.provisional_leader(&self.config)
     }
 
+    pub fn promotion_candidate_after_tick(&self) -> Option<GoodId> {
+        if self.promoted_good.is_some() {
+            return None;
+        }
+        self.evaluate_winner_after_tick().promotion_candidate
+    }
+
     pub fn end_tick(&mut self, tick: u64) -> Option<GoodId> {
         if self.promoted_good.is_some() {
             return None;
         }
-        let winner = self.tracker.winner(&self.config);
-        if winner != self.stable_winner {
-            self.stable_winner = winner;
-            self.stable_winner_ticks = if winner.is_some() { 1 } else { 0 };
-        } else if winner.is_some() {
-            self.stable_winner_ticks = self.stable_winner_ticks.saturating_add(1);
-        }
+        let evaluation = self.evaluate_winner_after_tick();
+        self.apply_winner_evaluation(evaluation);
 
-        let required_ticks = self.config.stability_ticks.max(1);
-        if let Some(good) = winner {
-            if self.stable_winner_ticks >= required_ticks {
-                self.promoted_good = Some(good);
-                self.promoted_at_tick = Some(tick);
-                return Some(good);
-            }
+        if let Some(good) = evaluation.promotion_candidate {
+            self.promoted_good = Some(good);
+            self.promoted_at_tick = Some(tick);
+            return Some(good);
         }
         None
+    }
+
+    pub fn end_tick_without_promotion(&mut self) -> Option<GoodId> {
+        if self.promoted_good.is_some() {
+            return None;
+        }
+        let evaluation = self.evaluate_winner_after_tick();
+        self.apply_winner_evaluation(evaluation);
+        evaluation.promotion_candidate
+    }
+
+    fn evaluate_winner_after_tick(&self) -> StableWinnerEvaluation {
+        let stable_winner = self.tracker.winner(&self.config);
+        let stable_winner_ticks = if stable_winner != self.stable_winner {
+            if stable_winner.is_some() {
+                1
+            } else {
+                0
+            }
+        } else if stable_winner.is_some() {
+            self.stable_winner_ticks.saturating_add(1)
+        } else {
+            0
+        };
+
+        let required_ticks = self.config.stability_ticks.max(1);
+        let promotion_candidate = stable_winner.filter(|_| stable_winner_ticks >= required_ticks);
+        StableWinnerEvaluation {
+            stable_winner,
+            stable_winner_ticks,
+            promotion_candidate,
+        }
+    }
+
+    fn apply_winner_evaluation(&mut self, evaluation: StableWinnerEvaluation) {
+        self.stable_winner = evaluation.stable_winner;
+        self.stable_winner_ticks = evaluation.stable_winner_ticks;
     }
 }
 
@@ -383,6 +443,28 @@ mod tests {
         assert_eq!(emergence.end_tick(2), Some(SALT));
         assert_eq!(emergence.current_money_good(), Some(SALT));
         assert_eq!(emergence.promoted_at_tick(), Some(2));
+    }
+
+    #[test]
+    fn saleability_failed_promotion_tick_advances_stability_without_promoting() {
+        let mut emergence = MengerianEmergence::new(MengerianConfig {
+            candidate_goods: vec![SALT, FOOD],
+            min_total_acceptances: 2,
+            promotion_threshold_bps: 1_000,
+            lead_margin_bps: 1,
+            min_acceptor_agents: 1,
+            min_counterpart_goods: 1,
+            stability_ticks: 2,
+            indirect_min_acceptance_share_bps: 1_000,
+        });
+
+        emergence.observe_trade(&trade(1, 2, ORE, SALT));
+
+        assert_eq!(emergence.end_tick(1), None);
+        assert_eq!(emergence.end_tick_without_promotion(), Some(SALT));
+        assert_eq!(emergence.current_money_good(), None);
+        assert_eq!(emergence.end_tick(3), Some(SALT));
+        assert_eq!(emergence.promoted_at_tick(), Some(3));
     }
 
     #[test]
