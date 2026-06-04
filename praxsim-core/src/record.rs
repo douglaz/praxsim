@@ -2,7 +2,9 @@
 
 use crate::agent::{AgentId, Role};
 use crate::good::{Gold, GoodId};
+use crate::ledger::BankId;
 use crate::money::Regime;
+use crate::money::ReserveRatioBps;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Record {
@@ -206,4 +208,29 @@ pub struct M4Record {
     pub labor_used: u32,
     pub idle_labor_units: u32,
     pub idle_labor_bps: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MoneyAuditRecord {
+    pub tick: u64,
+    pub agent: AgentId,
+    pub public_specie: Gold,
+    pub public_fiat: Gold,
+    pub demand_claims: Gold,
+    pub spendable_money: Gold,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BankAuditRecord {
+    pub tick: u64,
+    pub bank: BankId,
+    pub reserves: Gold,
+    pub demand_deposits: Gold,
+    pub time_deposits: Gold,
+    pub loans_outstanding: Gold,
+    pub fiduciary_issued: Gold,
+    pub reserve_ratio_bps: ReserveRatioBps,
+    pub convertible: bool,
+    pub policy_enabled: bool,
+    pub policy_max_new_fiduciary_per_tick: Gold,
 }

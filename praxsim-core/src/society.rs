@@ -28,7 +28,9 @@ use crate::metrics::{
 use crate::money::{DesignatedMoney, MoneyRegime, Regime};
 use crate::project::{Recipe, RecipeId, Tick};
 use crate::purpose::{CreditLender, CreditSource, DebtPurpose, LoanPurpose, ProjectPlanId};
-use crate::record::{M2Record, M3Record, MarketRecord, MetricObservation};
+use crate::record::{
+    BankAuditRecord, M2Record, M3Record, MarketRecord, MetricObservation, MoneyAuditRecord,
+};
 use crate::rng::Rng;
 use crate::scenario::{Event, EventKind, MarketScenario, ScenarioKind, ScenarioName};
 use crate::shadow::ShadowSeries;
@@ -108,7 +110,11 @@ pub struct Society {
     pub m3_records: Vec<M3Record>,
     m3_shadow_attached: bool,
     pub metric_observations: Vec<MetricObservation>,
+    pub money_audit: Vec<MoneyAuditRecord>,
+    pub bank_audit: Vec<BankAuditRecord>,
     metric_observation_accumulator: Option<MetricObservationAccumulator>,
+    money_audit_enabled: bool,
+    bank_audit_enabled: bool,
     metric_consumed_goods: Vec<(AgentId, GoodId, u32)>,
     pub trades: Vec<Trade>,
     realized_prices: BTreeMap<GoodId, Gold>,
@@ -197,7 +203,11 @@ impl Society {
             m3_records: Vec::new(),
             m3_shadow_attached: false,
             metric_observations: Vec::new(),
+            money_audit: Vec::new(),
+            bank_audit: Vec::new(),
             metric_observation_accumulator: None,
+            money_audit_enabled: false,
+            bank_audit_enabled: false,
             metric_consumed_goods: Vec::new(),
             trades: Vec::new(),
             realized_prices: BTreeMap::new(),
@@ -258,6 +268,16 @@ impl Society {
         self.metric_observations.clear();
         self.metric_consumed_goods.clear();
         self.metric_observation_accumulator = Some(MetricObservationAccumulator::default());
+    }
+
+    pub fn enable_money_audit(&mut self) {
+        self.money_audit.clear();
+        self.money_audit_enabled = true;
+    }
+
+    pub fn enable_bank_audit(&mut self) {
+        self.bank_audit.clear();
+        self.bank_audit_enabled = true;
     }
 
     pub fn attach_shadow(&mut self, shadow: &ShadowSeries) {
@@ -520,6 +540,8 @@ impl Society {
             rate_gap_bps,
         );
         self.capture_metric_observation(&tick_trades);
+        self.capture_money_audit();
+        self.capture_bank_audit();
         m2
     }
 
@@ -1890,6 +1912,73 @@ impl Society {
         });
         self.metric_observations.push(observation);
         self.metric_consumed_goods.clear();
+    }
+
+    fn capture_money_audit(&mut self) {
+        if !self.money_audit_enabled {
+            return;
+        }
+        let Some(money_system) = &self.money_system else {
+            return;
+        };
+        let mut rows = self
+            .agents
+            .iter()
+            .map(|agent| {
+                let balance = money_system.balance_snapshot(agent.id);
+                let public_specie = balance
+                    .as_ref()
+                    .map(|balance| balance.public_specie)
+                    .unwrap_or(Gold::ZERO);
+                let public_fiat = balance
+                    .as_ref()
+                    .map(|balance| balance.public_fiat)
+                    .unwrap_or(Gold::ZERO);
+                let demand_claims = balance
+                    .as_ref()
+                    .map(|balance| balance.demand_claims_total())
+                    .unwrap_or(Gold::ZERO);
+                let spendable_money = balance
+                    .as_ref()
+                    .map(|balance| balance.spendable_total())
+                    .unwrap_or(Gold::ZERO);
+                MoneyAuditRecord {
+                    tick: self.tick.0,
+                    agent: agent.id,
+                    public_specie,
+                    public_fiat,
+                    demand_claims,
+                    spendable_money,
+                }
+            })
+            .collect::<Vec<_>>();
+        rows.sort_by_key(|row| row.agent);
+        self.money_audit.extend(rows);
+    }
+
+    fn capture_bank_audit(&mut self) {
+        if !self.bank_audit_enabled {
+            return;
+        }
+        let mut rows = self
+            .banks
+            .iter()
+            .map(|bank| BankAuditRecord {
+                tick: self.tick.0,
+                bank: bank.id,
+                reserves: bank.reserves,
+                demand_deposits: bank.demand_deposits,
+                time_deposits: bank.time_deposits,
+                loans_outstanding: bank.loans_outstanding,
+                fiduciary_issued: bank.fiduciary_issued,
+                reserve_ratio_bps: bank.reserve_ratio_bps,
+                convertible: bank.convertible,
+                policy_enabled: bank.policy.enabled,
+                policy_max_new_fiduciary_per_tick: bank.policy.max_new_fiduciary_per_tick,
+            })
+            .collect::<Vec<_>>();
+        rows.sort_by_key(|row| row.bank);
+        self.bank_audit.extend(rows);
     }
 
     fn record_metric_consumption(&mut self, agent_index: usize, provisions: &TickProvisions) {
@@ -4074,6 +4163,31 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(!bank_trades.is_empty());
         assert!(bank_trades.iter().all(|trade| trade.present == Gold(1)));
+    }
+
+    #[test]
+    fn m3_audit_tapes_are_opt_in() {
+        let mut baseline = builtin_market_scenario(ScenarioName::FractionalReserve);
+        baseline.periods = 1;
+        let baseline = run_m3_with_shadow_without_metrics(baseline);
+        assert!(baseline.money_audit.is_empty());
+        assert!(baseline.bank_audit.is_empty());
+
+        let mut money_scenario = builtin_market_scenario(ScenarioName::FractionalReserve);
+        money_scenario.periods = 1;
+        let mut money_society = Society::from_scenario(money_scenario);
+        money_society.enable_money_audit();
+        money_society.run(1);
+        assert_eq!(money_society.money_audit.len(), money_society.agents.len());
+        assert!(money_society.bank_audit.is_empty());
+
+        let mut bank_scenario = builtin_market_scenario(ScenarioName::FractionalReserve);
+        bank_scenario.periods = 1;
+        let mut bank_society = Society::from_scenario(bank_scenario);
+        bank_society.enable_bank_audit();
+        bank_society.run(1);
+        assert!(bank_society.money_audit.is_empty());
+        assert_eq!(bank_society.bank_audit.len(), bank_society.banks.len());
     }
 
     #[test]

@@ -4,14 +4,15 @@ use std::process;
 
 use praxsim_core::metrics::build_m4_records;
 use praxsim_core::report::{
-    render, render_labor_tape, render_loan_tape, render_m2, render_m3, render_m4, render_market,
-    render_tape, OutputFormat,
+    render, render_bank_tape, render_labor_tape, render_loan_tape, render_m2, render_m3, render_m4,
+    render_market, render_money_tape, render_sweep, render_tape, OutputFormat,
 };
 use praxsim_core::scenario::{
     builtin_market_scenario, builtin_scenario, scenario_infos, ScenarioKind, ScenarioName,
 };
 use praxsim_core::sim::World;
 use praxsim_core::society::{run_m3_with_shadow, run_m3_with_shadow_without_metrics, Society};
+use praxsim_core::sweep::{run_sweep as run_core_sweep, SweepAxis, SweepKey};
 
 fn main() {
     if let Err(message) = run_cli(env::args().skip(1).collect()) {
@@ -43,6 +44,7 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
         }
         "run" => run_scenario(&args[1..]),
         "metrics" => run_metrics(&args[1..]),
+        "sweep" => run_sweep(&args[1..]),
         other => Err(format!("unknown command '{other}'")),
     }
 }
@@ -120,6 +122,88 @@ fn run_metrics(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn run_sweep(args: &[String]) -> Result<(), String> {
+    let Some(name) = args.first() else {
+        return Err("missing scenario".to_string());
+    };
+    let scenario_name =
+        ScenarioName::parse(name).ok_or_else(|| format!("unknown scenario '{name}'"))?;
+    if scenario_name.kind() != ScenarioKind::MarketM3 {
+        return Err("sweep is available for M3 scenarios in M4".to_string());
+    }
+
+    let mut axes = Vec::new();
+    let mut format = OutputFormat::Table;
+    let mut output_file = None;
+    let mut periods = None;
+    let mut seed = None;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--vary" => {
+                let value = take_value(args, i, "--vary", false)?;
+                axes.push(parse_sweep_axis(value)?);
+                i += 2;
+            }
+            "-p" => {
+                let value = take_value(args, i, "-p", false)?;
+                periods = Some(
+                    value
+                        .parse::<u64>()
+                        .map_err(|_| "invalid period count".to_string())?,
+                );
+                i += 2;
+            }
+            "-s" => {
+                let value = take_value(args, i, "-s", false)?;
+                seed = Some(
+                    value
+                        .parse::<u64>()
+                        .map_err(|_| "invalid seed".to_string())?,
+                );
+                i += 2;
+            }
+            "-f" => {
+                let value = take_value(args, i, "-f", false)?;
+                format = match value.as_str() {
+                    "table" => OutputFormat::Table,
+                    "csv" => OutputFormat::Csv,
+                    _ => return Err("invalid format".to_string()),
+                };
+                i += 2;
+            }
+            "-o" => {
+                output_file = Some(take_value(args, i, "-o", true)?.clone());
+                i += 2;
+            }
+            flag => return Err(format!("unknown flag '{flag}'")),
+        }
+    }
+
+    if axes.is_empty() {
+        return Err("missing --vary".to_string());
+    }
+
+    let mut scenario = builtin_market_scenario(scenario_name);
+    if let Some(periods) = periods {
+        scenario.periods = periods;
+    }
+    if let Some(seed) = seed {
+        scenario.seed = seed;
+    }
+    let records = run_core_sweep(scenario, &axes)?;
+    let rendered = render_sweep(&records, format);
+
+    if let Some(path) = output_file {
+        fs::write(path, rendered).map_err(|err| err.to_string())?;
+    } else {
+        print!("{rendered}");
+    }
+
+    Ok(())
+}
+
 fn run_scenario(args: &[String]) -> Result<(), String> {
     let Some(name) = args.first() else {
         return Err("missing scenario".to_string());
@@ -132,6 +216,8 @@ fn run_scenario(args: &[String]) -> Result<(), String> {
     let mut loan_tape = false;
     let mut labor_tape = false;
     let mut spot_tape = false;
+    let mut money_tape = false;
+    let mut bank_tape = false;
     let mut periods = None;
     let mut seed = None;
 
@@ -185,15 +271,28 @@ fn run_scenario(args: &[String]) -> Result<(), String> {
                 spot_tape = true;
                 i += 1;
             }
+            "--money-tape" => {
+                money_tape = true;
+                i += 1;
+            }
+            "--bank-tape" => {
+                bank_tape = true;
+                i += 1;
+            }
             flag => return Err(format!("unknown flag '{flag}'")),
         }
     }
-    let m2_tape_flags = [loan_tape, labor_tape, spot_tape]
-        .into_iter()
-        .filter(|enabled| *enabled)
-        .count();
-    if m2_tape_flags > 1 {
-        return Err("M2 tape flags are mutually exclusive".to_string());
+    let all_tape_flags = [
+        tape, loan_tape, labor_tape, spot_tape, money_tape, bank_tape,
+    ]
+    .into_iter()
+    .filter(|enabled| *enabled)
+    .count();
+    if all_tape_flags > 1 {
+        return Err("only one tape may be selected".to_string());
+    }
+    if (money_tape || bank_tape) && scenario_name.kind() != ScenarioKind::MarketM3 {
+        return Err("M3 audit tapes are only available for M3 scenarios".to_string());
     }
 
     let rendered = match scenario_name.kind() {
@@ -271,14 +370,32 @@ fn run_scenario(args: &[String]) -> Result<(), String> {
             if let Some(seed) = seed {
                 scenario.seed = seed;
             }
-            let society = run_m3_with_shadow_without_metrics(scenario);
-            if loan_tape {
+            if money_tape || bank_tape {
+                let periods = scenario.periods;
+                let mut society = Society::from_scenario(scenario);
+                if money_tape {
+                    society.enable_money_audit();
+                }
+                if bank_tape {
+                    society.enable_bank_audit();
+                }
+                society.run(periods);
+                if money_tape {
+                    render_money_tape(&society.money_audit)
+                } else {
+                    render_bank_tape(&society.bank_audit)
+                }
+            } else if loan_tape {
+                let society = run_m3_with_shadow_without_metrics(scenario);
                 render_loan_tape(&society.loan_trades)
             } else if labor_tape {
+                let society = run_m3_with_shadow_without_metrics(scenario);
                 render_labor_tape(&society.labor_trades)
             } else if spot_tape {
+                let society = run_m3_with_shadow_without_metrics(scenario);
                 render_tape(&society.trades)
             } else {
+                let society = run_m3_with_shadow_without_metrics(scenario);
                 render_m3(&society.m3_records, format)
             }
         }
@@ -308,13 +425,40 @@ fn take_value<'a>(
     Ok(value)
 }
 
+fn parse_sweep_axis(value: &str) -> Result<SweepAxis, String> {
+    let (key, raw_values) = value
+        .split_once('=')
+        .ok_or_else(|| "invalid --vary".to_string())?;
+    let key = SweepKey::parse(key).ok_or_else(|| format!("unknown sweep key '{key}'"))?;
+    if raw_values.is_empty() {
+        return Err("empty sweep value list".to_string());
+    }
+
+    let mut values = Vec::new();
+    for raw in raw_values.split(',') {
+        if raw.is_empty() {
+            return Err("empty sweep value list".to_string());
+        }
+        if raw.starts_with('-') {
+            return Err("sweep values must be unsigned integers".to_string());
+        }
+        values.push(
+            raw.parse::<u64>()
+                .map_err(|_| "invalid sweep value".to_string())?,
+        );
+    }
+    Ok(SweepAxis { key, values })
+}
+
 fn help_text() -> String {
     [
         "prax commands:",
         "  prax help",
         "  prax scenarios",
-        "  prax run <scenario> [-p PERIODS] [-s SEED] [-f table|csv] [--tape] [--loan-tape] [--labor-tape] [--spot-tape] [-o FILE]",
+        "  prax run <scenario> [-p PERIODS] [-s SEED] [-f table|csv] [--tape] [--loan-tape] [--labor-tape] [--spot-tape] [--money-tape] [--bank-tape] [-o FILE]",
         "  prax metrics <scenario> [-p PERIODS] [-s SEED] [-f table|csv] [-o FILE]",
+        "  prax sweep <scenario> --vary KEY=VALUES [--vary KEY=VALUES ...] [-p PERIODS] [-s SEED] [-f table|csv] [-o FILE]",
+        "  sweep keys: issuer-credit-per-tick, bank-credit-per-tick, reserve-ratio-bps, fiscal-print",
         "  note: built-ins do not draw random numbers; -s is accepted for seed plumbing.",
         "",
         "examples:",
@@ -323,7 +467,10 @@ fn help_text() -> String {
         "  prax run crusoe-abandon -f csv",
         "  prax run market-price-discovery --tape",
         "  prax run sound-money-100pct --loan-tape",
+        "  prax run fiat-credit-expansion --money-tape",
+        "  prax run fractional-reserve --bank-tape",
         "  prax metrics fiat-credit-expansion -f table",
+        "  prax sweep fiat-credit-expansion --vary issuer-credit-per-tick=0,1,2,3 -f csv",
         "",
     ]
     .join("\n")
@@ -342,7 +489,7 @@ fn scenarios_text() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{run_cli, take_value};
+    use super::{help_text, run_cli, take_value};
     use std::fs;
 
     fn args(values: &[&str]) -> Vec<String> {
@@ -459,8 +606,18 @@ mod tests {
                 "--loan-tape",
                 "--labor-tape",
             ])),
-            Err("M2 tape flags are mutually exclusive".to_string())
+            Err("only one tape may be selected".to_string())
         );
+    }
+
+    #[test]
+    fn help_lists_sweep_keys() {
+        let help = help_text();
+
+        assert!(help.contains("issuer-credit-per-tick"));
+        assert!(help.contains("bank-credit-per-tick"));
+        assert!(help.contains("reserve-ratio-bps"));
+        assert!(help.contains("fiscal-print"));
     }
 
     #[test]
@@ -497,5 +654,266 @@ mod tests {
             run_cli(args(&["metrics", "sound-money-100pct"])),
             Err("metrics is available for M3 scenarios in M4".to_string())
         );
+    }
+
+    #[test]
+    fn run_money_tape_outputs_agent_money_rows() {
+        let path = std::env::temp_dir().join(format!(
+            "praxsim-cli-{}-run-money-tape.csv",
+            std::process::id()
+        ));
+        let path_string = path.to_string_lossy().into_owned();
+
+        run_cli(args(&[
+            "run",
+            "fiat-credit-expansion",
+            "-p",
+            "1",
+            "--money-tape",
+            "-o",
+            &path_string,
+        ]))
+        .unwrap();
+
+        let output = fs::read_to_string(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        let mut lines = output.lines();
+        assert_eq!(
+            lines.next(),
+            Some("tick,agent,public_specie,public_fiat,demand_claims,spendable_money")
+        );
+        let row = lines.next().unwrap_or_default();
+        assert!(row.starts_with("0,"));
+        assert_eq!(row.split(',').count(), 6);
+    }
+
+    #[test]
+    fn run_bank_tape_outputs_bank_rows() {
+        let path = std::env::temp_dir().join(format!(
+            "praxsim-cli-{}-run-bank-tape.csv",
+            std::process::id()
+        ));
+        let path_string = path.to_string_lossy().into_owned();
+
+        run_cli(args(&[
+            "run",
+            "fractional-reserve",
+            "-p",
+            "1",
+            "--bank-tape",
+            "-o",
+            &path_string,
+        ]))
+        .unwrap();
+
+        let output = fs::read_to_string(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        let mut lines = output.lines();
+        assert_eq!(
+            lines.next(),
+            Some("tick,bank,reserves,demand_deposits,time_deposits,loans_outstanding,fiduciary_issued,reserve_ratio_bps,convertible,policy_enabled,policy_max_new_fiduciary_per_tick")
+        );
+        assert_eq!(lines.next(), Some("0,1,0,1,0,1,1,0,true,true,1"));
+    }
+
+    #[test]
+    fn m3_tape_flags_are_mutually_exclusive_with_money_and_bank_tapes() {
+        assert_eq!(
+            run_cli(args(&[
+                "run",
+                "fiat-credit-expansion",
+                "--money-tape",
+                "--bank-tape",
+            ])),
+            Err("only one tape may be selected".to_string())
+        );
+        assert_eq!(
+            run_cli(args(&[
+                "run",
+                "fiat-credit-expansion",
+                "--money-tape",
+                "--loan-tape",
+            ])),
+            Err("only one tape may be selected".to_string())
+        );
+    }
+
+    #[test]
+    fn sweep_rejects_unknown_key() {
+        assert_eq!(
+            run_cli(args(&[
+                "sweep",
+                "fiat-credit-expansion",
+                "--vary",
+                "unknown=1",
+            ])),
+            Err("unknown sweep key 'unknown'".to_string())
+        );
+    }
+
+    #[test]
+    fn sweep_rejects_empty_values() {
+        assert_eq!(
+            run_cli(args(&[
+                "sweep",
+                "fiat-credit-expansion",
+                "--vary",
+                "issuer-credit-per-tick=",
+            ])),
+            Err("empty sweep value list".to_string())
+        );
+    }
+
+    #[test]
+    fn sweep_rejects_key_without_matching_event() {
+        assert_eq!(
+            run_cli(args(&[
+                "sweep",
+                "fiat-credit-expansion",
+                "--vary",
+                "bank-credit-per-tick=1",
+            ])),
+            Err(
+                "sweep key 'bank-credit-per-tick' has no matching event in scenario 'fiat-credit-expansion'"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn sweep_rejects_duplicate_key() {
+        assert_eq!(
+            run_cli(args(&[
+                "sweep",
+                "fiat-credit-expansion",
+                "--vary",
+                "issuer-credit-per-tick=1",
+                "--vary",
+                "issuer-credit-per-tick=2",
+            ])),
+            Err("duplicate sweep key 'issuer-credit-per-tick'".to_string())
+        );
+    }
+
+    #[test]
+    fn sweep_rejects_disabled_issuer_credit_policy() {
+        assert_eq!(
+            run_cli(args(&[
+                "sweep",
+                "fiat-fiscal-cantillon",
+                "--vary",
+                "issuer-credit-per-tick=0,3",
+            ])),
+            Err(
+                "sweep key 'issuer-credit-per-tick' has no matching event in scenario 'fiat-fiscal-cantillon'"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn sweep_is_deterministic() {
+        let first = std::env::temp_dir().join(format!(
+            "praxsim-cli-{}-sweep-deterministic-1.csv",
+            std::process::id()
+        ));
+        let second = std::env::temp_dir().join(format!(
+            "praxsim-cli-{}-sweep-deterministic-2.csv",
+            std::process::id()
+        ));
+        let first_string = first.to_string_lossy().into_owned();
+        let second_string = second.to_string_lossy().into_owned();
+        let command = [
+            "sweep",
+            "fiat-credit-expansion",
+            "--vary",
+            "issuer-credit-per-tick=0,1,2,3",
+            "-f",
+            "csv",
+            "-o",
+        ];
+
+        let mut first_args = args(&command);
+        first_args.push(first_string);
+        run_cli(first_args).unwrap();
+
+        let mut second_args = args(&command);
+        second_args.push(second_string);
+        run_cli(second_args).unwrap();
+
+        let first_output = fs::read_to_string(&first).unwrap();
+        let second_output = fs::read_to_string(&second).unwrap();
+        let _ = fs::remove_file(&first);
+        let _ = fs::remove_file(&second);
+        assert_eq!(first_output, second_output);
+    }
+
+    #[test]
+    fn sweep_outputs_all_cartesian_rows() {
+        let path = std::env::temp_dir().join(format!(
+            "praxsim-cli-{}-sweep-cartesian.csv",
+            std::process::id()
+        ));
+        let path_string = path.to_string_lossy().into_owned();
+
+        run_cli(args(&[
+            "sweep",
+            "fractional-reserve",
+            "--vary",
+            "bank-credit-per-tick=0,1",
+            "--vary",
+            "reserve-ratio-bps=0,10000",
+            "-f",
+            "csv",
+            "-o",
+            &path_string,
+        ]))
+        .unwrap();
+
+        let output = fs::read_to_string(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        let lines = output.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 5);
+        assert!(lines[1].contains("bank-credit-per-tick=0;reserve-ratio-bps=0"));
+        assert!(lines[4].contains("bank-credit-per-tick=1;reserve-ratio-bps=10000"));
+    }
+
+    #[test]
+    fn sweep_issuer_credit_capacity_changes_fiat_credit_issued() {
+        let path = std::env::temp_dir().join(format!(
+            "praxsim-cli-{}-sweep-issuer-credit.csv",
+            std::process::id()
+        ));
+        let path_string = path.to_string_lossy().into_owned();
+
+        run_cli(args(&[
+            "sweep",
+            "fiat-credit-expansion",
+            "--vary",
+            "issuer-credit-per-tick=0,3",
+            "-f",
+            "csv",
+            "-o",
+            &path_string,
+        ]))
+        .unwrap();
+
+        let output = fs::read_to_string(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        let lines = output.lines().collect::<Vec<_>>();
+        let headers = lines[0].split(',').collect::<Vec<_>>();
+        let total_credit = headers
+            .iter()
+            .position(|header| *header == "total_fiat_credit_issued")
+            .unwrap();
+        let first = lines[1].split(',').collect::<Vec<_>>()[total_credit]
+            .parse::<u64>()
+            .unwrap();
+        let second = lines[2].split(',').collect::<Vec<_>>()[total_credit]
+            .parse::<u64>()
+            .unwrap();
+
+        assert_eq!(first, 0);
+        assert!(second > first);
     }
 }

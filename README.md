@@ -27,6 +27,9 @@ directory's `plan.md`; this repository is the executable kernel.
   banks and fiduciary media, an issuer and fiat base, named first-receiver
   Cantillon routing, a sound/fractional/suspended/fiat regime ladder, a
   credit-disabled shadow counterfactual, and ABCT boom/bust records.
+- M4 adds a read-only quantitative instrument for M3: distribution, price, labor,
+  money-audit, bank-audit, and parameter-sweep reports. These measurements never
+  feed back into agent decisions.
 
 ## M3 scenarios
 
@@ -61,8 +64,16 @@ cargo run -p praxsim -- run borrow-to-build -f table
 cargo run -p praxsim -- run borrow-to-build --loan-tape
 cargo run -p praxsim -- run commodity-credit-neutral -f table
 cargo run -p praxsim -- run fractional-reserve -f table
+cargo run -p praxsim -- run fractional-reserve --bank-tape
 cargo run -p praxsim -- run suspension-of-convertibility -f table
 cargo run -p praxsim -- run fiat-credit-expansion -f table
+cargo run -p praxsim -- run fiat-credit-expansion --money-tape
 cargo run -p praxsim -- run fiat-fiscal-cantillon -f table
 cargo run -p praxsim -- run cantillon-isolation -f table
+cargo run -p praxsim -- metrics fiat-credit-expansion -f table
+cargo run -p praxsim -- metrics fiat-fiscal-cantillon -f csv
+cargo run -p praxsim -- sweep fiat-credit-expansion --vary issuer-credit-per-tick=0,1,2,3 -f csv
 ```
+
+Sweep keys are `issuer-credit-per-tick`, `bank-credit-per-tick`,
+`reserve-ratio-bps`, and `fiscal-print`.

@@ -3,7 +3,10 @@
 use crate::factor::LaborTrade;
 use crate::good::{good_name, Gold};
 use crate::market::Trade;
-use crate::record::{M2Record, M3Record, M4Record, MarketRecord, Record};
+use crate::record::{
+    BankAuditRecord, M2Record, M3Record, M4Record, MarketRecord, MoneyAuditRecord, Record,
+};
+use crate::sweep::{SweepKey, SweepRecord};
 use crate::timemarket::LoanTrade;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +70,13 @@ pub fn render_m4(records: &[M4Record], format: OutputFormat) -> String {
     }
 }
 
+pub fn render_sweep(records: &[SweepRecord], format: OutputFormat) -> String {
+    match format {
+        OutputFormat::Table => render_sweep_table(records),
+        OutputFormat::Csv => render_sweep_csv(records),
+    }
+}
+
 pub fn render_tape(trades: &[Trade]) -> String {
     let mut out = String::new();
     out.push_str("tick,good,buyer,seller,price,qty\n");
@@ -122,6 +132,51 @@ pub fn render_labor_tape(trades: &[LaborTrade]) -> String {
         out.push_str(&format!(
             "{},{},{},{},{},{}\n",
             trade.tick, trade.employer.0, trade.worker.0, trade.wage.0, trade.qty, trade.project.0
+        ));
+    }
+    out
+}
+
+pub fn render_money_tape(records: &[MoneyAuditRecord]) -> String {
+    let mut sorted = records.to_vec();
+    sorted.sort_by_key(|record| (record.tick, record.agent));
+
+    let mut out = String::new();
+    out.push_str("tick,agent,public_specie,public_fiat,demand_claims,spendable_money\n");
+    for record in sorted {
+        out.push_str(&format!(
+            "{},{},{},{},{},{}\n",
+            record.tick,
+            record.agent.0,
+            record.public_specie.0,
+            record.public_fiat.0,
+            record.demand_claims.0,
+            record.spendable_money.0
+        ));
+    }
+    out
+}
+
+pub fn render_bank_tape(records: &[BankAuditRecord]) -> String {
+    let mut sorted = records.to_vec();
+    sorted.sort_by_key(|record| (record.tick, record.bank));
+
+    let mut out = String::new();
+    out.push_str("tick,bank,reserves,demand_deposits,time_deposits,loans_outstanding,fiduciary_issued,reserve_ratio_bps,convertible,policy_enabled,policy_max_new_fiduciary_per_tick\n");
+    for record in sorted {
+        out.push_str(&format!(
+            "{},{},{},{},{},{},{},{},{},{},{}\n",
+            record.tick,
+            record.bank.0,
+            record.reserves.0,
+            record.demand_deposits.0,
+            record.time_deposits.0,
+            record.loans_outstanding.0,
+            record.fiduciary_issued.0,
+            record.reserve_ratio_bps.0,
+            record.convertible,
+            record.policy_enabled,
+            record.policy_max_new_fiduciary_per_tick.0
         ));
     }
     out
@@ -573,6 +628,138 @@ fn render_m3_csv(records: &[M3Record]) -> String {
     out
 }
 
+const SWEEP_TABLE_COLUMNS: [(&str, usize); 14] = [
+    ("scenario", 22),
+    ("variables", 28),
+    ("tms", 4),
+    ("fiduc", 5),
+    ("fiat", 4),
+    ("bank_iss", 8),
+    ("fiat_cr", 7),
+    ("fiat_fisc", 9),
+    ("retired", 7),
+    ("max_gap", 7),
+    ("max_len", 7),
+    ("bust", 4),
+    ("gini", 5),
+    ("idle", 5),
+];
+
+fn render_sweep_table(records: &[SweepRecord]) -> String {
+    let mut out = String::new();
+    let header = SWEEP_TABLE_COLUMNS
+        .iter()
+        .map(|(label, _)| (*label).to_string())
+        .collect::<Vec<_>>();
+    let rows = records
+        .iter()
+        .map(sweep_table_record_values)
+        .collect::<Vec<_>>();
+    let widths = sweep_table_widths(&header, &rows);
+
+    push_sweep_table_row(&mut out, &header, &widths);
+    for row in &rows {
+        push_sweep_table_row(&mut out, row, &widths);
+    }
+    out
+}
+
+fn sweep_table_widths(header: &[String], rows: &[Vec<String>]) -> Vec<usize> {
+    SWEEP_TABLE_COLUMNS
+        .iter()
+        .enumerate()
+        .map(|(index, (label, min_width))| {
+            let row_width = rows
+                .iter()
+                .filter_map(|row| row.get(index))
+                .map(String::len)
+                .max()
+                .unwrap_or(0);
+            (*min_width)
+                .max(label.len())
+                .max(header.get(index).map(String::len).unwrap_or(0))
+                .max(row_width)
+        })
+        .collect()
+}
+
+fn push_sweep_table_row(out: &mut String, values: &[String], widths: &[usize]) {
+    for (index, (value, width)) in values.iter().zip(widths).enumerate() {
+        if index > 0 {
+            out.push(' ');
+        }
+        let width = *width;
+        out.push_str(&format!("{value:>width$}"));
+    }
+    out.push('\n');
+}
+
+fn sweep_table_record_values(record: &SweepRecord) -> Vec<String> {
+    vec![
+        record.scenario.to_string(),
+        sweep_variables(&record.variables),
+        record.final_tms.0.to_string(),
+        record.final_fiduciary.0.to_string(),
+        record.final_public_fiat.0.to_string(),
+        record.total_bank_credit_issued.0.to_string(),
+        record.total_fiat_credit_issued.0.to_string(),
+        record.total_fiat_fiscal_issued.0.to_string(),
+        record.total_credit_retired.0.to_string(),
+        i64_or_dash(record.max_shadow_rate_gap_bps),
+        record.max_structure_length_ticks_x100.to_string(),
+        record.total_bust_abandoned_projects.to_string(),
+        u32_or_dash(record.final_real_wealth_gini_bps),
+        u32_or_dash(record.max_idle_labor_bps),
+    ]
+}
+
+fn render_sweep_csv(records: &[SweepRecord]) -> String {
+    let mut out = String::new();
+    out.push_str("scenario,seed,periods,variables,final_tms,final_fiduciary,final_public_fiat,total_bank_credit_issued,total_fiat_credit_issued,total_fiat_fiscal_issued,total_credit_retired,max_shadow_rate_gap_bps,max_structure_length_ticks_x100,total_bust_abandoned_projects,final_abandoned_projects,final_debts_defaulted,final_project_debts_defaulted,final_capital_labor_consumed,final_capital_goods_consumed,final_real_wealth_gini_bps,final_early_late_real_wealth_gap,max_idle_labor_bps,max_sector_price_dispersion_bps\n");
+    for record in records {
+        out.push_str(&format!(
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+            record.scenario,
+            record.seed,
+            record.periods,
+            sweep_variables(&record.variables),
+            record.final_tms.0,
+            record.final_fiduciary.0,
+            record.final_public_fiat.0,
+            record.total_bank_credit_issued.0,
+            record.total_fiat_credit_issued.0,
+            record.total_fiat_fiscal_issued.0,
+            record.total_credit_retired.0,
+            csv_i64(record.max_shadow_rate_gap_bps),
+            record.max_structure_length_ticks_x100,
+            record.total_bust_abandoned_projects,
+            record.final_abandoned_projects,
+            record.final_debts_defaulted,
+            record.final_project_debts_defaulted,
+            record.final_capital_labor_consumed,
+            record.final_capital_goods_consumed,
+            csv_u32(record.final_real_wealth_gini_bps),
+            record.final_early_late_real_wealth_gap,
+            csv_u32(record.max_idle_labor_bps),
+            csv_u64(record.max_sector_price_dispersion_bps),
+        ));
+    }
+    out
+}
+
+fn sweep_variables(variables: &[(SweepKey, u64)]) -> String {
+    let mut out = String::new();
+    for (index, (key, value)) in variables.iter().enumerate() {
+        if index > 0 {
+            out.push(';');
+        }
+        out.push_str(key.as_str());
+        out.push('=');
+        out.push_str(&value.to_string());
+    }
+    out
+}
+
 const M4_TABLE_COLUMNS: [(&str, usize); 22] = [
     ("tick", 4),
     ("regime", 10),
@@ -871,8 +1058,10 @@ fn csv_early_late_gap(record: &M4Record) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{render, render_m4, OutputFormat};
+    use super::{render, render_m4, render_sweep, OutputFormat};
+    use crate::good::Gold;
     use crate::record::{M4Record, Record};
+    use crate::sweep::{SweepKey, SweepRecord};
 
     #[test]
     fn csv_render_includes_header_and_record() {
@@ -1010,6 +1199,48 @@ mod tests {
         assert!(
             output.contains("# sec_spot blank: fewer than two non-money spot-good sectors traded")
         );
+    }
+
+    #[test]
+    fn sweep_table_widens_variables_column_for_multi_axis_values() {
+        let output = render_sweep(
+            &[SweepRecord {
+                scenario: "fractional-reserve",
+                seed: 0,
+                periods: 0,
+                variables: vec![
+                    (SweepKey::BankCreditPerTick, 0),
+                    (SweepKey::ReserveRatioBps, 10_000),
+                ],
+                final_tms: Gold(42),
+                final_fiduciary: Gold::ZERO,
+                final_public_fiat: Gold::ZERO,
+                total_bank_credit_issued: Gold::ZERO,
+                total_fiat_credit_issued: Gold::ZERO,
+                total_fiat_fiscal_issued: Gold::ZERO,
+                total_credit_retired: Gold::ZERO,
+                max_shadow_rate_gap_bps: None,
+                max_structure_length_ticks_x100: 0,
+                total_bust_abandoned_projects: 0,
+                final_abandoned_projects: 0,
+                final_debts_defaulted: 0,
+                final_project_debts_defaulted: 0,
+                final_capital_labor_consumed: 0,
+                final_capital_goods_consumed: 0,
+                final_real_wealth_gini_bps: None,
+                final_early_late_real_wealth_gap: 0,
+                max_idle_labor_bps: None,
+                max_sector_price_dispersion_bps: None,
+            }],
+            OutputFormat::Table,
+        );
+        let mut lines = output.lines();
+        let header = lines.next().unwrap_or_default();
+        let row = lines.next().unwrap_or_default();
+        let variables = "bank-credit-per-tick=0;reserve-ratio-bps=10000";
+        let variables_end = row.find(variables).unwrap() + variables.len();
+
+        assert!(header.find("tms").unwrap() > variables_end);
     }
 
     #[test]

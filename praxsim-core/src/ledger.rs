@@ -30,10 +30,14 @@ impl Default for AgentMoneyBalance {
 }
 
 impl AgentMoneyBalance {
+    pub fn demand_claims_total(&self) -> Gold {
+        sum_claims(&self.demand_claims)
+    }
+
     pub fn spendable_total(&self) -> Gold {
         self.public_specie
             .saturating_add(self.public_fiat)
-            .saturating_add(sum_claims(&self.demand_claims))
+            .saturating_add(self.demand_claims_total())
     }
 }
 
@@ -227,6 +231,17 @@ impl MoneySystem {
         self.balance(agent)
             .map(AgentMoneyBalance::spendable_total)
             .unwrap_or(Gold::ZERO)
+    }
+
+    fn balance(&self, agent: AgentId) -> Option<&AgentMoneyBalance> {
+        self.balances
+            .binary_search_by_key(&agent, |balance| balance.agent)
+            .ok()
+            .map(|index| &self.balances[index])
+    }
+
+    pub fn balance_snapshot(&self, agent: AgentId) -> Option<AgentMoneyBalance> {
+        self.balance(agent).cloned()
     }
 
     pub fn public_fiat(&self, agent: AgentId) -> Gold {
@@ -857,13 +872,6 @@ impl MoneySystem {
                 available: self.spendable_total_with_claim_limits(agent, claim_limits),
             })
         }
-    }
-
-    fn balance(&self, agent: AgentId) -> Option<&AgentMoneyBalance> {
-        self.balances
-            .binary_search_by_key(&agent, |balance| balance.agent)
-            .ok()
-            .map(|index| &self.balances[index])
     }
 
     fn balance_mut(&mut self, agent: AgentId) -> Result<&mut AgentMoneyBalance, MoneyError> {

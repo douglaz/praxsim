@@ -27,6 +27,7 @@ pub mod scenario;
 pub mod shadow;
 pub mod sim;
 pub mod society;
+pub mod sweep;
 pub mod timemarket;
 
 #[cfg(test)]
