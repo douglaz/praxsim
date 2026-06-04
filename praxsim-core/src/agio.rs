@@ -1,7 +1,7 @@
 //! Ordinal present/future gold quote derivation.
 
 use crate::agent::{Agent, Want, WantKind};
-use crate::good::{Gold, Horizon, Stock, GOLD};
+use crate::good::{Gold, GoodId, Horizon, Stock, GOLD};
 use crate::project::Tick;
 use crate::purpose::{CreditLender, CreditSource, DebtPurpose};
 use crate::timemarket::{DebtContract, DebtId, DebtState};
@@ -47,6 +47,7 @@ struct QuoteContext<'a> {
     receivables: &'a [DebtContract],
     payables: &'a [DebtContract],
     tick: Tick,
+    money_good: GoodId,
 }
 
 const MAX_EXACT_QUOTE_WALK: u64 = 4_096;
@@ -127,7 +128,24 @@ impl Agent {
         payables: &[DebtContract],
         tick: Tick,
     ) -> AgioSchedule {
-        let horizons = gold_later_horizons(&self.scale);
+        self.derive_agio_schedule_from_claims_at_gold_for_money(
+            gold,
+            receivables,
+            payables,
+            tick,
+            GOLD,
+        )
+    }
+
+    pub(crate) fn derive_agio_schedule_from_claims_at_gold_for_money(
+        &self,
+        gold: Gold,
+        receivables: &[DebtContract],
+        payables: &[DebtContract],
+        tick: Tick,
+        money_good: GoodId,
+    ) -> AgioSchedule {
+        let horizons = money_later_horizons(&self.scale, money_good);
         let mut schedule = AgioSchedule::new();
         let ctx = QuoteContext {
             scale: &self.scale,
@@ -136,18 +154,20 @@ impl Agent {
             receivables,
             payables,
             tick,
+            money_good,
         };
 
         for horizon in horizons {
-            let max_lending_present = lending_present_bound(&self.scale, gold, horizon);
-            let can_lend = has_unprovided_later_gold(&ctx, horizon);
+            let max_lending_present = lending_present_bound(&self.scale, gold, horizon, money_good);
+            let can_lend = has_unprovided_later_money(&ctx, horizon);
             let max_present = max_lending_present.max(borrowing_present_bound(
                 &self.scale,
                 payables,
                 tick,
                 horizon,
+                money_good,
             ));
-            for present in quote_amount_candidates(&self.scale, max_present) {
+            for present in quote_amount_candidates(&self.scale, max_present, money_good) {
                 if can_lend && present <= max_lending_present {
                     if let Some(future) = min_lending_future(&ctx, Gold(present), horizon) {
                         schedule.lending.push(AgioQuote {
@@ -171,7 +191,7 @@ impl Agent {
     }
 }
 
-fn has_unprovided_later_gold(ctx: &QuoteContext<'_>, horizon: u8) -> bool {
+fn has_unprovided_later_money(ctx: &QuoteContext<'_>, horizon: u8) -> bool {
     let before_endowment = TemporalEndowment {
         stock: ctx.stock,
         gold: ctx.gold,
@@ -180,28 +200,28 @@ fn has_unprovided_later_gold(ctx: &QuoteContext<'_>, horizon: u8) -> bool {
         tick: ctx.tick,
     };
     let mut before = TemporalScratch::default();
-    temporal_provisioning_into(ctx.scale, &before_endowment, &mut before);
+    temporal_provisioning_into(ctx.scale, &before_endowment, &mut before, ctx.money_good);
     ctx.scale.iter().enumerate().any(|(index, want)| {
-        want.kind == WantKind::Good(GOLD)
+        want.kind == WantKind::Good(ctx.money_good)
             && matches!(want.horizon, Horizon::Later(later) if later >= horizon)
             && !before.provided.get(index).copied().unwrap_or(false)
     })
 }
 
-fn lending_present_bound(scale: &[Want], gold: Gold, horizon: u8) -> u64 {
+fn lending_present_bound(scale: &[Want], gold: Gold, horizon: u8, money_good: GoodId) -> u64 {
     if gold == Gold::ZERO {
         return 0;
     }
-    let gold_wants = scale
+    let money_wants = scale
         .iter()
         .filter(|want| {
-            want.kind == WantKind::Good(GOLD)
+            want.kind == WantKind::Good(money_good)
                 && (matches!(want.horizon, Horizon::Now | Horizon::Next)
                     || matches!(want.horizon, Horizon::Later(later) if later >= horizon))
         })
         .map(|want| u64::from(want.qty))
         .fold(0u64, u64::saturating_add);
-    gold.0.min(gold_wants)
+    gold.0.min(money_wants)
 }
 
 pub fn want_provisioned_temporally(
@@ -209,17 +229,27 @@ pub fn want_provisioned_temporally(
     idx: usize,
     endowment: &TemporalEndowment<'_>,
 ) -> bool {
-    temporal_provisioning_bitmap(scale, endowment)
+    want_provisioned_temporally_for_money(scale, idx, endowment, GOLD)
+}
+
+pub fn want_provisioned_temporally_for_money(
+    scale: &[Want],
+    idx: usize,
+    endowment: &TemporalEndowment<'_>,
+    money_good: GoodId,
+) -> bool {
+    temporal_provisioning_bitmap_for_money(scale, endowment, money_good)
         .get(idx)
         .copied()
         .unwrap_or(false)
 }
 
-pub(crate) fn temporal_provisioning_bitmap(
+pub(crate) fn temporal_provisioning_bitmap_for_money(
     scale: &[Want],
     endowment: &TemporalEndowment<'_>,
+    money_good: GoodId,
 ) -> Vec<bool> {
-    temporal_provisioning(scale, endowment).provided
+    temporal_provisioning_for_money(scale, endowment, money_good).provided
 }
 
 fn min_lending_future(ctx: &QuoteContext<'_>, present: Gold, horizon: u8) -> Option<Gold> {
@@ -235,8 +265,8 @@ fn min_lending_future(ctx: &QuoteContext<'_>, present: Gold, horizon: u8) -> Opt
         tick: ctx.tick,
     };
     let mut before = TemporalScratch::default();
-    temporal_provisioning_into(ctx.scale, &before_endowment, &mut before);
-    let bound = lending_future_bound(ctx.scale, ctx.gold, present, horizon);
+    temporal_provisioning_into(ctx.scale, &before_endowment, &mut before, ctx.money_good);
+    let bound = lending_future_bound(ctx.scale, ctx.gold, present, horizon, ctx.money_good);
     let mut after_receivables = Vec::with_capacity(ctx.receivables.len().saturating_add(1));
     let mut after = TemporalScratch::default();
     for future in lending_future_candidates(ctx, present, horizon, bound, &before.provided) {
@@ -252,10 +282,14 @@ fn min_lending_future(ctx: &QuoteContext<'_>, present: Gold, horizon: u8) -> Opt
             payables: ctx.payables,
             tick: ctx.tick,
         };
-        temporal_provisioning_into(ctx.scale, &after_endowment, &mut after);
-        let Some(target) =
-            gained_future_gold_rank(ctx.scale, &before.provided, &after.provided, horizon)
-        else {
+        temporal_provisioning_into(ctx.scale, &after_endowment, &mut after, ctx.money_good);
+        let Some(target) = gained_future_money_rank(
+            ctx.scale,
+            &before.provided,
+            &after.provided,
+            horizon,
+            ctx.money_good,
+        ) else {
             continue;
         };
         if preserved_above_target(&before.provided, &after.provided, target) {
@@ -277,7 +311,7 @@ fn max_borrowing_future(ctx: &QuoteContext<'_>, present: Gold, horizon: u8) -> O
         tick: ctx.tick,
     };
     let mut before = TemporalScratch::default();
-    temporal_provisioning_into(ctx.scale, &before_endowment, &mut before);
+    temporal_provisioning_into(ctx.scale, &before_endowment, &mut before, ctx.money_good);
     let after_gold = ctx.gold.checked_add(present)?;
     let after_present_endowment = TemporalEndowment {
         stock: ctx.stock,
@@ -287,9 +321,14 @@ fn max_borrowing_future(ctx: &QuoteContext<'_>, present: Gold, horizon: u8) -> O
         tick: ctx.tick,
     };
     let mut after_present = TemporalScratch::default();
-    temporal_provisioning_into(ctx.scale, &after_present_endowment, &mut after_present);
+    temporal_provisioning_into(
+        ctx.scale,
+        &after_present_endowment,
+        &mut after_present,
+        ctx.money_good,
+    );
     let target = ctx.scale.iter().enumerate().find_map(|(index, want)| {
-        if want.kind == WantKind::Good(GOLD)
+        if want.kind == WantKind::Good(ctx.money_good)
             && matches!(want.horizon, Horizon::Now | Horizon::Next)
             && !before.provided.get(index).copied().unwrap_or(false)
             && after_present.provided.get(index).copied().unwrap_or(false)
@@ -298,15 +337,16 @@ fn max_borrowing_future(ctx: &QuoteContext<'_>, present: Gold, horizon: u8) -> O
         }
         None
     })?;
-    let future_capacity = future_gold_capacity_below_target(ctx.scale, target, horizon)
-        .saturating_sub(payable_burden(ctx.payables, ctx.tick, horizon));
+    let future_capacity =
+        future_money_capacity_below_target(ctx.scale, target, horizon, ctx.money_good)
+            .saturating_sub(payable_burden(ctx.payables, ctx.tick, horizon));
     if future_capacity < present.0 {
         return None;
     }
 
     let mut after_payables = Vec::with_capacity(ctx.payables.len().saturating_add(1));
     let mut after = TemporalScratch::default();
-    for future in borrowing_future_candidates(ctx.scale, present, future_capacity) {
+    for future in borrowing_future_candidates(ctx.scale, present, future_capacity, ctx.money_good) {
         let debt = hypothetical_debt(ctx.tick, horizon, present, Gold(future));
         after_payables.clear();
         after_payables.extend_from_slice(ctx.payables);
@@ -318,7 +358,7 @@ fn max_borrowing_future(ctx: &QuoteContext<'_>, present: Gold, horizon: u8) -> O
             payables: &after_payables,
             tick: ctx.tick,
         };
-        temporal_provisioning_into(ctx.scale, &after_endowment, &mut after);
+        temporal_provisioning_into(ctx.scale, &after_endowment, &mut after, ctx.money_good);
         if after.provided.get(target).copied().unwrap_or(false)
             && preserved_above_target(&before.provided, &after.provided, target)
         {
@@ -328,12 +368,13 @@ fn max_borrowing_future(ctx: &QuoteContext<'_>, present: Gold, horizon: u8) -> O
     None
 }
 
-fn temporal_provisioning(
+fn temporal_provisioning_for_money(
     scale: &[Want],
     endowment: &TemporalEndowment<'_>,
+    money_good: GoodId,
 ) -> TemporalProvisioning {
     let mut scratch = TemporalScratch::default();
-    temporal_provisioning_into(scale, endowment, &mut scratch);
+    temporal_provisioning_into(scale, endowment, &mut scratch, money_good);
     TemporalProvisioning {
         provided: scratch.provided,
     }
@@ -343,6 +384,7 @@ fn temporal_provisioning_into(
     scale: &[Want],
     endowment: &TemporalEndowment<'_>,
     scratch: &mut TemporalScratch,
+    money_good: GoodId,
 ) {
     scratch.provided.clear();
     scratch.provided.resize(scale.len(), false);
@@ -376,7 +418,7 @@ fn temporal_provisioning_into(
             continue;
         }
 
-        if good == GOLD {
+        if good == money_good {
             let needed = u64::from(want.qty);
             match want.horizon {
                 Horizon::Now | Horizon::Next => {
@@ -460,10 +502,13 @@ fn consume_future_capacity(
     consumed
 }
 
-fn gold_later_horizons(scale: &[Want]) -> Vec<u8> {
+fn money_later_horizons(scale: &[Want], money_good: GoodId) -> Vec<u8> {
     let mut horizons = Vec::new();
     for want in scale {
-        if let (WantKind::Good(GOLD), Horizon::Later(horizon)) = (want.kind, want.horizon) {
+        if let (WantKind::Good(good), Horizon::Later(horizon)) = (want.kind, want.horizon) {
+            if good != money_good {
+                continue;
+            }
             if !horizons.contains(&horizon) {
                 horizons.push(horizon);
             }
@@ -473,37 +518,43 @@ fn gold_later_horizons(scale: &[Want]) -> Vec<u8> {
     horizons
 }
 
-fn lending_future_bound(scale: &[Want], gold: Gold, present: Gold, horizon: u8) -> u64 {
+fn lending_future_bound(
+    scale: &[Want],
+    gold: Gold,
+    present: Gold,
+    horizon: u8,
+    money_good: GoodId,
+) -> u64 {
     let future_wants = scale
         .iter()
         .filter(|want| {
-            want.kind == WantKind::Good(GOLD)
+            want.kind == WantKind::Good(money_good)
                 && matches!(want.horizon, Horizon::Later(later) if later >= horizon)
         })
         .map(|want| u64::from(want.qty))
         .fold(0u64, u64::saturating_add);
-    let listed_gold_wants = listed_gold_wants(scale);
+    let listed_money_wants = listed_money_wants(scale, money_good);
     present
         .0
         .saturating_add(future_wants)
-        .saturating_add(gold.0.min(listed_gold_wants))
+        .saturating_add(gold.0.min(listed_money_wants))
 }
 
-fn listed_gold_wants(scale: &[Want]) -> u64 {
+fn listed_money_wants(scale: &[Want], money_good: GoodId) -> u64 {
     scale
         .iter()
-        .filter(|want| want.kind == WantKind::Good(GOLD))
+        .filter(|want| want.kind == WantKind::Good(money_good))
         .map(|want| u64::from(want.qty))
         .fold(0u64, u64::saturating_add)
 }
 
-fn quote_amount_candidates(scale: &[Want], upper: u64) -> Vec<u64> {
+fn quote_amount_candidates(scale: &[Want], upper: u64, money_good: GoodId) -> Vec<u64> {
     if upper == 0 {
         return Vec::new();
     }
     let mut candidates = Vec::new();
     push_exact_prefix(&mut candidates, upper);
-    push_gold_rank_thresholds(&mut candidates, scale, upper);
+    push_money_rank_thresholds(&mut candidates, scale, upper, money_good);
     push_candidate(&mut candidates, upper, upper);
     candidates.sort_unstable();
     candidates.dedup();
@@ -524,7 +575,7 @@ fn lending_future_candidates(
     push_exact_range(&mut candidates, present.0.saturating_add(1), upper);
     push_candidate(&mut candidates, present.0.saturating_add(1), upper);
     for (index, want) in ctx.scale.iter().enumerate() {
-        if want.kind != WantKind::Good(GOLD)
+        if want.kind != WantKind::Good(ctx.money_good)
             || before.get(index).copied().unwrap_or(false)
             || !matches!(want.horizon, Horizon::Later(later) if later >= horizon)
         {
@@ -543,13 +594,18 @@ fn lending_future_candidates(
     candidates
 }
 
-fn borrowing_future_candidates(scale: &[Want], present: Gold, upper: u64) -> Vec<u64> {
+fn borrowing_future_candidates(
+    scale: &[Want],
+    present: Gold,
+    upper: u64,
+    money_good: GoodId,
+) -> Vec<u64> {
     if upper < present.0 {
         return Vec::new();
     }
     let mut candidates = Vec::new();
     push_exact_range(&mut candidates, present.0, upper);
-    push_gold_rank_thresholds(&mut candidates, scale, upper);
+    push_money_rank_thresholds(&mut candidates, scale, upper, money_good);
     push_candidate(&mut candidates, present.0, upper);
     push_candidate(&mut candidates, upper, upper);
     candidates.sort_unstable_by(|left, right| right.cmp(left));
@@ -571,10 +627,15 @@ fn push_exact_range(candidates: &mut Vec<u64>, start: u64, upper: u64) {
     }
 }
 
-fn push_gold_rank_thresholds(candidates: &mut Vec<u64>, scale: &[Want], upper: u64) {
+fn push_money_rank_thresholds(
+    candidates: &mut Vec<u64>,
+    scale: &[Want],
+    upper: u64,
+    money_good: GoodId,
+) {
     let mut cumulative = 0u64;
     for want in scale {
-        if want.kind != WantKind::Good(GOLD) {
+        if want.kind != WantKind::Good(money_good) {
             continue;
         }
         cumulative = cumulative.saturating_add(u64::from(want.qty));
@@ -597,7 +658,7 @@ fn future_due_needed_for_later_rank(ctx: &QuoteContext<'_>, present: Gold, targe
         return u64::MAX;
     };
     let due_by = Tick(ctx.tick.0.saturating_add(u64::from(horizon)));
-    let required = gold_required_through_rank(ctx.scale, target);
+    let required = money_required_through_rank(ctx.scale, target, ctx.money_good);
     let available = after_gold
         .0
         .saturating_add(debt_capacity_due_by(ctx.receivables, due_by))
@@ -605,11 +666,11 @@ fn future_due_needed_for_later_rank(ctx: &QuoteContext<'_>, present: Gold, targe
     required.saturating_sub(available)
 }
 
-fn gold_required_through_rank(scale: &[Want], target: usize) -> u64 {
+fn money_required_through_rank(scale: &[Want], target: usize, money_good: GoodId) -> u64 {
     scale
         .iter()
         .take(target.saturating_add(1))
-        .filter(|want| want.kind == WantKind::Good(GOLD))
+        .filter(|want| want.kind == WantKind::Good(money_good))
         .map(|want| u64::from(want.qty))
         .fold(0u64, u64::saturating_add)
 }
@@ -627,33 +688,35 @@ fn borrowing_present_bound(
     payables: &[DebtContract],
     tick: Tick,
     horizon: u8,
+    money_good: GoodId,
 ) -> u64 {
     scale
         .iter()
         .enumerate()
         .filter(|(_, want)| {
-            want.kind == WantKind::Good(GOLD)
+            want.kind == WantKind::Good(money_good)
                 && matches!(want.horizon, Horizon::Now | Horizon::Next)
         })
         .map(|(target, _)| {
-            future_gold_capacity_below_target(scale, target, horizon)
+            future_money_capacity_below_target(scale, target, horizon, money_good)
                 .saturating_sub(payable_burden(payables, tick, horizon))
         })
         .max()
         .unwrap_or(0)
 }
 
-fn gained_future_gold_rank(
+fn gained_future_money_rank(
     scale: &[Want],
     before: &[bool],
     after: &[bool],
     horizon: u8,
+    money_good: GoodId,
 ) -> Option<usize> {
     scale
         .iter()
         .enumerate()
         .find(|(index, want)| {
-            want.kind == WantKind::Good(GOLD)
+            want.kind == WantKind::Good(money_good)
                 && matches!(want.horizon, Horizon::Later(later) if later >= horizon)
                 && !before.get(*index).copied().unwrap_or(false)
                 && after.get(*index).copied().unwrap_or(false)
@@ -661,13 +724,18 @@ fn gained_future_gold_rank(
         .map(|(index, _)| index)
 }
 
-fn future_gold_capacity_below_target(scale: &[Want], target: usize, horizon: u8) -> u64 {
+fn future_money_capacity_below_target(
+    scale: &[Want],
+    target: usize,
+    horizon: u8,
+    money_good: GoodId,
+) -> u64 {
     scale
         .iter()
         .enumerate()
         .skip(target + 1)
         .filter(|(_, want)| {
-            want.kind == WantKind::Good(GOLD)
+            want.kind == WantKind::Good(money_good)
                 && matches!(want.horizon, Horizon::Later(later) if later >= horizon)
         })
         .map(|(_, want)| u64::from(want.qty))

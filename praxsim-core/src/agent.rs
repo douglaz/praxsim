@@ -78,7 +78,7 @@ pub struct Reservation {
     pub qty: u32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TickProvisions {
     pub(crate) provided: Vec<bool>,
     pub(crate) allocated: Vec<u32>,
@@ -139,23 +139,27 @@ impl Agent {
     /// not marked satisfied here. `Later` goods require a capital-using recipe
     /// in the simulator.
     pub fn recompute_satisfaction(&mut self) {
+        self.recompute_satisfaction_for_money(GOLD);
+    }
+
+    pub fn recompute_satisfaction_for_money(&mut self, money_good: GoodId) {
         self.clear_satisfaction();
 
         let mut reserved = Vec::new();
-        let mut reserved_gold = Gold::ZERO;
+        let mut reserved_money = Gold::ZERO;
         let mut blocked_goods: Vec<GoodId> = Vec::new();
-        let mut gold_blocked = false;
+        let mut money_blocked = false;
         for want in &mut self.scale {
             if let WantKind::Good(good) = want.kind {
-                if good == GOLD {
-                    if gold_blocked {
+                if good == money_good {
+                    if money_blocked {
                         continue;
                     }
-                    if self.gold.saturating_sub(reserved_gold).0 >= u64::from(want.qty) {
-                        reserved_gold = reserved_gold.saturating_add(Gold(u64::from(want.qty)));
+                    if self.gold.saturating_sub(reserved_money).0 >= u64::from(want.qty) {
+                        reserved_money = reserved_money.saturating_add(Gold(u64::from(want.qty)));
                         want.satisfied = true;
                     } else {
-                        gold_blocked = true;
+                        money_blocked = true;
                     }
                     continue;
                 }
@@ -199,8 +203,12 @@ impl Agent {
         })
     }
 
-    pub(crate) fn stock_reserved_for_near_wants(&self, good: GoodId) -> u32 {
-        let provisions = provisioning(&self.scale, &self.stock, self.gold);
+    pub(crate) fn stock_reserved_for_near_wants_for_money(
+        &self,
+        good: GoodId,
+        money_good: GoodId,
+    ) -> u32 {
+        let provisions = provisioning_for_money(&self.scale, &self.stock, self.gold, money_good);
         self.scale
             .iter()
             .enumerate()
@@ -225,27 +233,56 @@ impl Agent {
     }
 
     pub fn would_accept_buy(&self, good: GoodId, qty: u32, price: Gold) -> bool {
+        self.would_accept_buy_for_money(good, qty, price, GOLD)
+    }
+
+    pub fn would_accept_buy_for_money(
+        &self,
+        good: GoodId,
+        qty: u32,
+        price: Gold,
+        money_good: GoodId,
+    ) -> bool {
         price > Gold::ZERO
             && self
-                .reservation_bid(good, qty)
+                .reservation_bid_for_money(good, qty, money_good)
                 .map(|reservation| price <= reservation)
                 .unwrap_or(false)
     }
 
     pub fn would_accept_sell(&self, good: GoodId, qty: u32, price: Gold) -> bool {
+        self.would_accept_sell_for_money(good, qty, price, GOLD)
+    }
+
+    pub fn would_accept_sell_for_money(
+        &self,
+        good: GoodId,
+        qty: u32,
+        price: Gold,
+        money_good: GoodId,
+    ) -> bool {
         price > Gold::ZERO
             && self
-                .reservation_ask(good, qty)
+                .reservation_ask_for_money(good, qty, money_good)
                 .map(|reservation| price >= reservation)
                 .unwrap_or(false)
     }
 
     pub fn reservation_bid(&self, good: GoodId, qty: u32) -> Option<Gold> {
-        if good == GOLD || qty == 0 || self.gold == Gold::ZERO {
+        self.reservation_bid_for_money(good, qty, GOLD)
+    }
+
+    pub fn reservation_bid_for_money(
+        &self,
+        good: GoodId,
+        qty: u32,
+        money_good: GoodId,
+    ) -> Option<Gold> {
+        if good == money_good || qty == 0 || self.gold == Gold::ZERO {
             return None;
         }
 
-        let before = provisioning(&self.scale, &self.stock, self.gold);
+        let before = provisioning_for_money(&self.scale, &self.stock, self.gold, money_good);
         let target = self.scale.iter().enumerate().position(|(index, want)| {
             want.kind == WantKind::Good(good)
                 && matches!(want.horizon, Horizon::Now | Horizon::Next)
@@ -255,13 +292,13 @@ impl Agent {
         let mut after_stock = self.stock.clone();
         after_stock.add(good, qty);
 
-        let protected_gold = allocated_gold_before_rank(&self.scale, &before, target);
-        let price = self.gold.checked_sub(protected_gold)?;
+        let protected_money = allocated_money_before_rank(&self.scale, &before, target, money_good);
+        let price = self.gold.checked_sub(protected_money)?;
         if price == Gold::ZERO {
             return None;
         }
         let after_gold = self.gold.checked_sub(price)?;
-        let after = provisioning(&self.scale, &after_stock, after_gold);
+        let after = provisioning_for_money(&self.scale, &after_stock, after_gold, money_good);
 
         if after.provided.get(target).copied().unwrap_or(false)
             && preserved_above_target(&before.provided, &after.provided, target)
@@ -273,16 +310,26 @@ impl Agent {
     }
 
     pub fn reservation_ask(&self, good: GoodId, qty: u32) -> Option<Gold> {
-        if good == GOLD || qty == 0 || !self.stock.can_remove(good, qty) {
+        self.reservation_ask_for_money(good, qty, GOLD)
+    }
+
+    pub fn reservation_ask_for_money(
+        &self,
+        good: GoodId,
+        qty: u32,
+        money_good: GoodId,
+    ) -> Option<Gold> {
+        if good == money_good || qty == 0 || !self.stock.can_remove(good, qty) {
             return None;
         }
 
-        let before = provisioning(&self.scale, &self.stock, self.gold);
+        let before = provisioning_for_money(&self.scale, &self.stock, self.gold, money_good);
         let mut removed_stock = self.stock.clone();
         if !removed_stock.remove(good, qty) {
             return None;
         }
-        let after_without_price = provisioning(&self.scale, &removed_stock, self.gold);
+        let after_without_price =
+            provisioning_for_money(&self.scale, &removed_stock, self.gold, money_good);
         let lost_rank = self
             .scale
             .iter()
@@ -303,16 +350,22 @@ impl Agent {
             return None;
         }
 
-        let price =
-            first_gold_gain_price_at_or_above(&self.scale, &before.provided, self.gold, lost_rank)?;
+        let price = first_money_gain_price_at_or_above(
+            &self.scale,
+            &before.provided,
+            self.gold,
+            lost_rank,
+            money_good,
+        )?;
         let after_gold = self.gold.checked_add(price)?;
-        let after = provisioning(&self.scale, &removed_stock, after_gold);
+        let after = provisioning_for_money(&self.scale, &removed_stock, after_gold, money_good);
         if preserved_above_target(&before.provided, &after.provided, lost_rank)
-            && gold_want_gained_at_or_above(
+            && money_want_gained_at_or_above(
                 &self.scale,
                 &before.provided,
                 &after.provided,
                 lost_rank,
+                money_good,
             )
         {
             Some(price)
@@ -321,20 +374,147 @@ impl Agent {
         }
     }
 
+    pub fn would_accept_barter_swap(
+        &self,
+        give_good: GoodId,
+        receive_good: GoodId,
+        qty: u32,
+    ) -> bool {
+        self.would_accept_barter_swap_with_stock(&self.stock, give_good, receive_good, qty)
+    }
+
+    pub(crate) fn would_accept_barter_swap_with_stock(
+        &self,
+        stock: &Stock,
+        give_good: GoodId,
+        receive_good: GoodId,
+        qty: u32,
+    ) -> bool {
+        barter_swap_acceptable(&self.scale, stock, give_good, receive_good, qty)
+    }
+
+    pub(crate) fn would_accept_indirect_barter_swap_with_stock(
+        &self,
+        stock: &Stock,
+        give_good: GoodId,
+        receive_good: GoodId,
+        target_good: GoodId,
+        qty: u32,
+    ) -> bool {
+        if give_good == receive_good
+            || give_good == target_good
+            || receive_good == target_good
+            || qty == 0
+            || !stock.can_remove(give_good, qty)
+            || stock.get(receive_good).checked_add(qty).is_none()
+        {
+            return false;
+        }
+
+        let before = barter_provisioning(&self.scale, stock);
+        let Some(target) = self.scale.iter().enumerate().position(|(index, want)| {
+            want.kind == WantKind::Good(target_good)
+                && matches!(want.horizon, Horizon::Now | Horizon::Next)
+                && !before.provided.get(index).copied().unwrap_or(false)
+        }) else {
+            return false;
+        };
+
+        let mut after_stock = stock.clone();
+        if !after_stock.remove(give_good, qty) {
+            return false;
+        }
+        after_stock.add(receive_good, qty);
+        let after = barter_provisioning(&self.scale, &after_stock);
+        if !barter_swap_acceptable(&self.scale, &after_stock, receive_good, target_good, qty) {
+            return false;
+        }
+
+        preserved_near_allocations_above_target(&self.scale, &before, &after, target)
+    }
+
+    pub(crate) fn money_reserved_for_near_wants_for_money(&self, money_good: GoodId) -> Gold {
+        let provisions = provisioning_for_money(&self.scale, &self.stock, self.gold, money_good);
+        let reserved = self
+            .scale
+            .iter()
+            .enumerate()
+            .filter(|(_, want)| {
+                want.kind == WantKind::Good(money_good)
+                    && matches!(want.horizon, Horizon::Now | Horizon::Next)
+            })
+            .map(|(index, _)| u64::from(provisions.allocated.get(index).copied().unwrap_or(0)))
+            .fold(0u64, u64::saturating_add);
+        Gold(reserved)
+    }
+}
+
+fn barter_swap_acceptable(
+    scale: &[Want],
+    stock: &Stock,
+    give_good: GoodId,
+    receive_good: GoodId,
+    qty: u32,
+) -> bool {
+    if give_good == receive_good
+        || qty == 0
+        || !stock.can_remove(give_good, qty)
+        || stock.get(receive_good).checked_add(qty).is_none()
+    {
+        return false;
+    }
+
+    let before = barter_provisioning(scale, stock);
+    let mut after_stock = stock.clone();
+    if !after_stock.remove(give_good, qty) {
+        return false;
+    }
+    after_stock.add(receive_good, qty);
+    let after = barter_provisioning(scale, &after_stock);
+
+    let Some(target) = scale.iter().enumerate().position(|(index, want)| {
+        want.kind == WantKind::Good(receive_good)
+            && matches!(want.horizon, Horizon::Now | Horizon::Next)
+            && !before.provided.get(index).copied().unwrap_or(false)
+            && after.provided.get(index).copied().unwrap_or(false)
+    }) else {
+        return false;
+    };
+
+    preserved_near_allocations_above_target(scale, &before, &after, target)
+}
+
+impl Agent {
     pub(crate) fn consume_now_wants_with_provisions(&mut self) -> (Consumption, TickProvisions) {
-        let (consumption, allocations) = self.consume_now_wants_with_allocations();
+        self.consume_now_wants_with_provisions_for_money(GOLD)
+    }
+
+    pub(crate) fn consume_now_wants_with_provisions_for_money(
+        &mut self,
+        money_good: GoodId,
+    ) -> (Consumption, TickProvisions) {
+        let (consumption, allocations) =
+            self.consume_now_wants_with_allocations_for_money(money_good);
         let provisions = self.provisions_after_consumption(&allocations);
-        self.recompute_satisfaction_with_provisions(&provisions);
+        self.recompute_satisfaction_with_provisions_for_money(&provisions, money_good);
 
         (consumption, provisions)
     }
 
     pub(crate) fn recompute_satisfaction_with_provisions(&mut self, provisions: &TickProvisions) {
+        self.recompute_satisfaction_with_provisions_for_money(provisions, GOLD);
+    }
+
+    pub(crate) fn recompute_satisfaction_with_provisions_for_money(
+        &mut self,
+        provisions: &TickProvisions,
+        money_good: GoodId,
+    ) {
         self.clear_satisfaction();
 
         let mut reserved = Vec::new();
-        let mut reserved_gold = Gold::ZERO;
-        let mut gold_blocked = false;
+        let mut reserved_money = Gold::ZERO;
+        let mut money_blocked = false;
         for (good, qty) in &provisions.reserved {
             reserve(&mut reserved, *good, *qty);
         }
@@ -344,11 +524,12 @@ impl Agent {
         for (index, want) in self.scale.iter_mut().enumerate() {
             if provisions.provided.get(index).copied().unwrap_or(false) {
                 if let WantKind::Good(good) = want.kind {
-                    if good == GOLD {
-                        if self.gold.saturating_sub(reserved_gold).0 >= u64::from(want.qty) {
-                            reserved_gold = reserved_gold.saturating_add(Gold(u64::from(want.qty)));
+                    if good == money_good {
+                        if self.gold.saturating_sub(reserved_money).0 >= u64::from(want.qty) {
+                            reserved_money =
+                                reserved_money.saturating_add(Gold(u64::from(want.qty)));
                         } else {
-                            gold_blocked = true;
+                            money_blocked = true;
                         }
                     }
                 }
@@ -356,15 +537,15 @@ impl Agent {
             }
 
             if let WantKind::Good(good) = want.kind {
-                if good == GOLD {
-                    if gold_blocked {
+                if good == money_good {
+                    if money_blocked {
                         continue;
                     }
-                    if self.gold.saturating_sub(reserved_gold).0 >= u64::from(want.qty) {
-                        reserved_gold = reserved_gold.saturating_add(Gold(u64::from(want.qty)));
+                    if self.gold.saturating_sub(reserved_money).0 >= u64::from(want.qty) {
+                        reserved_money = reserved_money.saturating_add(Gold(u64::from(want.qty)));
                         want.satisfied = true;
                     } else {
-                        gold_blocked = true;
+                        money_blocked = true;
                     }
                     continue;
                 }
@@ -400,7 +581,10 @@ impl Agent {
         }
     }
 
-    fn consume_now_wants_with_allocations(&mut self) -> (Consumption, Vec<u32>) {
+    fn consume_now_wants_with_allocations_for_money(
+        &mut self,
+        money_good: GoodId,
+    ) -> (Consumption, Vec<u32>) {
         let mut consumption = Consumption::default();
         let mut allocations = vec![0; self.scale.len()];
         let mut reserved = Vec::new();
@@ -408,14 +592,14 @@ impl Agent {
         for (index, want) in self.scale.iter_mut().enumerate() {
             if want.satisfied {
                 if let WantKind::Good(good) = want.kind {
-                    if good != GOLD && matches!(want.horizon, Horizon::Next) {
+                    if good != money_good && matches!(want.horizon, Horizon::Next) {
                         reserve(&mut reserved, good, want.qty);
                     }
                 }
                 continue;
             }
             if let WantKind::Good(good) = want.kind {
-                if good == GOLD {
+                if good == money_good {
                     continue;
                 }
                 if matches!(want.horizon, Horizon::Next) {
@@ -484,36 +668,60 @@ struct Provisioning {
 }
 
 fn provisioning(scale: &[Want], stock: &Stock, gold: Gold) -> Provisioning {
+    provisioning_for_money(scale, stock, gold, GOLD)
+}
+
+fn provisioning_for_money(
+    scale: &[Want],
+    stock: &Stock,
+    gold: Gold,
+    money_good: GoodId,
+) -> Provisioning {
+    provisioning_with_optional_money(scale, stock, Some((money_good, gold)))
+}
+
+fn barter_provisioning(scale: &[Want], stock: &Stock) -> Provisioning {
+    provisioning_with_optional_money(scale, stock, None)
+}
+
+fn provisioning_with_optional_money(
+    scale: &[Want],
+    stock: &Stock,
+    money: Option<(GoodId, Gold)>,
+) -> Provisioning {
     let mut provided = vec![false; scale.len()];
     let mut allocated = vec![0; scale.len()];
     let mut reserved = Vec::new();
     let mut blocked_goods: Vec<GoodId> = Vec::new();
-    let mut reserved_gold = Gold::ZERO;
-    let mut gold_blocked = false;
+    let mut reserved_money = Gold::ZERO;
+    let mut money_blocked = false;
 
     for (index, want) in scale.iter().enumerate() {
         let WantKind::Good(good) = want.kind else {
             continue;
         };
 
-        if good == GOLD {
-            if gold_blocked {
+        if let Some((money_good, gold)) = money {
+            if good == money_good {
+                if money_blocked {
+                    continue;
+                }
+                let available = gold
+                    .saturating_sub(reserved_money)
+                    .0
+                    .min(u64::from(want.qty));
+                let available_qty = u32::try_from(available).unwrap_or(u32::MAX);
+                if available > 0 {
+                    reserved_money = reserved_money.saturating_add(Gold(available));
+                    allocated[index] = available_qty;
+                }
+                if available == u64::from(want.qty) {
+                    provided[index] = true;
+                } else {
+                    money_blocked = true;
+                }
                 continue;
             }
-            let available = gold
-                .saturating_sub(reserved_gold)
-                .0
-                .min(u64::from(want.qty));
-            if available > 0 {
-                reserved_gold = reserved_gold.saturating_add(Gold(available));
-                allocated[index] = u32::try_from(available).unwrap_or(u32::MAX);
-            }
-            if available == u64::from(want.qty) {
-                provided[index] = true;
-            } else {
-                gold_blocked = true;
-            }
-            continue;
         }
 
         if blocked_goods.contains(&good) {
@@ -548,22 +756,41 @@ fn preserved_above_target(before: &[bool], after: &[bool], target: usize) -> boo
         .all(|(was, now)| !*was || *now)
 }
 
-fn allocated_gold_before_rank(scale: &[Want], before: &Provisioning, target: usize) -> Gold {
+fn preserved_near_allocations_above_target(
+    scale: &[Want],
+    before: &Provisioning,
+    after: &Provisioning,
+    target: usize,
+) -> bool {
+    scale.iter().enumerate().take(target).all(|(index, want)| {
+        !matches!(want.horizon, Horizon::Now | Horizon::Next)
+            || before.allocated.get(index).copied().unwrap_or(0)
+                <= after.allocated.get(index).copied().unwrap_or(0)
+    })
+}
+
+fn allocated_money_before_rank(
+    scale: &[Want],
+    before: &Provisioning,
+    target: usize,
+    money_good: GoodId,
+) -> Gold {
     let grains = scale
         .iter()
         .enumerate()
         .take(target)
-        .filter(|(_, want)| want.kind == WantKind::Good(GOLD))
+        .filter(|(_, want)| want.kind == WantKind::Good(money_good))
         .map(|(index, _)| u64::from(before.allocated.get(index).copied().unwrap_or(0)))
         .fold(0u64, u64::saturating_add);
     Gold(grains)
 }
 
-fn first_gold_gain_price_at_or_above(
+fn first_money_gain_price_at_or_above(
     scale: &[Want],
     before: &[bool],
     gold: Gold,
     lost_rank: usize,
+    money_good: GoodId,
 ) -> Option<Gold> {
     let upper = if lost_rank >= scale.len() {
         scale.len()
@@ -573,7 +800,7 @@ fn first_gold_gain_price_at_or_above(
     let mut required = 0u64;
 
     for (index, want) in scale.iter().enumerate().take(upper) {
-        if want.kind != WantKind::Good(GOLD) {
+        if want.kind != WantKind::Good(money_good) {
             continue;
         }
         required = required.saturating_add(u64::from(want.qty));
@@ -586,11 +813,12 @@ fn first_gold_gain_price_at_or_above(
     None
 }
 
-fn gold_want_gained_at_or_above(
+fn money_want_gained_at_or_above(
     scale: &[Want],
     before: &[bool],
     after: &[bool],
     lost_rank: usize,
+    money_good: GoodId,
 ) -> bool {
     let upper = if lost_rank >= scale.len() {
         scale.len()
@@ -602,7 +830,7 @@ fn gold_want_gained_at_or_above(
         .zip(before)
         .zip(after)
         .take(upper)
-        .any(|((want, was), now)| want.kind == WantKind::Good(GOLD) && !*was && *now)
+        .any(|((want, was), now)| want.kind == WantKind::Good(money_good) && !*was && *now)
 }
 
 fn available_after_reserved(stock: &Stock, reservations: &[(GoodId, u32)], good: GoodId) -> u32 {
@@ -631,7 +859,7 @@ fn reserve(reservations: &mut Vec<(GoodId, u32)>, good: GoodId, qty: u32) {
 #[cfg(test)]
 mod tests {
     use super::{Agent, AgentId, Want, WantKind};
-    use crate::good::{Gold, Horizon, Stock, FOOD, GOLD, NET, WOOD};
+    use crate::good::{Gold, Horizon, Stock, CLOTH, FOOD, GOLD, NET, SALT, WOOD};
 
     #[test]
     fn consume_now_wants_respects_scale() {
@@ -1018,6 +1246,27 @@ mod tests {
     }
 
     #[test]
+    fn would_accept_buy_uses_designated_money_good() {
+        let agent = market_agent(Gold(3), Stock::new(6), vec![good_want(FOOD, Horizon::Next)]);
+
+        assert!(agent.would_accept_buy_for_money(FOOD, 1, Gold(3), SALT));
+        assert!(!agent.would_accept_buy_for_money(FOOD, 1, Gold(4), SALT));
+        assert!(!agent.would_accept_buy_for_money(SALT, 1, Gold(1), SALT));
+    }
+
+    #[test]
+    fn would_accept_sell_uses_designated_money_good() {
+        let mut stock = Stock::new(6);
+        stock.add(FOOD, 1);
+        stock.add(SALT, 1);
+        let agent = market_agent(Gold::ZERO, stock, vec![good_want(SALT, Horizon::Later(1))]);
+
+        assert!(agent.would_accept_sell_for_money(FOOD, 1, Gold(1), SALT));
+        assert!(!agent.would_accept_sell_for_money(FOOD, 1, Gold::ZERO, SALT));
+        assert!(!agent.would_accept_sell_for_money(SALT, 1, Gold(1), SALT));
+    }
+
+    #[test]
     fn reservation_bid_never_exceeds_free_gold() {
         let agent = market_agent(
             Gold(2),
@@ -1080,6 +1329,161 @@ mod tests {
         );
 
         assert_eq!(agent.reservation_bid(WOOD, 1), None);
+    }
+
+    #[test]
+    fn dynamic_money_good_wants_are_satisfied_from_money_balance() {
+        let mut agent = market_agent(
+            Gold(2),
+            Stock::new(6),
+            vec![Want {
+                kind: WantKind::Good(SALT),
+                horizon: Horizon::Now,
+                qty: 2,
+                satisfied: false,
+            }],
+        );
+
+        agent.recompute_satisfaction_for_money(SALT);
+
+        assert!(agent.scale[0].satisfied);
+        assert_eq!(agent.stock.get(SALT), 0);
+    }
+
+    #[test]
+    fn legacy_gold_wrappers_still_match_existing_behavior() {
+        let mut stock = Stock::new(3);
+        stock.add(FOOD, 2);
+        stock.add(WOOD, 1);
+        let agent = market_agent(
+            Gold(3),
+            stock,
+            vec![
+                good_want(GOLD, Horizon::Now),
+                good_want(FOOD, Horizon::Now),
+                good_want(WOOD, Horizon::Next),
+                good_want(GOLD, Horizon::Later(1)),
+            ],
+        );
+        let mut wrapper_agent = agent.clone();
+        let mut dynamic_agent = agent.clone();
+
+        wrapper_agent.recompute_satisfaction();
+        dynamic_agent.recompute_satisfaction_for_money(GOLD);
+        assert_eq!(wrapper_agent.scale, dynamic_agent.scale);
+
+        let wrapper_consumption = wrapper_agent.consume_now_wants_with_provisions();
+        let dynamic_consumption = dynamic_agent.consume_now_wants_with_provisions_for_money(GOLD);
+        assert_eq!(wrapper_consumption, dynamic_consumption);
+        assert_eq!(wrapper_agent.stock, dynamic_agent.stock);
+        assert_eq!(wrapper_agent.scale, dynamic_agent.scale);
+
+        assert_eq!(
+            agent.reservation_bid(FOOD, 1),
+            agent.reservation_bid_for_money(FOOD, 1, GOLD)
+        );
+        assert_eq!(
+            agent.reservation_ask(FOOD, 1),
+            agent.reservation_ask_for_money(FOOD, 1, GOLD)
+        );
+    }
+
+    #[test]
+    fn barter_swap_accepts_ordinal_improvement() {
+        let mut stock = Stock::new(3);
+        stock.add(FOOD, 1);
+        let agent = market_agent(Gold::ZERO, stock, vec![good_want(WOOD, Horizon::Now)]);
+
+        assert!(agent.would_accept_barter_swap(FOOD, WOOD, 1));
+    }
+
+    #[test]
+    fn barter_swap_rejects_breaking_higher_ranked_provided_want() {
+        let mut stock = Stock::new(3);
+        stock.add(FOOD, 1);
+        let agent = market_agent(
+            Gold::ZERO,
+            stock,
+            vec![
+                good_want(FOOD, Horizon::Next),
+                good_want(WOOD, Horizon::Next),
+            ],
+        );
+
+        assert!(!agent.would_accept_barter_swap(FOOD, WOOD, 1));
+    }
+
+    #[test]
+    fn barter_swap_rejects_breaking_higher_ranked_partial_want() {
+        let mut stock = Stock::new(3);
+        stock.add(FOOD, 1);
+        let agent = market_agent(
+            Gold::ZERO,
+            stock,
+            vec![
+                Want {
+                    kind: WantKind::Good(FOOD),
+                    horizon: Horizon::Next,
+                    qty: 2,
+                    satisfied: false,
+                },
+                good_want(WOOD, Horizon::Next),
+            ],
+        );
+
+        assert!(!agent.would_accept_barter_swap(FOOD, WOOD, 1));
+    }
+
+    #[test]
+    fn barter_swap_rejects_same_good_and_missing_stock() {
+        let mut stock = Stock::new(6);
+        stock.add(FOOD, 1);
+        let agent = market_agent(
+            Gold::ZERO,
+            stock,
+            vec![
+                good_want(WOOD, Horizon::Now),
+                good_want(CLOTH, Horizon::Next),
+            ],
+        );
+
+        assert!(!agent.would_accept_barter_swap(FOOD, FOOD, 1));
+        assert!(!agent.would_accept_barter_swap(SALT, CLOTH, 1));
+    }
+
+    #[test]
+    fn barter_swap_treats_gold_as_ordinary_stock() {
+        let mut stock = Stock::new(3);
+        stock.add(FOOD, 1);
+        let agent = market_agent(
+            Gold::ZERO,
+            stock,
+            vec![Want {
+                kind: WantKind::Good(GOLD),
+                horizon: Horizon::Now,
+                qty: 1,
+                satisfied: false,
+            }],
+        );
+
+        assert!(agent.would_accept_barter_swap(FOOD, GOLD, 1));
+    }
+
+    #[test]
+    fn barter_swap_ignores_money_balance_for_stock_gold_wants() {
+        let mut stock = Stock::new(3);
+        stock.add(FOOD, 1);
+        let agent = market_agent(
+            Gold(1),
+            stock,
+            vec![
+                good_want(GOLD, Horizon::Next),
+                good_want(FOOD, Horizon::Next),
+                good_want(GOLD, Horizon::Next),
+            ],
+        );
+
+        assert!(agent.would_accept_barter_swap(FOOD, GOLD, 1));
     }
 
     fn market_agent(gold: Gold, stock: Stock, scale: Vec<Want>) -> Agent {

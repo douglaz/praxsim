@@ -7,6 +7,9 @@ pub const GOLD: GoodId = GoodId(0);
 pub const FOOD: GoodId = GoodId(1);
 pub const WOOD: GoodId = GoodId(2);
 pub const NET: GoodId = GoodId(3);
+pub const SALT: GoodId = GoodId(4);
+pub const CLOTH: GoodId = GoodId(5);
+pub const ORE: GoodId = GoodId(6);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Gold(pub u64);
@@ -41,6 +44,9 @@ pub fn good_name(good: GoodId) -> &'static str {
         FOOD => "food",
         WOOD => "wood",
         NET => "net",
+        SALT => "salt",
+        CLOTH => "cloth",
+        ORE => "ore",
         _ => "unknown",
     }
 }
@@ -98,11 +104,19 @@ impl Stock {
     pub fn can_remove(&self, good: GoodId, qty: u32) -> bool {
         self.get(good) >= qty
     }
+
+    pub fn positive_goods(&self) -> impl Iterator<Item = GoodId> + '_ {
+        self.quantities
+            .iter()
+            .enumerate()
+            .filter(|(_, qty)| **qty > 0)
+            .filter_map(|(index, _)| u16::try_from(index).ok().map(GoodId))
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Gold, Stock, FOOD};
+    use super::{good_name, Gold, Stock, CLOTH, FOOD, GOLD, NET, ORE, SALT, WOOD};
 
     #[test]
     fn gold_checked_arithmetic_is_safe() {
@@ -132,5 +146,28 @@ mod tests {
 
         assert!(stock.remove(super::GoodId(99), 0));
         assert_eq!(stock.get(FOOD), 0);
+    }
+
+    #[test]
+    fn v2_good_names_are_stable() {
+        assert_eq!(good_name(GOLD), "gold");
+        assert_eq!(good_name(FOOD), "food");
+        assert_eq!(good_name(WOOD), "wood");
+        assert_eq!(good_name(NET), "net");
+        assert_eq!(good_name(SALT), "salt");
+        assert_eq!(good_name(CLOTH), "cloth");
+        assert_eq!(good_name(ORE), "ore");
+    }
+
+    #[test]
+    fn stock_reports_positive_goods_in_id_order() {
+        let mut stock = Stock::new(6);
+        stock.add(CLOTH, 2);
+        stock.add(FOOD, 1);
+
+        assert_eq!(
+            stock.positive_goods().collect::<Vec<_>>(),
+            vec![FOOD, CLOTH]
+        );
     }
 }

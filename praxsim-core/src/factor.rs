@@ -4,11 +4,11 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::agent::{Agent, AgentId, WantKind};
-use crate::agio::{temporal_provisioning_bitmap, TemporalEndowment};
+use crate::agio::{temporal_provisioning_bitmap_for_money, TemporalEndowment};
 use crate::capital::{
     advance_project, find_line, M2Project, M2ProjectId, M2ProjectState, ProjectLine,
 };
-use crate::good::{Gold, Horizon, GOLD};
+use crate::good::{Gold, GoodId, Horizon, GOLD};
 use crate::ledger::MoneySystem;
 use crate::project::Tick;
 use crate::purpose::CreditLender;
@@ -470,7 +470,11 @@ impl Default for LaborBook {
 
 impl Agent {
     pub fn reservation_labor_ask(&self, qty: u32) -> Option<Gold> {
-        self.reservation_labor_ask_with_debts(qty, &[], Tick(0))
+        self.reservation_labor_ask_for_money(qty, GOLD)
+    }
+
+    pub fn reservation_labor_ask_for_money(&self, qty: u32, money_good: GoodId) -> Option<Gold> {
+        self.reservation_labor_ask_with_debts_for_money(qty, &[], Tick(0), money_good)
     }
 
     pub fn reservation_labor_ask_with_debts(
@@ -478,6 +482,16 @@ impl Agent {
         qty: u32,
         existing_debts: &[DebtContract],
         tick: Tick,
+    ) -> Option<Gold> {
+        self.reservation_labor_ask_with_debts_for_money(qty, existing_debts, tick, GOLD)
+    }
+
+    pub fn reservation_labor_ask_with_debts_for_money(
+        &self,
+        qty: u32,
+        existing_debts: &[DebtContract],
+        tick: Tick,
+        money_good: GoodId,
     ) -> Option<Gold> {
         let receivables = existing_debts
             .iter()
@@ -491,15 +505,22 @@ impl Agent {
             .filter(|debt| debt.state == DebtState::Open && debt.borrower == self.id)
             .cloned()
             .collect::<Vec<_>>();
-        self.reservation_labor_ask_from_claims(qty, &receivables, &payables, tick)
+        self.reservation_labor_ask_from_claims_for_money(
+            qty,
+            &receivables,
+            &payables,
+            tick,
+            money_good,
+        )
     }
 
-    pub(crate) fn reservation_labor_ask_from_claims(
+    pub(crate) fn reservation_labor_ask_from_claims_for_money(
         &self,
         qty: u32,
         receivables: &[DebtContract],
         payables: &[DebtContract],
         tick: Tick,
+        money_good: GoodId,
     ) -> Option<Gold> {
         if qty == 0 || self.labor_capacity < qty {
             return None;
@@ -511,12 +532,20 @@ impl Agent {
             payables,
             tick,
         };
-        let before = temporal_provisioning_bitmap(&self.scale, &before_endowment);
+        let before =
+            temporal_provisioning_bitmap_for_money(&self.scale, &before_endowment, money_good);
         let leisure_rank = self.scale.iter().position(|want| {
             want.kind == WantKind::Leisure && matches!(want.horizon, Horizon::Now)
         });
-        for wage in labor_wage_candidates(self, &before, receivables, payables, tick, leisure_rank)
-        {
+        for wage in labor_wage_candidates(
+            self,
+            &before,
+            receivables,
+            payables,
+            tick,
+            leisure_rank,
+            money_good,
+        ) {
             let after_gold = self.gold.checked_add(Gold(wage))?;
             let after_endowment = TemporalEndowment {
                 stock: &self.stock,
@@ -525,9 +554,10 @@ impl Agent {
                 payables,
                 tick,
             };
-            let after = temporal_provisioning_bitmap(&self.scale, &after_endowment);
+            let after =
+                temporal_provisioning_bitmap_for_money(&self.scale, &after_endowment, money_good);
             let target = self.scale.iter().enumerate().find_map(|(index, want)| {
-                if want.kind == WantKind::Good(GOLD)
+                if want.kind == WantKind::Good(money_good)
                     && !before.get(index).copied().unwrap_or(false)
                     && after.get(index).copied().unwrap_or(false)
                     && leisure_rank.map(|rank| index < rank).unwrap_or(true)
@@ -662,16 +692,18 @@ fn labor_wage_candidates(
     payables: &[DebtContract],
     tick: Tick,
     leisure_rank: Option<usize>,
+    money_good: GoodId,
 ) -> Vec<u64> {
     let mut candidates = Vec::new();
     for (index, want) in agent.scale.iter().enumerate() {
-        if want.kind != WantKind::Good(GOLD)
+        if want.kind != WantKind::Good(money_good)
             || before.get(index).copied().unwrap_or(false)
             || !leisure_rank.map(|rank| index < rank).unwrap_or(true)
         {
             continue;
         }
-        let wage = wage_needed_for_gold_rank(agent, receivables, payables, tick, index);
+        let wage =
+            wage_needed_for_money_rank(agent, receivables, payables, tick, index, money_good);
         if wage > 0 {
             candidates.push(wage);
         }
@@ -681,17 +713,18 @@ fn labor_wage_candidates(
     candidates
 }
 
-fn wage_needed_for_gold_rank(
+fn wage_needed_for_money_rank(
     agent: &Agent,
     receivables: &[DebtContract],
     payables: &[DebtContract],
     tick: Tick,
     target: usize,
+    money_good: GoodId,
 ) -> u64 {
     let Some(want) = agent.scale.get(target) else {
         return 0;
     };
-    let required = gold_required_through_rank(&agent.scale, target);
+    let required = money_required_through_rank(&agent.scale, target, money_good);
     let temporal_adjustment = match want.horizon {
         Horizon::Now | Horizon::Next => 0,
         Horizon::Later(horizon) => {
@@ -705,11 +738,15 @@ fn wage_needed_for_gold_rank(
         .saturating_sub(agent.gold.0)
 }
 
-fn gold_required_through_rank(scale: &[crate::agent::Want], target: usize) -> u64 {
+fn money_required_through_rank(
+    scale: &[crate::agent::Want],
+    target: usize,
+    money_good: GoodId,
+) -> u64 {
     scale
         .iter()
         .take(target.saturating_add(1))
-        .filter(|want| want.kind == WantKind::Good(GOLD))
+        .filter(|want| want.kind == WantKind::Good(money_good))
         .map(|want| u64::from(want.qty))
         .fold(0u64, u64::saturating_add)
 }

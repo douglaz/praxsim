@@ -250,11 +250,30 @@ impl MoneySystem {
             .unwrap_or(Gold::ZERO)
     }
 
+    pub fn validate_specie_credit(&self, agent: AgentId, amount: Gold) -> Result<(), MoneyError> {
+        if amount == Gold::ZERO {
+            return Ok(());
+        }
+        let public_specie = self
+            .balance(agent)
+            .map(|balance| balance.public_specie)
+            .unwrap_or(Gold::ZERO);
+        public_specie
+            .checked_add(amount)
+            .ok_or(MoneyError::Overflow)?;
+        self.base
+            .commodity_base
+            .checked_add(amount)
+            .ok_or(MoneyError::Overflow)?;
+        Ok(())
+    }
+
     pub fn credit_specie(&mut self, agent: AgentId, amount: Gold) -> Result<(), MoneyError> {
         if amount == Gold::ZERO {
             self.ensure_balance(agent);
             return Ok(());
         }
+        self.validate_specie_credit(agent, amount)?;
         let mut balance = self.balance(agent).cloned().unwrap_or(AgentMoneyBalance {
             agent,
             ..AgentMoneyBalance::default()
@@ -270,6 +289,56 @@ impl MoneySystem {
             .ok_or(MoneyError::Overflow)?;
         self.set_balance(balance);
         self.base.commodity_base = commodity_base;
+        Ok(())
+    }
+
+    pub fn validate_specie_debit(&self, agent: AgentId, amount: Gold) -> Result<(), MoneyError> {
+        if amount == Gold::ZERO {
+            return Ok(());
+        }
+        let public_specie = self
+            .balance(agent)
+            .map(|balance| balance.public_specie)
+            .unwrap_or(Gold::ZERO);
+        if public_specie < amount {
+            return Err(MoneyError::InsufficientFunds {
+                agent,
+                requested: amount,
+                available: public_specie,
+            });
+        }
+        self.base
+            .commodity_base
+            .checked_sub(amount)
+            .ok_or(MoneyError::ReconciliationFailed)?;
+        Ok(())
+    }
+
+    pub fn debit_specie(&mut self, agent: AgentId, amount: Gold) -> Result<(), MoneyError> {
+        if amount == Gold::ZERO {
+            self.ensure_balance(agent);
+            return Ok(());
+        }
+        self.validate_specie_debit(agent, amount)?;
+        let mut balance = self
+            .balance(agent)
+            .cloned()
+            .ok_or(MoneyError::AgentNotFound(agent))?;
+        balance.public_specie =
+            balance
+                .public_specie
+                .checked_sub(amount)
+                .ok_or(MoneyError::InsufficientFunds {
+                    agent,
+                    requested: amount,
+                    available: balance.public_specie,
+                })?;
+        self.base.commodity_base = self
+            .base
+            .commodity_base
+            .checked_sub(amount)
+            .ok_or(MoneyError::ReconciliationFailed)?;
+        self.set_balance(balance);
         Ok(())
     }
 

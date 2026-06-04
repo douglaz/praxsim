@@ -1,7 +1,7 @@
 //! Ordinal appraisal for a whole borrow-build-sell-repay project bundle.
 
 use crate::agent::{AgentId, Want, WantKind};
-use crate::agio::{want_provisioned_temporally, TemporalEndowment};
+use crate::agio::{want_provisioned_temporally_for_money, TemporalEndowment};
 use crate::capital::ProjectLineId;
 use crate::good::{Gold, GoodId, Horizon, Stock, GOLD};
 use crate::project::Tick;
@@ -44,6 +44,15 @@ pub fn appraise_project_bundle(
     candidate: &ProjectBundleCandidate,
     plan: ProjectPlanId,
 ) -> Option<ProjectBundleQuote> {
+    appraise_project_bundle_for_money(endowment, candidate, plan, GOLD)
+}
+
+pub fn appraise_project_bundle_for_money(
+    endowment: &ProjectBundleEndowment<'_>,
+    candidate: &ProjectBundleCandidate,
+    plan: ProjectPlanId,
+    money_good: GoodId,
+) -> Option<ProjectBundleQuote> {
     if candidate.owner.0 == 0
         || candidate.present_advance == Gold::ZERO
         || candidate.expected_revenue == Gold::ZERO
@@ -58,14 +67,17 @@ pub fn appraise_project_bundle(
     let bundle_stock = stock_after_inputs(endowment.stock, &candidate.input_goods)?;
     let first_due = candidate.present_advance.0;
     let upper_due = candidate.expected_revenue.0;
-    let (_, first_target) = bundle_accepts_due(endowment, candidate, &bundle_stock, first_due)?;
+    let (_, first_target) =
+        bundle_accepts_due(endowment, candidate, &bundle_stock, first_due, money_good)?;
 
     let mut low = first_due;
     let mut high = upper_due;
     let mut target_rank = first_target;
     while low < high {
         let mid = low + (high - low).div_ceil(2);
-        if let Some((_, target)) = bundle_accepts_due(endowment, candidate, &bundle_stock, mid) {
+        if let Some((_, target)) =
+            bundle_accepts_due(endowment, candidate, &bundle_stock, mid, money_good)
+        {
             low = mid;
             target_rank = target;
         } else {
@@ -87,6 +99,7 @@ fn bundle_accepts_due(
     candidate: &ProjectBundleCandidate,
     bundle_stock: &Stock,
     future_due: u64,
+    money_good: GoodId,
 ) -> Option<(Gold, usize)> {
     let future_due = Gold(future_due);
     if future_due >= candidate.expected_revenue {
@@ -100,7 +113,7 @@ fn bundle_accepts_due(
         payables: endowment.payables,
         tick: endowment.tick,
     };
-    let baseline_provided = provisioning_bitmap(endowment.scale, &baseline);
+    let baseline_provided = provisioning_bitmap(endowment.scale, &baseline, money_good);
 
     let project_receivable = hypothetical_contract(
         candidate.owner,
@@ -127,16 +140,16 @@ fn bundle_accepts_due(
         payables: &payables,
         tick: endowment.tick,
     };
-    let bundle_provided = provisioning_bitmap(endowment.scale, &bundle);
+    let bundle_provided = provisioning_bitmap(endowment.scale, &bundle, money_good);
 
     endowment
         .scale
         .iter()
         .enumerate()
         .find_map(|(index, want)| {
-            let future_gold_want = want.kind == WantKind::Good(GOLD)
+            let future_money_want = want.kind == WantKind::Good(money_good)
                 && matches!(want.horizon, Horizon::Later(later) if u32::from(later) >= candidate.loan_horizon);
-            if future_gold_want
+            if future_money_want
                 && !baseline_provided.get(index).copied().unwrap_or(false)
                 && bundle_provided.get(index).copied().unwrap_or(false)
                 && preserved_above_target(&baseline_provided, &bundle_provided, index)
@@ -148,9 +161,13 @@ fn bundle_accepts_due(
         })
 }
 
-fn provisioning_bitmap(scale: &[Want], endowment: &TemporalEndowment<'_>) -> Vec<bool> {
+fn provisioning_bitmap(
+    scale: &[Want],
+    endowment: &TemporalEndowment<'_>,
+    money_good: GoodId,
+) -> Vec<bool> {
     (0..scale.len())
-        .map(|index| want_provisioned_temporally(scale, index, endowment))
+        .map(|index| want_provisioned_temporally_for_money(scale, index, endowment, money_good))
         .collect()
 }
 

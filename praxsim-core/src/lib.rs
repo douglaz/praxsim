@@ -7,6 +7,7 @@
 pub mod agent;
 pub mod agio;
 pub mod bank;
+pub mod barter;
 pub mod bundle;
 pub mod cantillon;
 pub mod capital;
@@ -16,6 +17,7 @@ pub mod good;
 pub mod issuer;
 pub mod ledger;
 pub mod market;
+pub mod menger;
 pub mod metrics;
 pub mod money;
 pub mod project;
@@ -71,15 +73,17 @@ mod tests {
         ]
     }
 
-    fn m4_decision_sources() -> [(&'static str, &'static str); 9] {
+    fn m4_decision_sources() -> [(&'static str, &'static str); 11] {
         [
             ("agent.rs", include_str!("agent.rs")),
             ("agio.rs", include_str!("agio.rs")),
             ("bank.rs", include_str!("bank.rs")),
+            ("barter.rs", include_str!("barter.rs")),
             ("bundle.rs", include_str!("bundle.rs")),
             ("capital.rs", include_str!("capital.rs")),
             ("factor.rs", include_str!("factor.rs")),
             ("market.rs", include_str!("market.rs")),
+            ("menger.rs", include_str!("menger.rs")),
             ("timemarket.rs", include_str!("timemarket.rs")),
             ("issuer.rs", include_str!("issuer.rs")),
         ]

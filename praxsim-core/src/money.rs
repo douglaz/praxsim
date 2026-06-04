@@ -1,12 +1,17 @@
 //! Designated commodity money and monetary-regime markers.
 
 use crate::good::GoodId;
+use crate::menger::MengerianEmergence;
 
 pub trait MoneyRegime {
-    fn money_good(&self) -> GoodId;
+    fn current_money_good(&self) -> Option<GoodId>;
 
     fn is_money_good(&self, good: GoodId) -> bool {
-        self.money_good() == good
+        self.current_money_good() == Some(good)
+    }
+
+    fn saleability_bps(&self, _good: GoodId) -> Option<u16> {
+        None
     }
 }
 
@@ -15,9 +20,95 @@ pub struct DesignatedMoney {
     pub good: GoodId,
 }
 
-impl MoneyRegime for DesignatedMoney {
-    fn money_good(&self) -> GoodId {
+impl DesignatedMoney {
+    pub fn money_good(&self) -> GoodId {
         self.good
+    }
+}
+
+impl MoneyRegime for DesignatedMoney {
+    fn current_money_good(&self) -> Option<GoodId> {
+        Some(self.good)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MarketMoneyConfig {
+    Designated(DesignatedMoney),
+    /// Phase A configuration for commodity-money emergence.
+    ///
+    /// This is intentionally inert in the existing runner until the Phase B V2
+    /// barter/promotion loop is wired.
+    Emergent(MengerianConfig),
+}
+
+impl MoneyRegime for MarketMoneyConfig {
+    fn current_money_good(&self) -> Option<GoodId> {
+        match self {
+            Self::Designated(money) => money.current_money_good(),
+            Self::Emergent(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MarketMoneyState {
+    Designated(DesignatedMoney),
+    /// Runtime emergence state for the Phase B V2 runner.
+    ///
+    /// Phase A constructs this state for sizing and pure tracker tests only.
+    Emergent(MengerianEmergence),
+}
+
+impl MarketMoneyState {
+    pub fn from_config(config: MarketMoneyConfig) -> Self {
+        match config {
+            MarketMoneyConfig::Designated(money) => Self::Designated(money),
+            MarketMoneyConfig::Emergent(config) => Self::Emergent(MengerianEmergence::new(config)),
+        }
+    }
+}
+
+impl MoneyRegime for MarketMoneyState {
+    fn current_money_good(&self) -> Option<GoodId> {
+        match self {
+            Self::Designated(money) => money.current_money_good(),
+            Self::Emergent(emergence) => emergence.current_money_good(),
+        }
+    }
+
+    fn saleability_bps(&self, good: GoodId) -> Option<u16> {
+        match self {
+            Self::Designated(money) => money.saleability_bps(good),
+            Self::Emergent(emergence) => emergence.saleability_bps(good),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MengerianConfig {
+    pub candidate_goods: Vec<GoodId>,
+    pub min_total_acceptances: u32,
+    pub promotion_threshold_bps: u16,
+    pub lead_margin_bps: u16,
+    pub min_acceptor_agents: u16,
+    pub min_counterpart_goods: u16,
+    pub stability_ticks: u8,
+    pub indirect_min_acceptance_share_bps: u16,
+}
+
+impl Default for MengerianConfig {
+    fn default() -> Self {
+        Self {
+            candidate_goods: Vec::new(),
+            min_total_acceptances: 12,
+            promotion_threshold_bps: 4_500,
+            lead_margin_bps: 1_500,
+            min_acceptor_agents: 3,
+            min_counterpart_goods: 2,
+            stability_ticks: 2,
+            indirect_min_acceptance_share_bps: 3_000,
+        }
     }
 }
 

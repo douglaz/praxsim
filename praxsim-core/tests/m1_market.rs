@@ -1,8 +1,8 @@
 use praxsim_core::agent::{Agent, AgentId, Role, Want, WantKind};
 use praxsim_core::expect::PriceBelief;
-use praxsim_core::good::{Gold, GoodId, Horizon, Stock, FOOD, GOLD, NET, WOOD};
+use praxsim_core::good::{Gold, GoodId, Horizon, Stock, FOOD, GOLD, NET, SALT, WOOD};
 use praxsim_core::market::{Order, OrderBook, OrderSide, Reservations};
-use praxsim_core::money::DesignatedMoney;
+use praxsim_core::money::{DesignatedMoney, MarketMoneyConfig};
 use praxsim_core::project::builtin_recipes;
 use praxsim_core::record::MarketRecord;
 use praxsim_core::scenario::{builtin_market_scenario, MarketScenario, ScenarioName};
@@ -186,7 +186,7 @@ fn market_record_tracks_custom_goods_generically() {
         ],
         recipes: Vec::new(),
         events: Vec::new(),
-        money: DesignatedMoney { good: GOLD },
+        money: MarketMoneyConfig::Designated(DesignatedMoney { good: GOLD }),
     };
     let mut society = Society::from_scenario(scenario);
 
@@ -226,7 +226,7 @@ fn market_posts_in_agent_id_order_not_vector_order() {
         ],
         recipes: builtin_recipes(),
         events: Vec::new(),
-        money: DesignatedMoney { good: GOLD },
+        money: MarketMoneyConfig::Designated(DesignatedMoney { good: GOLD }),
     };
     let mut society = Society::from_scenario(scenario);
 
@@ -279,7 +279,7 @@ fn unchanged_shaded_limit_preserves_resting_time_priority() {
         ],
         recipes: builtin_recipes(),
         events: Vec::new(),
-        money: DesignatedMoney { good: GOLD },
+        money: MarketMoneyConfig::Designated(DesignatedMoney { good: GOLD }),
     };
     let mut society = Society::from_scenario(scenario);
 
@@ -311,7 +311,7 @@ fn society_direct_labor_respects_leisure_rank() {
         )],
         recipes: builtin_recipes(),
         events: Vec::new(),
-        money: DesignatedMoney { good: GOLD },
+        money: MarketMoneyConfig::Designated(DesignatedMoney { good: GOLD }),
     };
     let mut society = Society::from_scenario(scenario);
     society.agents[0].labor_capacity = 1;
@@ -355,9 +355,9 @@ fn live_ask_reserve_is_not_consumed_next_tick() {
         }],
         recipes: builtin_recipes(),
         events: Vec::new(),
-        money: DesignatedMoney {
+        money: MarketMoneyConfig::Designated(DesignatedMoney {
             good: praxsim_core::good::GOLD,
-        },
+        }),
     };
     let mut society = Society::from_scenario(scenario);
     society.step();
@@ -389,7 +389,7 @@ fn live_bid_reserved_gold_does_not_satisfy_gold_wants_next_tick() {
         )],
         recipes: builtin_recipes(),
         events: Vec::new(),
-        money: DesignatedMoney { good: GOLD },
+        money: MarketMoneyConfig::Designated(DesignatedMoney { good: GOLD }),
     };
     let mut society = Society::from_scenario(scenario);
 
@@ -418,7 +418,7 @@ fn overreserved_live_bid_is_canceled_before_it_can_rest() {
         )],
         recipes: builtin_recipes(),
         events: Vec::new(),
-        money: DesignatedMoney { good: GOLD },
+        money: MarketMoneyConfig::Designated(DesignatedMoney { good: GOLD }),
     };
     let mut society = Society::from_scenario(scenario);
 
@@ -471,7 +471,7 @@ fn filled_trade_cancels_other_quotes_that_lost_reservation() {
         ],
         recipes: builtin_recipes(),
         events: Vec::new(),
-        money: DesignatedMoney { good: GOLD },
+        money: MarketMoneyConfig::Designated(DesignatedMoney { good: GOLD }),
     };
     let mut society = Society::from_scenario(scenario);
 
@@ -481,6 +481,181 @@ fn filled_trade_cancels_other_quotes_that_lost_reservation() {
     assert_eq!(society.trades[0].good, FOOD);
     assert_eq!(society.agents[0].stock.get(WOOD), 1);
     assert_eq!(society.reservations.reserved_stock(AgentId(1), WOOD), 0);
+}
+
+#[test]
+fn designated_non_gold_money_protects_money_wants_when_bidding() {
+    let scenario = MarketScenario {
+        name: "designated-salt-money",
+        scenario: ScenarioName::MarketPriceDiscovery,
+        seed: 1,
+        periods: 1,
+        agents: vec![
+            market_test_agent(
+                1,
+                Gold(2),
+                stock_with(0, 0, 0),
+                wants(&[
+                    (WantKind::Good(SALT), Horizon::Now, 1),
+                    (WantKind::Good(FOOD), Horizon::Next, 1),
+                ]),
+                Gold(3),
+            ),
+            market_test_agent(
+                2,
+                Gold::ZERO,
+                stock_with(1, 0, 0),
+                wants(&[(WantKind::Good(SALT), Horizon::Later(1), 1)]),
+                Gold(1),
+            ),
+        ],
+        recipes: builtin_recipes(),
+        events: Vec::new(),
+        money: MarketMoneyConfig::Designated(DesignatedMoney { good: SALT }),
+    };
+    let mut society = Society::from_scenario(scenario);
+
+    society.step();
+
+    assert!(society.books.iter().all(|book| book.good != SALT));
+    assert_eq!(society.trades.len(), 1);
+    assert_eq!(society.trades[0].good, FOOD);
+    assert_eq!(society.trades[0].price, Gold(1));
+    assert_eq!(society.agents[0].gold, Gold(1));
+    assert!(society.agents[0].scale[0].satisfied);
+}
+
+#[test]
+fn initial_designated_money_stock_moves_to_money_balance() {
+    let mut stock = Stock::new(6);
+    stock.add(SALT, 2);
+    let scenario = MarketScenario {
+        name: "designated-salt-stock",
+        scenario: ScenarioName::MarketPriceDiscovery,
+        seed: 1,
+        periods: 1,
+        agents: vec![Agent {
+            id: AgentId(1),
+            scale: vec![Want {
+                kind: WantKind::Good(SALT),
+                horizon: Horizon::Now,
+                qty: 2,
+                satisfied: false,
+            }],
+            stock,
+            gold: Gold::ZERO,
+            labor_capacity: 0,
+            hunger_deficit: 0,
+            roles: vec![Role::Trader],
+            expect: Vec::new(),
+        }],
+        recipes: Vec::new(),
+        events: Vec::new(),
+        money: MarketMoneyConfig::Designated(DesignatedMoney { good: SALT }),
+    };
+
+    let mut society = Society::from_scenario(scenario);
+
+    assert_eq!(society.agents[0].gold, Gold(2));
+    assert_eq!(society.agents[0].stock.get(SALT), 0);
+    society.step();
+    assert!(society.agents[0].scale[0].satisfied);
+}
+
+#[test]
+fn direct_recipes_produce_designated_money_good_as_balance() {
+    let scenario = MarketScenario {
+        name: "food-money-no-stock-production",
+        scenario: ScenarioName::MarketPriceDiscovery,
+        seed: 1,
+        periods: 1,
+        agents: vec![Agent {
+            id: AgentId(1),
+            scale: vec![Want {
+                kind: WantKind::Good(FOOD),
+                horizon: Horizon::Now,
+                qty: 1,
+                satisfied: false,
+            }],
+            stock: Stock::new(3),
+            gold: Gold::ZERO,
+            labor_capacity: 1,
+            hunger_deficit: 0,
+            roles: vec![Role::Household],
+            expect: Vec::new(),
+        }],
+        recipes: builtin_recipes(),
+        events: Vec::new(),
+        money: MarketMoneyConfig::Designated(DesignatedMoney { good: FOOD }),
+    };
+    let mut society = Society::from_scenario(scenario);
+
+    society.step();
+
+    assert_eq!(society.agents[0].gold, Gold(2));
+    assert_eq!(society.agents[0].stock.get(FOOD), 0);
+    assert!(society.agents[0].scale[0].satisfied);
+}
+
+#[test]
+fn direct_recipes_can_produce_designated_money_for_later_wants() {
+    let scenario = MarketScenario {
+        name: "food-money-later-production",
+        scenario: ScenarioName::MarketPriceDiscovery,
+        seed: 1,
+        periods: 1,
+        agents: vec![Agent {
+            id: AgentId(1),
+            scale: vec![Want {
+                kind: WantKind::Good(FOOD),
+                horizon: Horizon::Later(1),
+                qty: 1,
+                satisfied: false,
+            }],
+            stock: Stock::new(3),
+            gold: Gold::ZERO,
+            labor_capacity: 1,
+            hunger_deficit: 0,
+            roles: vec![Role::Household],
+            expect: Vec::new(),
+        }],
+        recipes: builtin_recipes(),
+        events: Vec::new(),
+        money: MarketMoneyConfig::Designated(DesignatedMoney { good: FOOD }),
+    };
+    let mut society = Society::from_scenario(scenario);
+
+    society.step();
+
+    assert_eq!(society.agents[0].gold, Gold(2));
+    assert_eq!(society.agents[0].stock.get(FOOD), 0);
+    assert!(society.agents[0].scale[0].satisfied);
+}
+
+#[test]
+fn stock_only_custom_goods_get_market_books() {
+    let custom = GoodId(9);
+    let mut stock = Stock::new(custom.0);
+    stock.add(custom, 1);
+    let scenario = MarketScenario {
+        name: "stock-only-custom-good",
+        scenario: ScenarioName::MarketPriceDiscovery,
+        seed: 1,
+        periods: 1,
+        agents: vec![market_test_agent(
+            1,
+            Gold::ZERO,
+            stock,
+            wants(&[(WantKind::Good(GOLD), Horizon::Later(1), 1)]),
+            Gold(1),
+        )],
+        recipes: Vec::new(),
+        events: Vec::new(),
+        money: MarketMoneyConfig::Designated(DesignatedMoney { good: GOLD }),
+    };
+    let society = Society::from_scenario(scenario);
+
+    assert!(society.books.iter().any(|book| book.good == custom));
 }
 
 #[test]

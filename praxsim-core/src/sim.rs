@@ -1,7 +1,7 @@
 //! The world, tick loop, and ordinal action planner.
 
 use crate::agent::{Agent, TickProvisions, WantKind};
-use crate::good::{GoodId, Horizon, FOOD, NET, WOOD};
+use crate::good::{Gold, GoodId, Horizon, FOOD, NET, WOOD};
 use crate::project::{
     abandon_project, advance_project, complete_project_if_ready, find_template, recipe_reach,
     start_project, Project, ProjectId, ProjectState, ProjectTemplate, ProjectTemplateId, Reach,
@@ -337,7 +337,13 @@ impl World {
                             provisions,
                             rank,
                             recipe.output_good,
-                        ) && recipe_inputs_available_for_rank(&self.agent, recipe, provisions, rank)
+                        ) && recipe_inputs_available_for_rank(
+                            &self.agent,
+                            recipe,
+                            provisions,
+                            rank,
+                            None,
+                        )
                     })
                     .is_some()
                 {
@@ -567,6 +573,42 @@ pub(crate) fn direct_recipe_candidates(
     provisions: &TickProvisions,
     include_cut_wood: bool,
 ) -> Vec<DirectRecipeCandidate> {
+    direct_recipe_candidates_with_durable_output(
+        agent,
+        recipes,
+        remaining_labor,
+        provisions,
+        include_cut_wood,
+        None,
+    )
+}
+
+pub(crate) fn direct_recipe_candidates_for_money(
+    agent: &Agent,
+    recipes: &[Recipe],
+    remaining_labor: u32,
+    provisions: &TickProvisions,
+    include_cut_wood: bool,
+    money_good: GoodId,
+) -> Vec<DirectRecipeCandidate> {
+    direct_recipe_candidates_with_durable_output(
+        agent,
+        recipes,
+        remaining_labor,
+        provisions,
+        include_cut_wood,
+        Some(money_good),
+    )
+}
+
+fn direct_recipe_candidates_with_durable_output(
+    agent: &Agent,
+    recipes: &[Recipe],
+    remaining_labor: u32,
+    provisions: &TickProvisions,
+    include_cut_wood: bool,
+    money_good: Option<GoodId>,
+) -> Vec<DirectRecipeCandidate> {
     let mut candidates = Vec::new();
     for (recipe_id, action, tie_break) in [
         (
@@ -592,15 +634,21 @@ pub(crate) fn direct_recipe_candidates(
         else {
             continue;
         };
+        let reach = if money_good == Some(recipe.output_good) {
+            Reach::Distant
+        } else {
+            recipe_reach(recipe)
+        };
         if let Some(rank) = first_provisionable_good_in_reach(
             agent,
             recipe.output_good,
-            recipe_reach(recipe),
+            reach,
             recipe.output_qty,
             provisions,
         )
-        .filter(|rank| recipe_inputs_available_for_rank(agent, recipe, provisions, *rank))
-        {
+        .filter(|rank| {
+            recipe_inputs_available_for_rank(agent, recipe, provisions, *rank, money_good)
+        }) {
             candidates.push(DirectRecipeCandidate {
                 action,
                 rank,
@@ -612,6 +660,7 @@ pub(crate) fn direct_recipe_candidates(
     candidates
 }
 
+#[cfg(test)]
 pub(crate) fn execute_direct_recipe_for_agent(
     agent: &mut Agent,
     recipes: &[Recipe],
@@ -619,22 +668,70 @@ pub(crate) fn execute_direct_recipe_for_agent(
     rank: usize,
     provisions: &mut TickProvisions,
 ) -> Option<u32> {
+    execute_direct_recipe_for_agent_with_money(agent, recipes, recipe_id, rank, provisions, None)
+}
+
+pub(crate) fn execute_direct_recipe_for_agent_for_money(
+    agent: &mut Agent,
+    recipes: &[Recipe],
+    recipe_id: RecipeId,
+    rank: usize,
+    provisions: &mut TickProvisions,
+    money_good: GoodId,
+) -> Option<u32> {
+    execute_direct_recipe_for_agent_with_money(
+        agent,
+        recipes,
+        recipe_id,
+        rank,
+        provisions,
+        Some(money_good),
+    )
+}
+
+fn execute_direct_recipe_for_agent_with_money(
+    agent: &mut Agent,
+    recipes: &[Recipe],
+    recipe_id: RecipeId,
+    rank: usize,
+    provisions: &mut TickProvisions,
+    money_good: Option<GoodId>,
+) -> Option<u32> {
     let recipe = recipe_can_run_base_for(agent, recipes, recipe_id, agent.labor_capacity)?.clone();
     if let Some((good, qty)) = recipe.input_good {
-        if available_after_current_provisions_before_rank(agent, provisions, good, rank) < qty {
-            return None;
-        }
-        if !agent.stock.remove(good, qty) {
-            return None;
+        if Some(good) == money_good {
+            if available_money_after_current_provisions_before_rank(agent, provisions, good, rank)
+                < qty
+            {
+                return None;
+            }
+            agent.gold = agent.gold.checked_sub(Gold(u64::from(qty)))?;
+        } else {
+            if available_after_current_provisions_before_rank(agent, provisions, good, rank) < qty {
+                return None;
+            }
+            if !agent.stock.remove(good, qty) {
+                return None;
+            }
         }
     }
+
+    let reach = agent
+        .scale
+        .get(rank)
+        .filter(|want| {
+            want.kind == WantKind::Good(recipe.output_good)
+                && matches!(want.horizon, Horizon::Later(_))
+        })
+        .map(|_| Reach::Distant)
+        .unwrap_or_else(|| recipe_reach(&recipe));
 
     agent.stock.add(recipe.output_good, recipe.output_qty);
     provide_output(
         agent,
         recipe.output_good,
         recipe.output_qty,
-        recipe_reach(&recipe),
+        reach,
         provisions,
     );
     Some(recipe.labor)
@@ -785,11 +882,34 @@ fn recipe_inputs_available_for_rank(
     recipe: &Recipe,
     provisions: &TickProvisions,
     rank: usize,
+    money_good: Option<GoodId>,
 ) -> bool {
     let Some((good, qty)) = recipe.input_good else {
         return true;
     };
-    available_after_current_provisions_before_rank(agent, provisions, good, rank) >= qty
+    if Some(good) == money_good {
+        available_money_after_current_provisions_before_rank(agent, provisions, good, rank) >= qty
+    } else {
+        available_after_current_provisions_before_rank(agent, provisions, good, rank) >= qty
+    }
+}
+
+fn available_money_after_current_provisions_before_rank(
+    agent: &Agent,
+    provisions: &TickProvisions,
+    money_good: GoodId,
+    before_rank: usize,
+) -> u32 {
+    let protected = agent
+        .scale
+        .iter()
+        .enumerate()
+        .take(before_rank)
+        .filter(|(_, want)| want.kind == WantKind::Good(money_good))
+        .map(|(index, want)| u64::from(provisions.remaining_for(index, want.qty)))
+        .fold(0u64, u64::saturating_add);
+    let available = agent.gold.0.saturating_sub(protected);
+    u32::try_from(available).unwrap_or(u32::MAX)
 }
 
 fn reserved_qty(reservations: &[(GoodId, u32)], good: GoodId) -> u32 {
@@ -911,13 +1031,46 @@ fn next_project_id_after_existing(projects: &[Project]) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::World;
-    use crate::agent::{Agent, AgentId, Want, WantKind};
-    use crate::good::{Horizon, Stock, FOOD, NET, WOOD};
+    use crate::agent::{Agent, AgentId, Role, Want, WantKind};
+    use crate::good::{Gold, Horizon, Stock, FOOD, NET, WOOD};
     use crate::project::{
         build_net_template, builtin_project_templates, builtin_recipes, Project, ProjectId,
         ProjectState, RecipeId, Tick,
     };
     use crate::scenario::{Event, EventKind, Scenario};
+
+    #[test]
+    fn direct_recipe_execution_can_provision_selected_later_output() {
+        let mut agent = Agent {
+            id: AgentId(1),
+            scale: vec![Want {
+                kind: WantKind::Good(FOOD),
+                horizon: Horizon::Later(1),
+                qty: 1,
+                satisfied: false,
+            }],
+            stock: Stock::new(3),
+            labor_capacity: 1,
+            hunger_deficit: 0,
+            gold: Gold::ZERO,
+            roles: vec![Role::Household],
+            expect: Vec::new(),
+        };
+        let recipes = builtin_recipes();
+        let (_, mut provisions) = agent.consume_now_wants_with_provisions();
+
+        let labor = super::execute_direct_recipe_for_agent(
+            &mut agent,
+            &recipes,
+            RecipeId::GatherFood,
+            0,
+            &mut provisions,
+        );
+
+        assert_eq!(labor, Some(1));
+        assert!(provisions.provided[0]);
+        assert!(agent.scale[0].satisfied);
+    }
 
     #[test]
     fn labor_stops_when_leisure_outranks_work() {

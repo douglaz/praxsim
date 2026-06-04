@@ -7,7 +7,7 @@ use crate::expect::PriceBelief;
 use crate::good::{Gold, Horizon, Stock, FOOD, GOLD, NET, WOOD};
 use crate::issuer::IssuerPolicy;
 use crate::ledger::{BankId, IssuerId};
-use crate::money::{DesignatedMoney, Regime, ReserveRatioBps};
+use crate::money::{DesignatedMoney, MarketMoneyConfig, Regime, ReserveRatioBps};
 use crate::project::{
     build_net_template, builtin_project_templates, builtin_recipes, Project, ProjectId,
     ProjectState, ProjectTemplate, Recipe, RecipeId, Tick,
@@ -153,7 +153,7 @@ pub struct MarketScenario {
     pub agents: Vec<Agent>,
     pub recipes: Vec<Recipe>,
     pub events: Vec<Event>,
-    pub money: DesignatedMoney,
+    pub money: MarketMoneyConfig,
 }
 
 #[derive(Clone, Debug)]
@@ -482,7 +482,7 @@ fn market_barterish_gold() -> MarketScenario {
         ],
         recipes: builtin_recipes(),
         events: Vec::new(),
-        money: DesignatedMoney { good: GOLD },
+        money: MarketMoneyConfig::Designated(DesignatedMoney { good: GOLD }),
     }
 }
 
@@ -572,7 +572,7 @@ fn market_price_discovery() -> MarketScenario {
         ],
         recipes: builtin_recipes(),
         events: Vec::new(),
-        money: DesignatedMoney { good: GOLD },
+        money: MarketMoneyConfig::Designated(DesignatedMoney { good: GOLD }),
     }
 }
 
@@ -615,7 +615,7 @@ fn market_no_mutual_benefit() -> MarketScenario {
         ],
         recipes: builtin_recipes(),
         events: Vec::new(),
-        money: DesignatedMoney { good: GOLD },
+        money: MarketMoneyConfig::Designated(DesignatedMoney { good: GOLD }),
     }
 }
 
@@ -653,7 +653,7 @@ fn time_market_basic() -> MarketScenario {
         ],
         recipes: Vec::new(),
         events: Vec::new(),
-        money: DesignatedMoney { good: GOLD },
+        money: MarketMoneyConfig::Designated(DesignatedMoney { good: GOLD }),
     }
 }
 
@@ -666,7 +666,7 @@ fn roundabout_capital() -> MarketScenario {
         agents: roundabout_agents(1),
         recipes: Vec::new(),
         events: Vec::new(),
-        money: DesignatedMoney { good: GOLD },
+        money: MarketMoneyConfig::Designated(DesignatedMoney { good: GOLD }),
     }
 }
 
@@ -729,7 +729,7 @@ fn borrow_to_build() -> MarketScenario {
         ],
         recipes: Vec::new(),
         events: Vec::new(),
-        money: DesignatedMoney { good: GOLD },
+        money: MarketMoneyConfig::Designated(DesignatedMoney { good: GOLD }),
     }
 }
 
@@ -744,7 +744,7 @@ fn sound_money_100pct() -> MarketScenario {
         agents,
         recipes: Vec::new(),
         events: Vec::new(),
-        money: DesignatedMoney { good: GOLD },
+        money: MarketMoneyConfig::Designated(DesignatedMoney { good: GOLD }),
     }
 }
 
@@ -788,7 +788,7 @@ fn fractional_reserve() -> MarketScenario {
                 },
             },
         ],
-        money: DesignatedMoney { good: GOLD },
+        money: MarketMoneyConfig::Designated(DesignatedMoney { good: GOLD }),
     }
 }
 
@@ -887,7 +887,7 @@ fn fiat_credit_expansion() -> MarketScenario {
                 },
             },
         ],
-        money: DesignatedMoney { good: GOLD },
+        money: MarketMoneyConfig::Designated(DesignatedMoney { good: GOLD }),
     }
 }
 
@@ -961,7 +961,7 @@ fn cantillon_spot_market(name: ScenarioName) -> MarketScenario {
         ],
         recipes: Vec::new(),
         events: Vec::new(),
-        money: DesignatedMoney { good: GOLD },
+        money: MarketMoneyConfig::Designated(DesignatedMoney { good: GOLD }),
     }
 }
 

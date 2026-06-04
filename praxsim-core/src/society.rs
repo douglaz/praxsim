@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::agent::{Agent, AgentId, Role, TickProvisions, WantKind};
 use crate::agio::AgioSchedule;
 use crate::bank::{Bank, BankPolicy};
-use crate::bundle::{appraise_project_bundle, ProjectBundleCandidate, ProjectBundleEndowment};
+use crate::bundle::{
+    appraise_project_bundle_for_money, ProjectBundleCandidate, ProjectBundleEndowment,
+};
 use crate::cantillon::{CantillonReceipt, CantillonRouter};
 use crate::capital::{
     abandon_project, aggregate_input_goods, borrow_to_build_line, builtin_project_lines,
@@ -25,7 +27,7 @@ use crate::metrics::{
     cumulative_project_profit, proxy_trades_from_schedules, structure_length_ticks_x100,
     weighted_loan_bps, MetricObservationAccumulator, MetricObservationInput,
 };
-use crate::money::{DesignatedMoney, MoneyRegime, Regime};
+use crate::money::{MarketMoneyConfig, MarketMoneyState, MoneyRegime, Regime};
 use crate::project::{Recipe, RecipeId, Tick};
 use crate::purpose::{CreditLender, CreditSource, DebtPurpose, LoanPurpose, ProjectPlanId};
 use crate::record::{
@@ -34,7 +36,10 @@ use crate::record::{
 use crate::rng::Rng;
 use crate::scenario::{Event, EventKind, MarketScenario, ScenarioKind, ScenarioName};
 use crate::shadow::ShadowSeries;
-use crate::sim::{direct_recipe_candidates, execute_direct_recipe_for_agent, DirectRecipeAction};
+use crate::sim::{
+    direct_recipe_candidates_for_money, execute_direct_recipe_for_agent_for_money,
+    DirectRecipeAction,
+};
 use crate::timemarket::{
     settle_due_debts, settle_due_debts_m3, DebtContract, DebtId, DebtState, LoanM3Context,
     LoanOrder, LoanOrderBook, LoanReservations, LoanSide, LoanTrade,
@@ -93,10 +98,29 @@ struct ProjectCounts {
     labor_advanced: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProjectInputDebit {
+    Stock(GoodId, u32),
+    Money(Gold),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StagedMoneyTransfer {
+    after_debit_gold: Gold,
+    final_gold: Gold,
+    ledger_debit: Option<Gold>,
+    ledger_credit: Option<Gold>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct AgentDebtView {
     receivables: Vec<DebtContract>,
     payables: Vec<DebtContract>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SocietyStepError {
+    EmergentMoneyDeferred,
 }
 
 pub struct Society {
@@ -147,7 +171,8 @@ pub struct Society {
     tick_fiat_fiscal_issued_by_issuer: Vec<(crate::ledger::IssuerId, Gold)>,
     tick_bank_loan_trades: u32,
     tick_fiat_loan_trades: u32,
-    money: DesignatedMoney,
+    money: MarketMoneyState,
+    legacy_runner_enabled: bool,
     market_goods: Vec<GoodId>,
     max_good_id: u16,
     live_quotes: Vec<LiveQuote>,
@@ -168,7 +193,10 @@ pub struct Society {
 impl Society {
     pub fn from_scenario(scenario: MarketScenario) -> Self {
         let market_goods = market_goods_for(&scenario);
-        let max_good_id = max_good_id(&market_goods, scenario.money.money_good());
+        let max_good_id = max_good_id(&market_goods, &scenario.money);
+        let money_good = scenario.money.current_money_good();
+        let uses_emergent_money = matches!(&scenario.money, MarketMoneyConfig::Emergent(_));
+        let money = MarketMoneyState::from_config(scenario.money);
         let books = market_goods.iter().copied().map(OrderBook::new).collect();
         let scenario_kind = scenario.scenario.kind();
         let regime = scenario.scenario.regime();
@@ -177,18 +205,24 @@ impl Society {
             ScenarioKind::MarketM2 | ScenarioKind::MarketM3
         );
         let m3_enabled = scenario_kind == ScenarioKind::MarketM3;
-        let agents = scenario.agents;
+        let mut agents = scenario.agents;
+        let initial_money_migrated = migrate_initial_money_stock(&mut agents, money_good);
+        assert!(
+            initial_money_migrated,
+            "initial designated money stock must fit in spendable balances"
+        );
         let banks = banks_for_scenario(scenario.scenario);
         let issuers = issuers_for_scenario(scenario.scenario);
         let initial_agents = agents.clone();
         let money_system = if m3_enabled {
             Some(
                 MoneySystem::from_agents_with_banks(&agents, &banks)
-                    .expect("M3 initial bank deposits must fit agent spendable balances"),
+                    .expect("M3 initial bank deposits must fit in spendable balances"),
             )
         } else {
             None
         };
+        let legacy_runner_enabled = !uses_emergent_money && (!m3_enabled || money_system.is_some());
         let reservations = Reservations::new(&agents, max_good_id);
         let agent_order = agent_order_for(&agents);
         let agent_index = agent_index_for(&agents);
@@ -239,7 +273,8 @@ impl Society {
             tick_fiat_fiscal_issued_by_issuer: Vec::new(),
             tick_bank_loan_trades: 0,
             tick_fiat_loan_trades: 0,
-            money: scenario.money,
+            money,
+            legacy_runner_enabled,
             market_goods,
             max_good_id,
             live_quotes: Vec::new(),
@@ -258,9 +293,16 @@ impl Society {
         }
     }
 
-    pub fn run(&mut self, periods: u64) {
+    pub fn try_run(&mut self, periods: u64) -> Result<(), SocietyStepError> {
         for _ in 0..periods {
-            self.step();
+            self.try_step()?;
+        }
+        Ok(())
+    }
+
+    pub fn run(&mut self, periods: u64) {
+        match self.try_run(periods) {
+            Ok(()) | Err(SocietyStepError::EmergentMoneyDeferred) => {}
         }
     }
 
@@ -362,19 +404,40 @@ impl Society {
         self.m3_shadow_attached = true;
     }
 
-    pub fn step(&mut self) {
+    pub fn try_step(&mut self) -> Result<(), SocietyStepError> {
+        if !self.legacy_runner_enabled {
+            return Err(SocietyStepError::EmergentMoneyDeferred);
+        }
         if self.m3_enabled {
             self.step_m3();
-            return;
+            return Ok(());
         }
         if self.m2_enabled {
             self.step_m2();
-            return;
+            return Ok(());
         }
         self.step_m1();
+        Ok(())
+    }
+
+    /// Advance the market society by one tick.
+    ///
+    /// Phase A exposes `try_step` for typed rejection of emergent-money
+    /// scenarios until the Phase B V2 runner is wired.
+    pub fn step(&mut self) {
+        match self.try_step() {
+            Ok(()) | Err(SocietyStepError::EmergentMoneyDeferred) => {}
+        }
+    }
+
+    fn legacy_money_good(&self) -> GoodId {
+        self.money
+            .current_money_good()
+            .expect("legacy market runner requires a current money good")
     }
 
     fn step_m1(&mut self) {
+        let money_good = self.legacy_money_good();
         self.tick_labor_used.clear();
         self.apply_events();
         let expired_orders = self.purge_expired_orders();
@@ -383,10 +446,12 @@ impl Society {
             let index = self.agent_order[order_pos];
             let reserved_assets = self.take_reserved_assets(index);
             self.agents[index].clear_satisfaction();
-            self.agents[index].recompute_satisfaction();
-            let (_, mut provisions) = self.agents[index].consume_now_wants_with_provisions();
-            self.allocate_direct_labor(index, &mut provisions);
-            self.agents[index].recompute_satisfaction_with_provisions(&provisions);
+            self.agents[index].recompute_satisfaction_for_money(money_good);
+            let (_, mut provisions) =
+                self.agents[index].consume_now_wants_with_provisions_for_money(money_good);
+            self.allocate_direct_labor(index, &mut provisions, money_good);
+            self.agents[index]
+                .recompute_satisfaction_with_provisions_for_money(&provisions, money_good);
             self.restore_reserved_assets(index, reserved_assets);
         }
 
@@ -432,6 +497,7 @@ impl Society {
     }
 
     fn run_m3_tick(&mut self) -> M2Record {
+        let money_good = self.legacy_money_good();
         self.tick_labor_used.clear();
         self.tick_self_funded_project_starts.clear();
         self.tick_credit_retired = Gold::ZERO;
@@ -471,26 +537,28 @@ impl Society {
             let index = self.agent_order[order_pos];
             let reserved_assets = self.take_reserved_assets(index);
             self.agents[index].clear_satisfaction();
-            self.agents[index].recompute_satisfaction();
-            let (_, mut provisions) = self.agents[index].consume_now_wants_with_provisions();
+            self.agents[index].recompute_satisfaction_for_money(money_good);
+            let (_, mut provisions) =
+                self.agents[index].consume_now_wants_with_provisions_for_money(money_good);
             let consumed_provisions = provisions.clone();
-            self.allocate_direct_labor(index, &mut provisions);
+            self.allocate_direct_labor(index, &mut provisions, money_good);
             self.record_metric_consumption(index, &consumed_provisions);
-            self.agents[index].recompute_satisfaction_with_provisions(&provisions);
+            self.agents[index]
+                .recompute_satisfaction_with_provisions_for_money(&provisions, money_good);
             self.restore_reserved_assets(index, reserved_assets);
         }
 
         self.mature_waiting_projects();
-        let schedules = self.agent_schedules();
-        self.abandon_unviable_projects(&schedules);
+        let schedules = self.agent_schedules(money_good);
+        self.abandon_unviable_projects(&schedules, money_good);
         self.labor_book.purge_invalid_hires(
             &mut self.labor_reservations,
             &self.m2_projects,
             &self.project_lines,
         );
         let labor_trade_start = self.labor_trades.len();
-        self.plan_projects_and_hire(&schedules);
-        self.post_labor_asks();
+        self.plan_projects_and_hire(&schedules, money_good);
+        self.post_labor_asks(money_good);
         let tick_labor_trades = self.labor_trades[labor_trade_start..].to_vec();
 
         self.cancel_changed_live_quotes();
@@ -510,11 +578,11 @@ impl Society {
         self.observe_tick_trades(&tick_trades);
         self.nudge_unfilled_quotes(&filled);
 
-        let loan_schedules = self.agent_schedules();
+        let loan_schedules = self.agent_schedules(money_good);
         let proxy_trades = proxy_trades_from_schedules(self.tick.0, &loan_schedules);
         let natural_rate_proxy_bps = weighted_loan_bps(&proxy_trades);
         let loan_trade_start = self.loan_trades.len();
-        self.post_loan_orders_m3(&loan_schedules);
+        self.post_loan_orders_m3(&loan_schedules, money_good);
         let tick_loan_trades = self.loan_trades[loan_trade_start..].to_vec();
         self.record_credit_cantillon_receipts(&tick_loan_trades);
         let (bank_credit_issued, bank_loan_trades) = bank_credit_stats(&tick_loan_trades);
@@ -546,6 +614,7 @@ impl Society {
     }
 
     fn run_m2_tick(&mut self) -> M2Record {
+        let money_good = self.legacy_money_good();
         self.tick_labor_used.clear();
         self.tick_self_funded_project_starts.clear();
         self.apply_events();
@@ -563,24 +632,26 @@ impl Society {
             let index = self.agent_order[order_pos];
             let reserved_assets = self.take_reserved_assets(index);
             self.agents[index].clear_satisfaction();
-            self.agents[index].recompute_satisfaction();
-            let (_, mut provisions) = self.agents[index].consume_now_wants_with_provisions();
-            self.allocate_direct_labor(index, &mut provisions);
-            self.agents[index].recompute_satisfaction_with_provisions(&provisions);
+            self.agents[index].recompute_satisfaction_for_money(money_good);
+            let (_, mut provisions) =
+                self.agents[index].consume_now_wants_with_provisions_for_money(money_good);
+            self.allocate_direct_labor(index, &mut provisions, money_good);
+            self.agents[index]
+                .recompute_satisfaction_with_provisions_for_money(&provisions, money_good);
             self.restore_reserved_assets(index, reserved_assets);
         }
 
         self.mature_waiting_projects();
-        let schedules = self.agent_schedules();
-        self.abandon_unviable_projects(&schedules);
+        let schedules = self.agent_schedules(money_good);
+        self.abandon_unviable_projects(&schedules, money_good);
         self.labor_book.purge_invalid_hires(
             &mut self.labor_reservations,
             &self.m2_projects,
             &self.project_lines,
         );
         let labor_trade_start = self.labor_trades.len();
-        self.plan_projects_and_hire(&schedules);
-        self.post_labor_asks();
+        self.plan_projects_and_hire(&schedules, money_good);
+        self.post_labor_asks(money_good);
         let tick_labor_trades = self.labor_trades[labor_trade_start..].to_vec();
 
         self.cancel_changed_live_quotes();
@@ -600,11 +671,11 @@ impl Society {
         self.observe_tick_trades(&tick_trades);
         self.nudge_unfilled_quotes(&filled);
 
-        let loan_schedules = self.agent_schedules();
+        let loan_schedules = self.agent_schedules(money_good);
         let proxy_trades = proxy_trades_from_schedules(self.tick.0, &loan_schedules);
         let natural_rate_proxy_bps = weighted_loan_bps(&proxy_trades);
         let loan_trade_start = self.loan_trades.len();
-        self.post_loan_orders(&loan_schedules);
+        self.post_loan_orders(&loan_schedules, money_good);
         let tick_loan_trades = self.loan_trades[loan_trade_start..].to_vec();
         let market_rate_bps = weighted_loan_bps(&tick_loan_trades);
         let rate_gap_bps = match (natural_rate_proxy_bps, market_rate_bps) {
@@ -624,13 +695,17 @@ impl Society {
         )
     }
 
-    pub fn total_gold(&self) -> Gold {
+    pub fn total_money_balance(&self) -> Gold {
         if let Some(money_system) = &self.money_system {
             return money_system.base.commodity_base;
         }
         self.agents
             .iter()
             .fold(Gold::ZERO, |total, agent| total.saturating_add(agent.gold))
+    }
+
+    pub fn total_gold(&self) -> Gold {
+        self.total_money_balance()
     }
 
     pub fn total_stock(&self, good: GoodId) -> u32 {
@@ -780,7 +855,12 @@ impl Society {
         expired
     }
 
-    fn allocate_direct_labor(&mut self, index: usize, provisions: &mut TickProvisions) {
+    fn allocate_direct_labor(
+        &mut self,
+        index: usize,
+        provisions: &mut TickProvisions,
+        money_good: GoodId,
+    ) {
         let agent_id = self.agents[index].id;
         let mut remaining = self.agents[index]
             .labor_capacity
@@ -788,13 +868,15 @@ impl Society {
             .saturating_sub(self.tick_labor_used(agent_id));
         let mut used = 0u32;
         while remaining > 0 {
-            self.agents[index].recompute_satisfaction_with_provisions(provisions);
-            let Some(candidate) = direct_recipe_candidates(
+            self.agents[index]
+                .recompute_satisfaction_with_provisions_for_money(provisions, money_good);
+            let Some(candidate) = direct_recipe_candidates_for_money(
                 &self.agents[index],
                 &self.recipes,
                 remaining,
                 provisions,
                 true,
+                money_good,
             )
             .into_iter()
             .next() else {
@@ -807,20 +889,62 @@ impl Society {
             {
                 break;
             }
-            let recipe_id = match candidate.action {
-                DirectRecipeAction::GatherFood => RecipeId::GatherFood,
-                DirectRecipeAction::CutWood => RecipeId::CutWood,
-                DirectRecipeAction::FishWithNet => RecipeId::FishWithNet,
+            let recipe_id = direct_recipe_action_recipe_id(candidate.action);
+            let output = direct_recipe_output(&self.recipes, recipe_id);
+            let input = direct_recipe_input(&self.recipes, recipe_id);
+            let money_input = input
+                .filter(|(good, qty)| *good == money_good && *qty > 0)
+                .map(|(_, qty)| Gold(u64::from(qty)))
+                .unwrap_or(Gold::ZERO);
+            let money_output_qty = output
+                .filter(|(good, qty)| *good == money_good && *qty > 0)
+                .map(|(_, qty)| qty)
+                .unwrap_or(0);
+            if money_output_qty > 0
+                && self.agents[index]
+                    .stock
+                    .get(money_good)
+                    .checked_add(money_output_qty)
+                    .is_none()
+            {
+                break;
             };
-            let Some(labor) = execute_direct_recipe_for_agent(
+            let money_output = Gold(u64::from(money_output_qty));
+            let staged_money = if money_input > Gold::ZERO || money_output > Gold::ZERO {
+                let Some(staged) =
+                    self.stage_agent_money_transfer(index, money_input, money_output)
+                else {
+                    break;
+                };
+                Some(staged)
+            } else {
+                None
+            };
+            let Some(labor) = execute_direct_recipe_for_agent_for_money(
                 &mut self.agents[index],
                 &self.recipes,
                 recipe_id,
                 candidate.rank,
                 provisions,
+                money_good,
             ) else {
                 break;
             };
+            if let Some(staged) = staged_money {
+                if self.agents[index].gold != staged.after_debit_gold {
+                    break;
+                }
+                if money_output_qty > 0
+                    && !self.agents[index]
+                        .stock
+                        .remove(money_good, money_output_qty)
+                {
+                    break;
+                }
+                if !self.commit_agent_money_transfer(index, staged) {
+                    break;
+                }
+            }
             if labor == 0 || labor > remaining {
                 break;
             }
@@ -832,16 +956,192 @@ impl Society {
         }
     }
 
+    fn credit_agent_money(&mut self, agent_index: usize, amount: Gold) -> bool {
+        let Some((new_gold, ledger_credit)) = self.stage_agent_money_credit(agent_index, amount)
+        else {
+            return false;
+        };
+        self.commit_agent_money_credit(agent_index, new_gold, ledger_credit);
+        true
+    }
+
+    fn stage_agent_money_credit(
+        &self,
+        agent_index: usize,
+        amount: Gold,
+    ) -> Option<(Gold, Option<Gold>)> {
+        if amount == Gold::ZERO {
+            return self.agents.get(agent_index).map(|agent| (agent.gold, None));
+        }
+        let agent = self.agents.get(agent_index)?;
+        let new_gold = agent.gold.checked_add(amount)?;
+        let ledger_credit = if self.m3_enabled {
+            self.money_system
+                .as_ref()?
+                .validate_specie_credit(agent.id, amount)
+                .ok()?;
+            Some(amount)
+        } else {
+            None
+        };
+        Some((new_gold, ledger_credit))
+    }
+
+    fn stage_agent_money_debit(
+        &self,
+        agent_index: usize,
+        amount: Gold,
+    ) -> Option<(Gold, Option<Gold>)> {
+        if amount == Gold::ZERO {
+            return self.agents.get(agent_index).map(|agent| (agent.gold, None));
+        }
+        let agent = self.agents.get(agent_index)?;
+        let new_gold = agent.gold.checked_sub(amount)?;
+        let ledger_debit = if self.m3_enabled {
+            self.money_system
+                .as_ref()?
+                .validate_specie_debit(agent.id, amount)
+                .ok()?;
+            Some(amount)
+        } else {
+            None
+        };
+        Some((new_gold, ledger_debit))
+    }
+
+    fn stage_agent_money_transfer(
+        &self,
+        agent_index: usize,
+        debit: Gold,
+        credit: Gold,
+    ) -> Option<StagedMoneyTransfer> {
+        let agent = self.agents.get(agent_index)?;
+        let after_debit_gold = agent.gold.checked_sub(debit)?;
+        let final_gold = after_debit_gold.checked_add(credit)?;
+
+        let (ledger_debit, ledger_credit) = if self.m3_enabled {
+            let money_system = self.money_system.as_ref()?;
+            if debit > Gold::ZERO {
+                money_system.validate_specie_debit(agent.id, debit).ok()?;
+            }
+            if credit > Gold::ZERO {
+                let public_specie = money_system
+                    .balance_snapshot(agent.id)
+                    .map(|balance| balance.public_specie)
+                    .unwrap_or(Gold::ZERO);
+                public_specie.checked_sub(debit)?.checked_add(credit)?;
+                money_system
+                    .base
+                    .commodity_base
+                    .checked_sub(debit)?
+                    .checked_add(credit)?;
+            }
+            (
+                (debit > Gold::ZERO).then_some(debit),
+                (credit > Gold::ZERO).then_some(credit),
+            )
+        } else {
+            (None, None)
+        };
+
+        Some(StagedMoneyTransfer {
+            after_debit_gold,
+            final_gold,
+            ledger_debit,
+            ledger_credit,
+        })
+    }
+
+    fn commit_agent_money_credit(
+        &mut self,
+        agent_index: usize,
+        new_gold: Gold,
+        ledger_credit: Option<Gold>,
+    ) {
+        if let Some(amount) = ledger_credit {
+            let agent = self.agents[agent_index].id;
+            self.money_system
+                .as_mut()
+                .expect("M3 money credit preflight requires a money system")
+                .credit_specie(agent, amount)
+                .expect("M3 money credit was preflighted");
+        }
+        if let Some(agent) = self.agents.get_mut(agent_index) {
+            agent.gold = new_gold;
+        }
+    }
+
+    fn commit_agent_money_transfer(
+        &mut self,
+        agent_index: usize,
+        staged: StagedMoneyTransfer,
+    ) -> bool {
+        if let Some(amount) = staged.ledger_debit {
+            let agent = self.agents[agent_index].id;
+            let Some(money_system) = self.money_system.as_mut() else {
+                return false;
+            };
+            if money_system.debit_specie(agent, amount).is_err() {
+                return false;
+            }
+        }
+        if let Some(amount) = staged.ledger_credit {
+            let agent = self.agents[agent_index].id;
+            self.money_system
+                .as_mut()
+                .expect("M3 money credit preflight requires a money system")
+                .credit_specie(agent, amount)
+                .expect("M3 money credit was preflighted");
+        }
+        if let Some(agent) = self.agents.get_mut(agent_index) {
+            agent.gold = staged.final_gold;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn commit_agent_money_debit(
+        &mut self,
+        agent_index: usize,
+        new_gold: Gold,
+        ledger_debit: Option<Gold>,
+    ) -> bool {
+        if let Some(amount) = ledger_debit {
+            let agent = self.agents[agent_index].id;
+            let Some(money_system) = self.money_system.as_mut() else {
+                return false;
+            };
+            if money_system.debit_specie(agent, amount).is_err() {
+                return false;
+            }
+            if let Some(agent) = self.agents.get_mut(agent_index) {
+                agent.gold = new_gold;
+                true
+            } else {
+                false
+            }
+        } else if let Some(agent) = self.agents.get_mut(agent_index) {
+            agent.gold = new_gold;
+            true
+        } else {
+            false
+        }
+    }
+
     fn ensure_bid(&mut self, agent_index: usize, good: GoodId, filled: &mut Vec<FillKey>) {
         if self.money.is_money_good(good) {
             return;
         }
+        let Some(money_good) = self.money.current_money_good() else {
+            return;
+        };
         let existing = self.find_live_quote(self.agents[agent_index].id, OrderSide::Bid, good);
         let Some(agent) = self.available_agent(agent_index, existing) else {
             self.cancel_existing(existing);
             return;
         };
-        let Some(reservation) = agent.reservation_bid(good, 1) else {
+        let Some(reservation) = agent.reservation_bid_for_money(good, 1, money_good) else {
             self.cancel_existing(existing);
             return;
         };
@@ -869,6 +1169,9 @@ impl Society {
         if self.money.is_money_good(good) {
             return;
         }
+        let Some(money_good) = self.money.current_money_good() else {
+            return;
+        };
         let existing = self.find_live_quote(self.agents[agent_index].id, OrderSide::Ask, good);
         let Some(agent) = self.available_agent(agent_index, existing) else {
             self.cancel_existing(existing);
@@ -878,7 +1181,7 @@ impl Society {
             self.cancel_existing(existing);
             return;
         }
-        let Some(reservation) = agent.reservation_ask(good, 1) else {
+        let Some(reservation) = agent.reservation_ask_for_money(good, 1, money_good) else {
             self.cancel_existing(existing);
             return;
         };
@@ -1082,6 +1385,9 @@ impl Society {
 
     fn live_quote_changed(&self, quote_index: usize) -> bool {
         let quote = self.live_quotes[quote_index];
+        let Some(money_good) = self.money.current_money_good() else {
+            return true;
+        };
         let Some(agent_index) = self.agent_index_for(quote.agent) else {
             return true;
         };
@@ -1091,14 +1397,18 @@ impl Society {
         let belief = belief_for(&self.agents[agent_index], quote.good);
         match quote.side {
             OrderSide::Bid => {
-                let Some(reservation) = agent.reservation_bid(quote.good, quote.qty) else {
+                let Some(reservation) =
+                    agent.reservation_bid_for_money(quote.good, quote.qty, money_good)
+                else {
                     return true;
                 };
                 let limit = belief.shade_bid(reservation).min(agent.gold);
                 quote.reservation != reservation || quote.limit != limit || limit == Gold::ZERO
             }
             OrderSide::Ask => {
-                let Some(reservation) = agent.reservation_ask(quote.good, quote.qty) else {
+                let Some(reservation) =
+                    agent.reservation_ask_for_money(quote.good, quote.qty, money_good)
+                else {
                     return true;
                 };
                 let limit = belief.shade_ask(reservation);
@@ -1183,6 +1493,7 @@ impl Society {
     }
 
     fn mature_waiting_projects(&mut self) {
+        let money_good = self.money.current_money_good();
         let mut lots = Vec::new();
         for project in &mut self.m2_projects {
             if let Some(lot) = mature_project(project, self.tick) {
@@ -1190,6 +1501,28 @@ impl Society {
             }
         }
         for lot in lots {
+            if money_good == Some(lot.good) {
+                if let Some(agent_index) = self.agent_index_for(lot.owner) {
+                    let proceeds = Gold(u64::from(lot.qty_remaining));
+                    if self.credit_agent_money(agent_index, proceeds) {
+                        if let Some(project) = self
+                            .m2_projects
+                            .iter_mut()
+                            .find(|project| project.id == lot.project)
+                        {
+                            project.state = M2ProjectState::Sold;
+                        }
+                        self.project_revenue = self.project_revenue.saturating_add(proceeds);
+                        self.project_output_lots.push(ProjectOutputLot {
+                            qty_remaining: 0,
+                            proceeds,
+                            ..lot
+                        });
+                        self.release_completed_project_reserves();
+                        continue;
+                    }
+                }
+            }
             if let Some(agent_index) = self.agent_index_for(lot.owner) {
                 self.agents[agent_index]
                     .stock
@@ -1199,7 +1532,7 @@ impl Society {
         }
     }
 
-    fn agent_schedules(&self) -> Vec<(AgentId, AgioSchedule)> {
+    fn agent_schedules(&self, money_good: GoodId) -> Vec<(AgentId, AgioSchedule)> {
         let debt_views = self.agent_debt_views();
         self.agent_order
             .iter()
@@ -1209,11 +1542,12 @@ impl Society {
                 let gold = self.free_gold_after_all_reserves(agent.id);
                 (
                     agent.id,
-                    agent.derive_agio_schedule_from_claims_at_gold(
+                    agent.derive_agio_schedule_from_claims_at_gold_for_money(
                         gold,
                         &view.receivables,
                         &view.payables,
                         self.tick,
+                        money_good,
                     ),
                 )
             })
@@ -1282,25 +1616,32 @@ impl Society {
         }
     }
 
-    fn schedule_for_agent(&self, agent: AgentId) -> Option<AgioSchedule> {
+    fn schedule_for_agent(&self, agent: AgentId, money_good: GoodId) -> Option<AgioSchedule> {
         let index = self.agent_index_for(agent)?;
         let view = self.debt_view_for_agent(agent);
         let gold = self.free_gold_after_all_reserves(agent);
-        Some(self.agents[index].derive_agio_schedule_from_claims_at_gold(
-            gold,
-            &view.receivables,
-            &view.payables,
-            self.tick,
-        ))
+        Some(
+            self.agents[index].derive_agio_schedule_from_claims_at_gold_for_money(
+                gold,
+                &view.receivables,
+                &view.payables,
+                self.tick,
+                money_good,
+            ),
+        )
     }
 
-    fn abandon_unviable_projects(&mut self, schedules: &[(AgentId, AgioSchedule)]) {
+    fn abandon_unviable_projects(
+        &mut self,
+        schedules: &[(AgentId, AgioSchedule)],
+        money_good: GoodId,
+    ) {
         let to_abandon = self
             .m2_projects
             .iter()
             .enumerate()
             .filter_map(|(index, project)| {
-                self.project_should_abandon(project, schedules)
+                self.project_should_abandon(project, schedules, money_good)
                     .then_some(index)
             })
             .collect::<Vec<_>>();
@@ -1308,9 +1649,11 @@ impl Society {
         for project_index in to_abandon {
             let owner = self.m2_projects[project_index].owner;
             let loss = if let Some(agent_index) = self.agent_index_for(owner) {
+                let mut salvage = Stock::new(self.max_good_id);
                 let project = &mut self.m2_projects[project_index];
-                let stock = &mut self.agents[agent_index].stock;
-                abandon_project(project, stock)
+                let loss = abandon_project(project, &mut salvage);
+                self.return_project_salvage(agent_index, &salvage, money_good);
+                loss
             } else {
                 let mut discarded_salvage = Stock::new(self.max_good_id);
                 abandon_project(&mut self.m2_projects[project_index], &mut discarded_salvage)
@@ -1326,10 +1669,27 @@ impl Society {
         }
     }
 
+    fn return_project_salvage(&mut self, agent_index: usize, salvage: &Stock, money_good: GoodId) {
+        for good in salvage.positive_goods() {
+            let qty = salvage.get(good);
+            if qty == 0 {
+                continue;
+            }
+            if good == money_good {
+                if !self.credit_agent_money(agent_index, Gold(u64::from(qty))) {
+                    self.agents[agent_index].stock.add(good, qty);
+                }
+            } else {
+                self.agents[agent_index].stock.add(good, qty);
+            }
+        }
+    }
+
     fn project_should_abandon(
         &self,
         project: &M2Project,
         schedules: &[(AgentId, AgioSchedule)],
+        money_good: GoodId,
     ) -> bool {
         if !matches!(
             project.state,
@@ -1346,7 +1706,8 @@ impl Society {
         {
             return true;
         }
-        let Some(schedule) = self.schedule_for_agent_from(project.owner, schedules) else {
+        let Some(schedule) = self.schedule_for_agent_from(project.owner, schedules, money_good)
+        else {
             return true;
         };
         let horizon = remaining_project_horizon(project, self.tick);
@@ -1359,17 +1720,21 @@ impl Society {
         let Some(owner_index) = self.agent_index_for(project.owner) else {
             return false;
         };
-        present_value < project_salvage_value(&self.agents[owner_index], project)
+        present_value < project_salvage_value(&self.agents[owner_index], project, Some(money_good))
     }
 
-    fn plan_projects_and_hire(&mut self, schedules: &[(AgentId, AgioSchedule)]) {
+    fn plan_projects_and_hire(
+        &mut self,
+        schedules: &[(AgentId, AgioSchedule)],
+        money_good: GoodId,
+    ) {
         for order_pos in 0..self.agent_order.len() {
             let agent_index = self.agent_order[order_pos];
             if !self.agent_can_own_project(agent_index) {
                 continue;
             }
             self.start_funded_project_plan(agent_index);
-            self.ensure_project_started(agent_index, schedules);
+            self.ensure_project_started(agent_index, schedules, money_good);
             self.post_hire_for_projects(agent_index, schedules);
         }
     }
@@ -1385,12 +1750,13 @@ impl Society {
         &mut self,
         agent_index: usize,
         schedules: &[(AgentId, AgioSchedule)],
+        money_good: GoodId,
     ) {
         let owner = self.agents[agent_index].id;
         if self.owner_has_project(owner) {
             return;
         }
-        let Some(schedule) = self.schedule_for_agent_from(owner, schedules) else {
+        let Some(schedule) = self.schedule_for_agent_from(owner, schedules, money_good) else {
             return;
         };
 
@@ -1407,24 +1773,28 @@ impl Society {
             if self.owner_has_active_project_plan_for_line(owner, line.id) {
                 continue;
             }
-            let expected_revenue = expected_revenue_for(&self.agents[agent_index], line);
+            let expected_revenue =
+                expected_revenue_for(&self.agents[agent_index], line, Some(money_good));
             // Skip any line the owner cannot value ordinally at its horizon —
             // no face-value fallback.
             let Some(present_value) = schedule.present_value(expected_revenue, line.period_len)
             else {
                 continue;
             };
-            let input_cost_basis = input_cost_basis(&self.agents[agent_index], &line.input_goods);
+            let input_cost_basis = input_cost_basis(
+                &self.agents[agent_index],
+                &line.input_goods,
+                Some(money_good),
+            );
             let expected_cost =
                 Gold(u64::from(line.required_labor)).saturating_add(input_cost_basis);
             if present_value <= expected_cost {
                 continue;
             }
             let input_goods = committed_input_goods(line);
-            if !input_goods
-                .iter()
-                .all(|(good, qty)| self.project_input_stock_available(agent_index, *good) >= *qty)
-            {
+            if !input_goods.iter().all(|(good, qty)| {
+                self.project_input_available(agent_index, *good, money_good, None) >= *qty
+            }) {
                 continue;
             }
             if !self.has_feasible_first_project_funding_step(
@@ -1465,24 +1835,11 @@ impl Society {
             return;
         };
 
-        // Commit the line's input goods by actually removing them from the
-        // owner's stock; skip the project if they are not on hand. (M2 built-in
-        // lines have no inputs, so this is a no-op for them.)
-        if !input_goods.is_empty() {
-            let mut removed_inputs = Vec::new();
-            for (good, qty) in &input_goods {
-                if self.agents[agent_index].stock.remove(*good, *qty) {
-                    removed_inputs.push((*good, *qty));
-                } else {
-                    for (removed_good, removed_qty) in removed_inputs {
-                        self.agents[agent_index]
-                            .stock
-                            .add(removed_good, removed_qty);
-                    }
-                    return;
-                }
-            }
-        }
+        let Some(_input_debits) =
+            self.commit_project_inputs(agent_index, &input_goods, money_good, None)
+        else {
+            return;
+        };
 
         let project = start_project(
             owner,
@@ -1534,10 +1891,10 @@ impl Society {
             return false;
         };
         let input_goods = committed_input_goods(&line);
-        if !input_goods
-            .iter()
-            .all(|(good, qty)| self.project_input_stock_available(agent_index, *good) >= *qty)
-        {
+        let money_good = self.legacy_money_good();
+        if !input_goods.iter().all(|(good, qty)| {
+            self.project_input_available(agent_index, *good, money_good, Some(plan_id)) >= *qty
+        }) {
             return false;
         }
         if line.required_labor > 0
@@ -1545,22 +1902,16 @@ impl Society {
         {
             return false;
         }
-        let input_cost_basis = input_cost_basis(&self.agents[agent_index], &line.input_goods);
-        if !input_goods.is_empty() {
-            let mut removed_inputs = Vec::new();
-            for (good, qty) in &input_goods {
-                if self.agents[agent_index].stock.remove(*good, *qty) {
-                    removed_inputs.push((*good, *qty));
-                } else {
-                    for (removed_good, removed_qty) in removed_inputs {
-                        self.agents[agent_index]
-                            .stock
-                            .add(removed_good, removed_qty);
-                    }
-                    return false;
-                }
-            }
-        }
+        let input_cost_basis = input_cost_basis(
+            &self.agents[agent_index],
+            &line.input_goods,
+            Some(money_good),
+        );
+        let Some(_input_debits) =
+            self.commit_project_inputs(agent_index, &input_goods, money_good, Some(plan_id))
+        else {
+            return false;
+        };
 
         let project_id = M2ProjectId(self.next_m2_project_id);
         let project = start_project(
@@ -1601,21 +1952,98 @@ impl Society {
         &self,
         agent: AgentId,
         schedules: &[(AgentId, AgioSchedule)],
+        money_good: GoodId,
     ) -> Option<AgioSchedule> {
         schedules
             .iter()
             .find(|(entry, _)| *entry == agent)
             .map(|(_, schedule)| schedule.clone())
-            .or_else(|| self.schedule_for_agent(agent))
+            .or_else(|| self.schedule_for_agent(agent, money_good))
     }
 
-    fn project_input_stock_available(&self, agent_index: usize, good: GoodId) -> u32 {
+    fn project_input_available(
+        &self,
+        agent_index: usize,
+        good: GoodId,
+        money_good: GoodId,
+        plan_id: Option<ProjectPlanId>,
+    ) -> u32 {
+        if good == money_good {
+            return self.project_money_input_available(agent_index, money_good, plan_id);
+        }
         let agent = &self.agents[agent_index];
         agent
             .stock
             .get(good)
             .saturating_sub(self.reservations.reserved_stock(agent.id, good))
-            .saturating_sub(agent.stock_reserved_for_near_wants(good))
+            .saturating_sub(agent.stock_reserved_for_near_wants_for_money(good, money_good))
+    }
+
+    fn project_money_input_available(
+        &self,
+        agent_index: usize,
+        money_good: GoodId,
+        plan_id: Option<ProjectPlanId>,
+    ) -> u32 {
+        let agent = &self.agents[agent_index];
+        let held = if self.m3_enabled {
+            self.money_system
+                .as_ref()
+                .and_then(|system| system.balance_snapshot(agent.id))
+                .map(|balance| balance.public_specie)
+                .unwrap_or(Gold::ZERO)
+        } else {
+            agent.gold
+        };
+        let reserved = self.reserved_gold_all_except_plan(agent.id, plan_id);
+        let near = agent.money_reserved_for_near_wants_for_money(money_good);
+        let available = held.saturating_sub(reserved).saturating_sub(near).0;
+        u32::try_from(available).unwrap_or(u32::MAX)
+    }
+
+    fn commit_project_inputs(
+        &mut self,
+        agent_index: usize,
+        input_goods: &[(GoodId, u32)],
+        money_good: GoodId,
+        plan_id: Option<ProjectPlanId>,
+    ) -> Option<Vec<ProjectInputDebit>> {
+        let mut debits = Vec::new();
+        for (good, qty) in input_goods {
+            if *good == money_good {
+                if self.project_input_available(agent_index, *good, money_good, plan_id) < *qty {
+                    self.rollback_project_inputs(agent_index, &debits);
+                    return None;
+                }
+                let amount = Gold(u64::from(*qty));
+                let (new_gold, ledger_debit) = self.stage_agent_money_debit(agent_index, amount)?;
+                if !self.commit_agent_money_debit(agent_index, new_gold, ledger_debit) {
+                    self.rollback_project_inputs(agent_index, &debits);
+                    return None;
+                }
+                debits.push(ProjectInputDebit::Money(amount));
+            } else if self.agents[agent_index].stock.remove(*good, *qty) {
+                debits.push(ProjectInputDebit::Stock(*good, *qty));
+            } else {
+                self.rollback_project_inputs(agent_index, &debits);
+                return None;
+            }
+        }
+        Some(debits)
+    }
+
+    fn rollback_project_inputs(&mut self, agent_index: usize, debits: &[ProjectInputDebit]) {
+        for debit in debits.iter().rev() {
+            match *debit {
+                ProjectInputDebit::Stock(good, qty) => {
+                    self.agents[agent_index].stock.add(good, qty);
+                }
+                ProjectInputDebit::Money(amount) => {
+                    let credited = self.credit_agent_money(agent_index, amount);
+                    debug_assert!(credited);
+                }
+            }
+        }
     }
 
     fn has_feasible_first_project_funding_step(
@@ -1782,7 +2210,7 @@ impl Society {
         Some(Gold(remaining_surplus.0 / u64::from(remaining_labor)))
     }
 
-    fn post_labor_asks(&mut self) {
+    fn post_labor_asks(&mut self, money_good: GoodId) {
         let debt_views = self.agent_debt_views();
         for order_pos in 0..self.agent_order.len() {
             let agent_index = self.agent_order[order_pos];
@@ -1798,11 +2226,12 @@ impl Society {
                 continue;
             }
             let view = &debt_views[agent_index];
-            let wage_limit = self.agents[agent_index].reservation_labor_ask_from_claims(
+            let wage_limit = self.agents[agent_index].reservation_labor_ask_from_claims_for_money(
                 1,
                 &view.receivables,
                 &view.payables,
                 self.tick,
+                money_good,
             );
             match (live_order, wage_limit) {
                 (Some(order), Some(wage_limit)) if order.wage_limit == wage_limit => continue,
@@ -1892,6 +2321,10 @@ impl Society {
         }
         debug_assert!(labor_used <= labor_capacity);
 
+        let Some(money_good) = self.money.current_money_good() else {
+            self.metric_consumed_goods.clear();
+            return;
+        };
         let accumulator = self
             .metric_observation_accumulator
             .as_mut()
@@ -1905,7 +2338,7 @@ impl Society {
             trades: &self.trades,
             tick_trades,
             consumed_goods: &self.metric_consumed_goods,
-            money_good: self.money.money_good(),
+            money_good,
             stock_goods: &self.market_goods,
             labor_capacity,
             labor_used,
@@ -2019,7 +2452,7 @@ impl Society {
         }
     }
 
-    fn post_loan_orders(&mut self, schedules: &[(AgentId, AgioSchedule)]) {
+    fn post_loan_orders(&mut self, schedules: &[(AgentId, AgioSchedule)], money_good: GoodId) {
         for (agent, initial_schedule) in schedules {
             if self.owner_has_forming_project(*agent) {
                 continue;
@@ -2034,7 +2467,7 @@ impl Society {
                         horizon,
                         LoanPurpose::Consumption,
                     ) {
-                        let Some(updated) = self.schedule_for_agent(*agent) else {
+                        let Some(updated) = self.schedule_for_agent(*agent, money_good) else {
                             break;
                         };
                         schedule = updated;
@@ -2042,7 +2475,7 @@ impl Society {
                 }
             }
         }
-        self.post_project_funding_borrows();
+        self.post_project_funding_borrows(money_good);
         for (agent, initial_schedule) in schedules {
             let mut schedule = initial_schedule.clone();
             for horizon in [1u8, 2, 4, 7] {
@@ -2055,7 +2488,7 @@ impl Society {
                         horizon,
                         LoanPurpose::Consumption,
                     ) {
-                        let Some(updated) = self.schedule_for_agent(*agent) else {
+                        let Some(updated) = self.schedule_for_agent(*agent, money_good) else {
                             break;
                         };
                         schedule = updated;
@@ -2065,7 +2498,7 @@ impl Society {
         }
     }
 
-    fn post_loan_orders_m3(&mut self, schedules: &[(AgentId, AgioSchedule)]) {
+    fn post_loan_orders_m3(&mut self, schedules: &[(AgentId, AgioSchedule)], money_good: GoodId) {
         for (agent, initial_schedule) in schedules {
             if self.owner_has_forming_project(*agent) {
                 continue;
@@ -2080,7 +2513,7 @@ impl Society {
                         horizon,
                         LoanPurpose::Consumption,
                     ) {
-                        let Some(updated) = self.schedule_for_agent(*agent) else {
+                        let Some(updated) = self.schedule_for_agent(*agent, money_good) else {
                             break;
                         };
                         schedule = updated;
@@ -2088,13 +2521,17 @@ impl Society {
                 }
             }
         }
-        self.post_bank_lend_orders(schedules);
-        self.post_issuer_lend_orders(schedules);
-        self.post_project_funding_borrows();
-        self.post_consumption_borrows(schedules);
+        self.post_bank_lend_orders(schedules, money_good);
+        self.post_issuer_lend_orders(schedules, money_good);
+        self.post_project_funding_borrows(money_good);
+        self.post_consumption_borrows(schedules, money_good);
     }
 
-    fn post_consumption_borrows(&mut self, schedules: &[(AgentId, AgioSchedule)]) {
+    fn post_consumption_borrows(
+        &mut self,
+        schedules: &[(AgentId, AgioSchedule)],
+        money_good: GoodId,
+    ) {
         for (agent, initial_schedule) in schedules {
             let mut schedule = initial_schedule.clone();
             for horizon in [1u8, 2, 4, 7] {
@@ -2107,7 +2544,7 @@ impl Society {
                         horizon,
                         LoanPurpose::Consumption,
                     ) {
-                        let Some(updated) = self.schedule_for_agent(*agent) else {
+                        let Some(updated) = self.schedule_for_agent(*agent, money_good) else {
                             break;
                         };
                         schedule = updated;
@@ -2117,10 +2554,10 @@ impl Society {
         }
     }
 
-    fn post_bank_lend_orders(&mut self, schedules: &[(AgentId, AgioSchedule)]) {
+    fn post_bank_lend_orders(&mut self, schedules: &[(AgentId, AgioSchedule)], money_good: GoodId) {
         let bank_ids = self.banks.iter().map(|bank| bank.id).collect::<Vec<_>>();
         for bank in bank_ids {
-            while self.post_bank_lend_order(bank, schedules) {}
+            while self.post_bank_lend_order(bank, schedules, money_good) {}
         }
     }
 
@@ -2128,6 +2565,7 @@ impl Society {
         &mut self,
         bank_id: BankId,
         schedules: &[(AgentId, AgioSchedule)],
+        money_good: GoodId,
     ) -> bool {
         let Some((bank, present, future_limit, horizon, lender, funding)) =
             self.banks.iter().find_map(|bank| {
@@ -2156,6 +2594,7 @@ impl Society {
                     future_limit,
                     bank.policy.loan_horizon,
                     schedules,
+                    money_good,
                 );
                 if live_supply >= demand {
                     return None;
@@ -2219,14 +2658,18 @@ impl Society {
         true
     }
 
-    fn post_issuer_lend_orders(&mut self, schedules: &[(AgentId, AgioSchedule)]) {
+    fn post_issuer_lend_orders(
+        &mut self,
+        schedules: &[(AgentId, AgioSchedule)],
+        money_good: GoodId,
+    ) {
         let issuer_ids = self
             .issuers
             .iter()
             .map(|issuer| issuer.id)
             .collect::<Vec<_>>();
         for issuer in issuer_ids {
-            while self.post_issuer_lend_order(issuer, schedules) {}
+            while self.post_issuer_lend_order(issuer, schedules, money_good) {}
         }
     }
 
@@ -2234,6 +2677,7 @@ impl Society {
         &mut self,
         issuer_id: crate::ledger::IssuerId,
         schedules: &[(AgentId, AgioSchedule)],
+        money_good: GoodId,
     ) -> bool {
         let Some((issuer, present, future_limit, horizon, lender, funding)) =
             self.issuers.iter().find_map(|issuer| {
@@ -2264,6 +2708,7 @@ impl Society {
                     future_limit,
                     issuer.policy.loan_horizon,
                     schedules,
+                    money_good,
                 );
                 if live_supply >= demand {
                     return None;
@@ -2333,10 +2778,16 @@ impl Society {
         future_limit: Gold,
         horizon: u8,
         schedules: &[(AgentId, AgioSchedule)],
+        money_good: GoodId,
     ) -> usize {
         self.loan_book
             .crossable_borrow_count(present, future_limit, horizon)
-            .saturating_add(self.potential_project_borrow_demand(present, future_limit, horizon))
+            .saturating_add(self.potential_project_borrow_demand(
+                present,
+                future_limit,
+                horizon,
+                money_good,
+            ))
             .saturating_add(self.potential_consumption_borrow_demand(
                 present,
                 future_limit,
@@ -2374,6 +2825,7 @@ impl Society {
         present: Gold,
         future_limit: Gold,
         horizon: u8,
+        money_good: GoodId,
     ) -> usize {
         let mut demand = 0usize;
         for order_pos in 0..self.agent_order.len() {
@@ -2398,15 +2850,16 @@ impl Society {
                 }
                 let input_goods = committed_input_goods(line);
                 if !input_goods.iter().all(|(good, qty)| {
-                    self.project_input_stock_available(agent_index, *good) >= *qty
+                    self.project_input_available(agent_index, *good, money_good, None) >= *qty
                 }) {
                     continue;
                 }
-                let Some(stock) = self.project_appraisal_stock(agent_index) else {
+                let Some(stock) = self.project_appraisal_stock(agent_index, money_good) else {
                     continue;
                 };
                 let view = self.debt_view_for_agent(owner);
-                let expected_revenue = expected_revenue_for(&self.agents[agent_index], line);
+                let expected_revenue =
+                    expected_revenue_for(&self.agents[agent_index], line, Some(money_good));
                 let loan_horizon = u32::from(line.period_len).saturating_add(5);
                 let candidate = ProjectBundleCandidate {
                     owner,
@@ -2416,6 +2869,7 @@ impl Society {
                     input_cost_basis: input_cost_basis(
                         &self.agents[agent_index],
                         &line.input_goods,
+                        Some(money_good),
                     ),
                     required_labor: line.required_labor,
                     project_period: u32::from(line.period_len),
@@ -2430,10 +2884,11 @@ impl Society {
                     payables: &view.payables,
                     tick: self.tick,
                 };
-                let Some(quote) = appraise_project_bundle(
+                let Some(quote) = appraise_project_bundle_for_money(
                     &endowment,
                     &candidate,
                     ProjectPlanId(self.next_project_plan_id),
+                    money_good,
                 ) else {
                     continue;
                 };
@@ -2516,7 +2971,7 @@ impl Society {
         true
     }
 
-    fn post_project_funding_borrows(&mut self) {
+    fn post_project_funding_borrows(&mut self, money_good: GoodId) {
         for order_pos in 0..self.agent_order.len() {
             let agent_index = self.agent_order[order_pos];
             if !self.agent_can_own_project(agent_index) {
@@ -2540,11 +2995,12 @@ impl Society {
                 }
                 let input_goods = committed_input_goods(&line);
                 if !input_goods.iter().all(|(good, qty)| {
-                    self.project_input_stock_available(agent_index, *good) >= *qty
+                    self.project_input_available(agent_index, *good, money_good, None) >= *qty
                 }) {
                     continue;
                 }
-                let expected_revenue = expected_revenue_for(&self.agents[agent_index], &line);
+                let expected_revenue =
+                    expected_revenue_for(&self.agents[agent_index], &line, Some(money_good));
                 let loan_horizon = u32::from(line.period_len).saturating_add(5);
                 let candidate = ProjectBundleCandidate {
                     owner,
@@ -2554,13 +3010,14 @@ impl Society {
                     input_cost_basis: input_cost_basis(
                         &self.agents[agent_index],
                         &line.input_goods,
+                        Some(money_good),
                     ),
                     required_labor: line.required_labor,
                     project_period: u32::from(line.period_len),
                     loan_horizon,
                     input_goods,
                 };
-                let Some(stock) = self.project_appraisal_stock(agent_index) else {
+                let Some(stock) = self.project_appraisal_stock(agent_index, money_good) else {
                     continue;
                 };
                 let view = self.debt_view_for_agent(owner);
@@ -2573,7 +3030,9 @@ impl Society {
                     payables: &view.payables,
                     tick: self.tick,
                 };
-                let Some(quote) = appraise_project_bundle(&endowment, &candidate, plan_id) else {
+                let Some(quote) =
+                    appraise_project_bundle_for_money(&endowment, &candidate, plan_id, money_good)
+                else {
                     continue;
                 };
                 let Ok(horizon) = u8::try_from(quote.loan_horizon) else {
@@ -2603,12 +3062,12 @@ impl Society {
         }
     }
 
-    fn project_appraisal_stock(&self, agent_index: usize) -> Option<Stock> {
+    fn project_appraisal_stock(&self, agent_index: usize, money_good: GoodId) -> Option<Stock> {
         let source = &self.agents[agent_index];
         let mut stock = Stock::new(self.max_good_id);
         for good in &self.market_goods {
             let reserved = self.reservations.reserved_stock(source.id, *good);
-            let near = source.stock_reserved_for_near_wants(*good);
+            let near = source.stock_reserved_for_near_wants_for_money(*good, money_good);
             let held = source.stock.get(*good);
             if reserved > held {
                 return None;
@@ -2696,7 +3155,7 @@ impl Society {
         let project_counts = self.project_counts();
         M2Record {
             tick: self.tick.0,
-            total_gold: self.total_gold(),
+            total_gold: self.total_money_balance(),
             spot_trades: u32::try_from(tick_spot_trades.len()).unwrap_or(u32::MAX),
             labor_trades: u32::try_from(tick_labor_trades.len()).unwrap_or(u32::MAX),
             loan_trades: u32::try_from(tick_loan_trades.len()).unwrap_or(u32::MAX),
@@ -2887,7 +3346,7 @@ impl Society {
     fn build_record(&self, expired_orders: u32, tick_trades: &[Trade]) -> MarketRecord {
         let mut record = MarketRecord {
             tick: self.tick.0,
-            total_gold: self.total_gold(),
+            total_gold: self.total_money_balance(),
             trades: u32::try_from(tick_trades.len()).unwrap_or(u32::MAX),
             expired_orders,
             ..MarketRecord::default()
@@ -2952,6 +3411,24 @@ impl Society {
             .saturating_add(self.loan_reservations.reserved_gold(agent))
             .saturating_add(self.labor_reservations.reserved_gold(agent))
             .saturating_add(self.reserved_project_gold(agent))
+    }
+
+    fn reserved_gold_all_except_plan(
+        &self,
+        agent: AgentId,
+        plan_id: Option<ProjectPlanId>,
+    ) -> Gold {
+        let project_reserved = match plan_id {
+            Some(plan_id) => self
+                .reserved_project_gold(agent)
+                .saturating_sub(self.reserved_project_gold_for_plan(plan_id)),
+            None => self.reserved_project_gold(agent),
+        };
+        self.reservations
+            .reserved_gold(agent)
+            .saturating_add(self.loan_reservations.reserved_gold(agent))
+            .saturating_add(self.labor_reservations.reserved_gold(agent))
+            .saturating_add(project_reserved)
     }
 
     fn free_gold_after_all_reserves(&self, agent: AgentId) -> Gold {
@@ -3355,22 +3832,38 @@ fn fiat_credit_stats(trades: &[LoanTrade]) -> (Gold, u32) {
     (issued, count)
 }
 
-fn expected_revenue_for(agent: &Agent, line: &ProjectLine) -> Gold {
+fn expected_revenue_for(agent: &Agent, line: &ProjectLine, money_good: Option<GoodId>) -> Gold {
+    if money_good == Some(line.output_good) {
+        return Gold(u64::from(line.output_qty));
+    }
     let belief = belief_for(agent, line.output_good);
     Gold(belief.expected.0.saturating_mul(u64::from(line.output_qty)))
 }
 
-fn input_cost_basis(agent: &Agent, input_goods: &[(GoodId, u32)]) -> Gold {
-    input_goods_value(agent, input_goods, 10_000)
+fn input_cost_basis(
+    agent: &Agent,
+    input_goods: &[(GoodId, u32)],
+    money_good: Option<GoodId>,
+) -> Gold {
+    input_goods_value(agent, input_goods, 10_000, money_good)
 }
 
-fn input_goods_value(agent: &Agent, input_goods: &[(GoodId, u32)], value_bps: u16) -> Gold {
+fn input_goods_value(
+    agent: &Agent,
+    input_goods: &[(GoodId, u32)],
+    value_bps: u16,
+    money_good: Option<GoodId>,
+) -> Gold {
     let value_bps = u64::from(value_bps.min(10_000));
     aggregate_input_goods(input_goods)
         .iter()
         .fold(Gold::ZERO, |total, (good, qty)| {
             let valued_qty = u64::from(*qty).saturating_mul(value_bps) / 10_000;
-            let unit_value = belief_for(agent, *good).expected;
+            let unit_value = if money_good == Some(*good) {
+                Gold(1)
+            } else {
+                belief_for(agent, *good).expected
+            };
             total.saturating_add(Gold(unit_value.0.saturating_mul(valued_qty)))
         })
 }
@@ -3380,8 +3873,13 @@ fn remaining_project_horizon(project: &M2Project, tick: Tick) -> u8 {
     u8::try_from(remaining).unwrap_or(u8::MAX)
 }
 
-fn project_salvage_value(agent: &Agent, project: &M2Project) -> Gold {
-    input_goods_value(agent, &project.input_goods_committed, project.salvage_bps)
+fn project_salvage_value(agent: &Agent, project: &M2Project, money_good: Option<GoodId>) -> Gold {
+    input_goods_value(
+        agent,
+        &project.input_goods_committed,
+        project.salvage_bps,
+        money_good,
+    )
 }
 
 fn agent_index_for(agents: &[Agent]) -> Vec<(AgentId, usize)> {
@@ -3479,6 +3977,9 @@ fn market_goods_for(scenario: &MarketScenario) -> Vec<GoodId> {
         goods.insert(good);
     }
     for agent in &scenario.agents {
+        for good in agent.stock.positive_goods() {
+            goods.insert(good);
+        }
         for want in &agent.scale {
             if let WantKind::Good(good) = want.kind {
                 goods.insert(good);
@@ -3494,18 +3995,72 @@ fn market_goods_for(scenario: &MarketScenario) -> Vec<GoodId> {
             goods.insert(good);
         }
     }
-    goods.remove(&scenario.money.money_good());
+    if let Some(money_good) = scenario.money.current_money_good() {
+        goods.remove(&money_good);
+    }
     goods.into_iter().collect()
 }
 
-fn max_good_id(market_goods: &[GoodId], money: GoodId) -> u16 {
-    market_goods
+fn max_good_id(market_goods: &[GoodId], money: &MarketMoneyConfig) -> u16 {
+    let mut max = market_goods.iter().map(|good| good.0).max().unwrap_or(0);
+    if let Some(money_good) = money.current_money_good() {
+        max = max.max(money_good.0);
+    }
+    if let MarketMoneyConfig::Emergent(config) = money {
+        for good in &config.candidate_goods {
+            max = max.max(good.0);
+        }
+    }
+    max
+}
+
+fn migrate_initial_money_stock(agents: &mut [Agent], money_good: Option<GoodId>) -> bool {
+    let Some(money_good) = money_good else {
+        return true;
+    };
+
+    for agent in agents.iter() {
+        let qty = agent.stock.get(money_good);
+        if qty > 0 && agent.gold.checked_add(Gold(u64::from(qty))).is_none() {
+            return false;
+        }
+    }
+
+    for agent in agents {
+        let qty = agent.stock.get(money_good);
+        if qty == 0 {
+            continue;
+        }
+        let removed = agent.stock.remove(money_good, qty);
+        debug_assert!(removed);
+        agent.gold = agent
+            .gold
+            .checked_add(Gold(u64::from(qty)))
+            .expect("initial money-stock migration was preflighted");
+    }
+    true
+}
+
+fn direct_recipe_action_recipe_id(action: DirectRecipeAction) -> RecipeId {
+    match action {
+        DirectRecipeAction::GatherFood => RecipeId::GatherFood,
+        DirectRecipeAction::CutWood => RecipeId::CutWood,
+        DirectRecipeAction::FishWithNet => RecipeId::FishWithNet,
+    }
+}
+
+fn direct_recipe_output(recipes: &[Recipe], recipe_id: RecipeId) -> Option<(GoodId, u32)> {
+    recipes
         .iter()
-        .copied()
-        .chain(std::iter::once(money))
-        .map(|good| good.0)
-        .max()
-        .unwrap_or(0)
+        .find(|recipe| recipe.id == recipe_id)
+        .map(|recipe| (recipe.output_good, recipe.output_qty))
+}
+
+fn direct_recipe_input(recipes: &[Recipe], recipe_id: RecipeId) -> Option<(GoodId, u32)> {
+    recipes
+        .iter()
+        .find(|recipe| recipe.id == recipe_id)
+        .and_then(|recipe| recipe.input_good)
 }
 
 fn belief_for(agent: &Agent, good: GoodId) -> PriceBelief {
@@ -3529,12 +4084,12 @@ fn belief_mut(agent: &mut Agent, good: GoodId) -> &mut PriceBelief {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::{Agent, AgentId, Role, Want};
+    use crate::agent::{Agent, AgentId, Role, Want, WantKind};
     use crate::agio::{AgioQuote, AgioSchedule};
     use crate::capital::{borrow_to_build_line, dry_fish_short_line, ProjectLineId};
     use crate::expect::PriceBelief;
-    use crate::good::{Gold, Horizon, Stock, FOOD, GOLD, WOOD};
-    use crate::money::{DesignatedMoney, ReserveRatioBps};
+    use crate::good::{Gold, Horizon, Stock, FOOD, GOLD, SALT, WOOD};
+    use crate::money::{DesignatedMoney, MarketMoneyConfig, MengerianConfig, ReserveRatioBps};
     use crate::purpose::ProjectPlanId;
     use crate::scenario::{builtin_market_scenario, MarketScenario, ScenarioName};
 
@@ -3570,8 +4125,568 @@ mod tests {
             agents: vec![agent],
             recipes: Vec::new(),
             events: Vec::new(),
-            money: DesignatedMoney { good: GOLD },
+            money: MarketMoneyConfig::Designated(DesignatedMoney { good: GOLD }),
         })
+    }
+
+    fn test_m3_society(agent: Agent, money_good: GoodId, recipes: Vec<Recipe>) -> Society {
+        Society::from_scenario(MarketScenario {
+            name: "commodity-credit-neutral",
+            scenario: ScenarioName::CommodityCreditNeutral,
+            seed: 1,
+            periods: 1,
+            agents: vec![agent],
+            recipes,
+            events: Vec::new(),
+            money: MarketMoneyConfig::Designated(DesignatedMoney { good: money_good }),
+        })
+    }
+
+    fn direct_money_recipe(output_good: GoodId, output_qty: u32) -> Recipe {
+        Recipe {
+            id: RecipeId::GatherFood,
+            name: "GatherMoneyGood",
+            labor: 1,
+            input_good: None,
+            required_tool: None,
+            output_good,
+            output_qty,
+            enabled: true,
+        }
+    }
+
+    fn direct_recipe_with_input(
+        input_good: GoodId,
+        output_good: GoodId,
+        output_qty: u32,
+    ) -> Recipe {
+        Recipe {
+            id: RecipeId::GatherFood,
+            name: "GatherWithInput",
+            labor: 1,
+            input_good: Some((input_good, 1)),
+            required_tool: None,
+            output_good,
+            output_qty,
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn emergent_money_scenarios_construct_without_designated_money() {
+        let agent = test_capitalist(Stock::new(6));
+
+        let society = Society::from_scenario(MarketScenario {
+            name: "phase-a-emergent-money",
+            scenario: ScenarioName::MarketPriceDiscovery,
+            seed: 1,
+            periods: 1,
+            agents: vec![agent],
+            recipes: Vec::new(),
+            events: Vec::new(),
+            money: MarketMoneyConfig::Emergent(MengerianConfig {
+                candidate_goods: vec![SALT],
+                ..MengerianConfig::default()
+            }),
+        });
+
+        assert_eq!(society.money.current_money_good(), None);
+        assert_eq!(society.max_good_id, SALT.0);
+    }
+
+    #[test]
+    fn emergent_money_step_wrapper_is_noop_until_phase_b() {
+        let agent = test_capitalist(Stock::new(6));
+
+        let mut society = Society::from_scenario(MarketScenario {
+            name: "phase-a-emergent-money",
+            scenario: ScenarioName::MarketPriceDiscovery,
+            seed: 1,
+            periods: 1,
+            agents: vec![agent],
+            recipes: Vec::new(),
+            events: Vec::new(),
+            money: MarketMoneyConfig::Emergent(MengerianConfig {
+                candidate_goods: vec![SALT],
+                ..MengerianConfig::default()
+            }),
+        });
+
+        society.step();
+
+        assert_eq!(society.tick, Tick(0));
+        assert!(society.records.is_empty());
+    }
+
+    #[test]
+    fn emergent_money_try_step_returns_typed_deferred_error() {
+        let agent = test_capitalist(Stock::new(6));
+
+        let mut society = Society::from_scenario(MarketScenario {
+            name: "phase-a-emergent-money",
+            scenario: ScenarioName::MarketPriceDiscovery,
+            seed: 1,
+            periods: 1,
+            agents: vec![agent],
+            recipes: Vec::new(),
+            events: Vec::new(),
+            money: MarketMoneyConfig::Emergent(MengerianConfig {
+                candidate_goods: vec![SALT],
+                ..MengerianConfig::default()
+            }),
+        });
+
+        assert_eq!(
+            society.try_step(),
+            Err(SocietyStepError::EmergentMoneyDeferred)
+        );
+        assert_eq!(
+            society.try_run(1),
+            Err(SocietyStepError::EmergentMoneyDeferred)
+        );
+    }
+
+    #[test]
+    fn initial_money_stock_overflow_blocks_migration_without_panic() {
+        let mut stock = Stock::new(6);
+        stock.add(SALT, 1);
+        let mut agent = test_capitalist(stock);
+        agent.gold = Gold(u64::MAX);
+        let mut agents = vec![agent];
+
+        assert!(!migrate_initial_money_stock(&mut agents, Some(SALT)));
+        assert_eq!(agents[0].gold, Gold(u64::MAX));
+        assert_eq!(agents[0].stock.get(SALT), 1);
+    }
+
+    #[test]
+    fn initial_money_stock_migration_failure_leaves_all_agents_unchanged() {
+        let mut first_stock = Stock::new(6);
+        first_stock.add(SALT, 1);
+        let mut first = test_capitalist(first_stock);
+        first.gold = Gold::ZERO;
+
+        let mut second_stock = Stock::new(6);
+        second_stock.add(SALT, 1);
+        let mut second = test_capitalist(second_stock);
+        second.id = AgentId(2);
+        second.gold = Gold(u64::MAX);
+
+        let mut agents = vec![first, second];
+
+        assert!(!migrate_initial_money_stock(&mut agents, Some(SALT)));
+        assert_eq!(agents[0].gold, Gold::ZERO);
+        assert_eq!(agents[0].stock.get(SALT), 1);
+        assert_eq!(agents[1].gold, Gold(u64::MAX));
+        assert_eq!(agents[1].stock.get(SALT), 1);
+    }
+
+    #[test]
+    fn non_gold_initial_money_stock_adds_to_existing_balance() {
+        let mut stock = Stock::new(6);
+        stock.add(SALT, 1);
+        let mut agent = test_capitalist(stock);
+        agent.gold = Gold(1);
+        let mut agents = vec![agent];
+
+        assert!(migrate_initial_money_stock(&mut agents, Some(SALT)));
+        assert_eq!(agents[0].gold, Gold(2));
+        assert_eq!(agents[0].stock.get(SALT), 0);
+    }
+
+    #[test]
+    fn designated_gold_initial_stock_migrates_to_money_balance() {
+        let mut stock = Stock::new(6);
+        stock.add(GOLD, 4);
+        let mut agent = test_capitalist(stock);
+        agent.gold = Gold(1);
+        let mut agents = vec![agent];
+
+        assert!(migrate_initial_money_stock(&mut agents, Some(GOLD)));
+        assert_eq!(agents[0].gold, Gold(5));
+        assert_eq!(agents[0].stock.get(GOLD), 0);
+    }
+
+    #[test]
+    fn designated_non_gold_money_stock_migrates_with_existing_balance() {
+        let mut stock = Stock::new(6);
+        stock.add(SALT, 1);
+        let mut agent = test_capitalist(stock);
+        agent.gold = Gold(1);
+
+        let society = Society::from_scenario(MarketScenario {
+            name: "salt-money-existing-balance",
+            scenario: ScenarioName::MarketPriceDiscovery,
+            seed: 1,
+            periods: 1,
+            agents: vec![agent],
+            recipes: Vec::new(),
+            events: Vec::new(),
+            money: MarketMoneyConfig::Designated(DesignatedMoney { good: SALT }),
+        });
+
+        assert_eq!(society.agents[0].gold, Gold(2));
+        assert_eq!(society.agents[0].stock.get(SALT), 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "initial designated money stock must fit in spendable balances")]
+    fn initial_money_stock_overflow_fails_during_society_construction() {
+        let mut stock = Stock::new(6);
+        stock.add(SALT, 1);
+        let mut agent = test_capitalist(stock);
+        agent.gold = Gold(u64::MAX);
+
+        let _ = Society::from_scenario(MarketScenario {
+            name: "overflowing-salt-money",
+            scenario: ScenarioName::MarketPriceDiscovery,
+            seed: 1,
+            periods: 1,
+            agents: vec![agent],
+            recipes: Vec::new(),
+            events: Vec::new(),
+            money: MarketMoneyConfig::Designated(DesignatedMoney { good: SALT }),
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "M3 initial bank deposits must fit in spendable balances")]
+    fn m3_initial_money_system_overflow_fails_loudly() {
+        let mut first = test_capitalist(Stock::new(3));
+        first.gold = Gold(u64::MAX);
+        let mut second = test_capitalist(Stock::new(3));
+        second.id = AgentId(2);
+        second.gold = Gold(1);
+        let _ = Society::from_scenario(MarketScenario {
+            name: "overflowing-m3-money",
+            scenario: ScenarioName::CommodityCreditNeutral,
+            seed: 1,
+            periods: 1,
+            agents: vec![first, second],
+            recipes: Vec::new(),
+            events: Vec::new(),
+            money: MarketMoneyConfig::Designated(DesignatedMoney { good: GOLD }),
+        });
+    }
+
+    #[test]
+    fn m2_schedules_use_designated_money_good() {
+        let mut agent = test_capitalist(Stock::new(6));
+        agent.gold = Gold(2);
+        agent.scale = scale_entries(&[(WantKind::Good(SALT), Horizon::Later(4), 4)]);
+        let society = Society::from_scenario(MarketScenario {
+            name: "salt-money-m2-schedule",
+            scenario: ScenarioName::RoundaboutCapital,
+            seed: 1,
+            periods: 1,
+            agents: vec![agent],
+            recipes: Vec::new(),
+            events: Vec::new(),
+            money: MarketMoneyConfig::Designated(DesignatedMoney { good: SALT }),
+        });
+
+        let schedules = society.agent_schedules(SALT);
+
+        assert_eq!(
+            schedules[0].1.min_future_due_for_lending(Gold(1), 4),
+            Some(Gold(2))
+        );
+    }
+
+    #[test]
+    fn m2_labor_asks_use_designated_money_good() {
+        let mut agent = test_capitalist(Stock::new(6));
+        agent.gold = Gold::ZERO;
+        agent.labor_capacity = 1;
+        agent.scale = scale_entries(&[(WantKind::Good(SALT), Horizon::Now, 1)]);
+        let mut society = Society::from_scenario(MarketScenario {
+            name: "salt-money-m2-labor",
+            scenario: ScenarioName::RoundaboutCapital,
+            seed: 1,
+            periods: 1,
+            agents: vec![agent],
+            recipes: Vec::new(),
+            events: Vec::new(),
+            money: MarketMoneyConfig::Designated(DesignatedMoney { good: SALT }),
+        });
+
+        society.post_labor_asks(SALT);
+
+        assert_eq!(
+            society
+                .labor_book
+                .live_order(AgentId(1), FactorSide::Work)
+                .map(|order| order.wage_limit),
+            Some(Gold(1))
+        );
+    }
+
+    #[test]
+    fn money_good_project_expected_revenue_is_priced_at_par() {
+        let mut agent = test_capitalist(Stock::new(6));
+        belief_mut(&mut agent, SALT).expected = Gold(99);
+        let line = ProjectLine {
+            id: ProjectLineId(77),
+            name: "SaltMoneyOutput",
+            input_goods: Vec::new(),
+            required_labor: 0,
+            period_len: 1,
+            output_good: SALT,
+            output_qty: 3,
+            salvage_bps: 5000,
+        };
+
+        assert_eq!(expected_revenue_for(&agent, &line, Some(SALT)), Gold(3));
+        assert_eq!(expected_revenue_for(&agent, &line, Some(GOLD)), Gold(297));
+    }
+
+    #[test]
+    fn money_good_project_input_values_are_priced_at_par() {
+        let mut agent = test_capitalist(Stock::new(6));
+        belief_mut(&mut agent, SALT).expected = Gold(99);
+
+        assert_eq!(input_cost_basis(&agent, &[(SALT, 3)], Some(SALT)), Gold(3));
+        assert_eq!(
+            input_goods_value(&agent, &[(SALT, 3)], 5_000, Some(SALT)),
+            Gold(1)
+        );
+        assert_eq!(
+            input_cost_basis(&agent, &[(SALT, 3)], Some(GOLD)),
+            Gold(297)
+        );
+        assert_eq!(
+            input_goods_value(&agent, &[(SALT, 3)], 5_000, Some(GOLD)),
+            Gold(99)
+        );
+    }
+
+    #[test]
+    fn money_good_project_output_moves_to_money_balance() {
+        let mut society = test_society(test_capitalist(Stock::new(3)));
+        society.m2_projects.push(M2Project {
+            id: M2ProjectId(99),
+            owner: AgentId(1),
+            line: ProjectLineId(99),
+            state: M2ProjectState::Waiting,
+            started_at: Tick(0),
+            maturity: Tick(0),
+            labor_advanced: 1,
+            input_goods_committed: Vec::new(),
+            input_cost_basis: Gold::ZERO,
+            advanced_gold: Gold(1),
+            expected_revenue: Gold(3),
+            output_good: GOLD,
+            output_qty: 3,
+            salvage_bps: 5000,
+        });
+
+        society.mature_waiting_projects();
+
+        assert_eq!(society.agents[0].gold, Gold(13));
+        assert_eq!(society.agents[0].stock.get(GOLD), 0);
+        assert_eq!(society.m2_projects[0].state, M2ProjectState::Sold);
+        assert_eq!(society.project_output_lots[0].qty_remaining, 0);
+        assert_eq!(society.project_output_lots[0].proceeds, Gold(3));
+        assert_eq!(society.project_revenue, Gold(3));
+    }
+
+    #[test]
+    fn m3_direct_money_good_output_updates_ledgers() {
+        let mut agent = test_capitalist(Stock::new(6));
+        agent.gold = Gold::ZERO;
+        agent.labor_capacity = 1;
+        agent.scale = scale_entries(&[(WantKind::Good(SALT), Horizon::Now, 1)]);
+        let mut society = test_m3_society(agent, SALT, vec![direct_money_recipe(SALT, 1)]);
+
+        society.step();
+
+        let money_system = society
+            .money_system
+            .as_ref()
+            .expect("M3 ledger is initialized");
+        assert_eq!(society.agents[0].gold, Gold(1));
+        assert_eq!(society.agents[0].stock.get(SALT), 0);
+        assert_eq!(money_system.snapshot().public_specie, Gold(1));
+        assert_eq!(money_system.base.commodity_base, Gold(1));
+        assert!(society.money_ledgers_reconcile());
+    }
+
+    #[test]
+    fn m3_direct_money_good_input_updates_ledgers() {
+        let mut agent = test_capitalist(Stock::new(6));
+        agent.gold = Gold(1);
+        agent.labor_capacity = 1;
+        agent.scale = scale_entries(&[(WantKind::Good(FOOD), Horizon::Now, 1)]);
+        let mut society =
+            test_m3_society(agent, SALT, vec![direct_recipe_with_input(SALT, FOOD, 1)]);
+
+        society.step();
+
+        let money_system = society
+            .money_system
+            .as_ref()
+            .expect("M3 ledger is initialized");
+        assert_eq!(society.agents[0].gold, Gold::ZERO);
+        assert_eq!(society.agents[0].stock.get(SALT), 0);
+        assert_eq!(society.agents[0].stock.get(FOOD), 1);
+        assert_eq!(money_system.snapshot().public_specie, Gold::ZERO);
+        assert_eq!(money_system.base.commodity_base, Gold::ZERO);
+        assert!(society.money_ledgers_reconcile());
+    }
+
+    #[test]
+    fn direct_money_good_output_does_not_run_when_money_credit_cannot_stage() {
+        let mut agent = test_capitalist(Stock::new(6));
+        agent.gold = Gold::ZERO;
+        agent.labor_capacity = 1;
+        agent.scale = scale_entries(&[(WantKind::Good(SALT), Horizon::Next, 1)]);
+        let mut rich_agent = test_capitalist(Stock::new(6));
+        rich_agent.id = AgentId(2);
+        rich_agent.gold = Gold(u64::MAX);
+        rich_agent.scale = Vec::new();
+        let mut society = Society::from_scenario(MarketScenario {
+            name: "commodity-credit-neutral",
+            scenario: ScenarioName::CommodityCreditNeutral,
+            seed: 1,
+            periods: 1,
+            agents: vec![agent, rich_agent],
+            recipes: vec![direct_money_recipe(SALT, 1)],
+            events: Vec::new(),
+            money: MarketMoneyConfig::Designated(DesignatedMoney { good: SALT }),
+        });
+
+        society.step();
+
+        assert_eq!(society.agents[0].gold, Gold::ZERO);
+        assert_eq!(society.agents[0].stock.get(SALT), 0);
+        assert_eq!(society.tick_labor_used, Vec::<(AgentId, u32)>::new());
+        assert!(!society.agents[0].scale[0].satisfied);
+        assert!(society.money_ledgers_reconcile());
+    }
+
+    #[test]
+    fn m3_project_money_good_output_updates_ledgers() {
+        let mut agent = test_capitalist(Stock::new(6));
+        agent.gold = Gold(2);
+        let mut society = test_m3_society(agent, SALT, Vec::new());
+        society.m2_projects.push(M2Project {
+            id: M2ProjectId(99),
+            owner: AgentId(1),
+            line: ProjectLineId(99),
+            state: M2ProjectState::Waiting,
+            started_at: Tick(0),
+            maturity: Tick(0),
+            labor_advanced: 1,
+            input_goods_committed: Vec::new(),
+            input_cost_basis: Gold::ZERO,
+            advanced_gold: Gold(1),
+            expected_revenue: Gold(3),
+            output_good: SALT,
+            output_qty: 3,
+            salvage_bps: 5000,
+        });
+
+        society.mature_waiting_projects();
+
+        let money_system = society
+            .money_system
+            .as_ref()
+            .expect("M3 ledger is initialized");
+        assert_eq!(society.agents[0].gold, Gold(5));
+        assert_eq!(society.agents[0].stock.get(SALT), 0);
+        assert_eq!(money_system.snapshot().public_specie, Gold(5));
+        assert_eq!(money_system.base.commodity_base, Gold(5));
+        assert_eq!(society.m2_projects[0].state, M2ProjectState::Sold);
+        assert!(society.money_ledgers_reconcile());
+    }
+
+    #[test]
+    fn m3_direct_money_good_input_and_output_apply_net_balance() {
+        let mut agent = test_capitalist(Stock::new(6));
+        agent.gold = Gold(1);
+        agent.labor_capacity = 1;
+        agent.scale = vec![Want {
+            kind: WantKind::Good(SALT),
+            horizon: Horizon::Now,
+            qty: 3,
+            satisfied: false,
+        }];
+        let mut society =
+            test_m3_society(agent, SALT, vec![direct_recipe_with_input(SALT, SALT, 2)]);
+
+        society.step();
+
+        let money_system = society
+            .money_system
+            .as_ref()
+            .expect("M3 ledger is initialized");
+        assert_eq!(society.agents[0].gold, Gold(2));
+        assert_eq!(society.agents[0].stock.get(SALT), 0);
+        assert_eq!(money_system.snapshot().public_specie, Gold(2));
+        assert_eq!(money_system.base.commodity_base, Gold(2));
+        assert!(society.money_ledgers_reconcile());
+    }
+
+    #[test]
+    fn m3_direct_money_good_input_preserves_hidden_reserved_balance() {
+        let mut agent = test_capitalist(Stock::new(6));
+        agent.gold = Gold(2);
+        agent.labor_capacity = 1;
+        agent.scale = scale_entries(&[(WantKind::Good(FOOD), Horizon::Now, 1)]);
+        let mut society =
+            test_m3_society(agent, SALT, vec![direct_recipe_with_input(SALT, FOOD, 1)]);
+        let order = Order {
+            agent: AgentId(1),
+            side: OrderSide::Bid,
+            good: FOOD,
+            limit: Gold(1),
+            qty: 1,
+            seq: 1,
+            expires_tick: 3,
+        };
+        assert!(society.reservations.reserve_order(&society.agents, &order));
+
+        society.step();
+
+        let money_system = society
+            .money_system
+            .as_ref()
+            .expect("M3 ledger is initialized");
+        assert_eq!(society.agents[0].gold, Gold(1));
+        assert_eq!(society.reservations.reserved_gold(AgentId(1)), Gold(1));
+        assert_eq!(money_system.snapshot().public_specie, Gold(1));
+        assert!(society.money_ledgers_reconcile());
+    }
+
+    #[test]
+    fn money_good_project_output_overflow_stays_as_stock_lot() {
+        let mut agent = test_capitalist(Stock::new(3));
+        agent.gold = Gold(u64::MAX);
+        let mut society = test_society(agent);
+        society.m2_projects.push(M2Project {
+            id: M2ProjectId(99),
+            owner: AgentId(1),
+            line: ProjectLineId(99),
+            state: M2ProjectState::Waiting,
+            started_at: Tick(0),
+            maturity: Tick(0),
+            labor_advanced: 1,
+            input_goods_committed: Vec::new(),
+            input_cost_basis: Gold::ZERO,
+            advanced_gold: Gold(1),
+            expected_revenue: Gold(1),
+            output_good: GOLD,
+            output_qty: 1,
+            salvage_bps: 5000,
+        });
+
+        society.mature_waiting_projects();
+
+        assert_eq!(society.agents[0].gold, Gold(u64::MAX));
+        assert_eq!(society.agents[0].stock.get(GOLD), 1);
+        assert_eq!(society.m2_projects[0].state, M2ProjectState::Mature);
+        assert_eq!(society.project_output_lots[0].qty_remaining, 1);
+        assert_eq!(society.project_output_lots[0].proceeds, Gold::ZERO);
     }
 
     fn patient_capitalist() -> Agent {
@@ -3666,6 +4781,32 @@ mod tests {
         }
     }
 
+    fn gold_input_line(qty: u32) -> ProjectLine {
+        ProjectLine {
+            id: ProjectLineId(101),
+            name: "GoldInputs",
+            input_goods: vec![(GOLD, qty)],
+            required_labor: 1,
+            period_len: 4,
+            output_good: FOOD,
+            output_qty: 9,
+            salvage_bps: 5000,
+        }
+    }
+
+    fn salt_money_input_line(qty: u32, required_labor: u32, salvage_bps: u16) -> ProjectLine {
+        ProjectLine {
+            id: ProjectLineId(102),
+            name: "SaltMoneyInputs",
+            input_goods: vec![(SALT, qty)],
+            required_labor,
+            period_len: 4,
+            output_good: FOOD,
+            output_qty: 9,
+            salvage_bps,
+        }
+    }
+
     fn funding_plan(
         id: u64,
         owner: AgentId,
@@ -3710,7 +4851,7 @@ mod tests {
         let mut society = test_society(test_capitalist(stock));
         society.project_lines = vec![duplicate_input_line()];
 
-        society.ensure_project_started(0, &project_schedule());
+        society.ensure_project_started(0, &project_schedule(), GOLD);
 
         assert!(society.m2_projects.is_empty());
         assert_eq!(society.agents[0].stock.get(WOOD), 2);
@@ -3733,7 +4874,7 @@ mod tests {
         };
         assert!(society.reservations.reserve_order(&society.agents, &ask));
 
-        society.ensure_project_started(0, &project_schedule());
+        society.ensure_project_started(0, &project_schedule(), GOLD);
 
         assert!(society.m2_projects.is_empty());
         assert_eq!(society.agents[0].stock.get(WOOD), 4);
@@ -3754,10 +4895,143 @@ mod tests {
         let mut society = test_society(agent);
         society.project_lines = vec![duplicate_input_line()];
 
-        society.ensure_project_started(0, &project_schedule());
+        society.ensure_project_started(0, &project_schedule(), GOLD);
 
         assert!(society.m2_projects.is_empty());
         assert_eq!(society.agents[0].stock.get(WOOD), 4);
+    }
+
+    #[test]
+    fn project_start_uses_designated_money_for_near_input_reserves() {
+        let mut stock = Stock::new(6);
+        stock.add(GOLD, 4);
+        let mut agent = test_capitalist(stock);
+        agent.scale = vec![Want {
+            kind: WantKind::Good(GOLD),
+            horizon: Horizon::Next,
+            qty: 1,
+            satisfied: false,
+        }];
+        let mut society = Society::from_scenario(MarketScenario {
+            name: "salt-money-gold-inputs",
+            scenario: ScenarioName::RoundaboutCapital,
+            seed: 1,
+            periods: 1,
+            agents: vec![agent],
+            recipes: Vec::new(),
+            events: Vec::new(),
+            money: MarketMoneyConfig::Designated(DesignatedMoney { good: SALT }),
+        });
+        society.project_lines = vec![gold_input_line(4)];
+
+        society.ensure_project_started(0, &project_schedule(), SALT);
+
+        assert!(society.m2_projects.is_empty());
+        assert_eq!(society.agents[0].stock.get(GOLD), 4);
+    }
+
+    #[test]
+    fn project_start_can_spend_designated_money_input_from_balance() {
+        let mut agent = test_capitalist(Stock::new(6));
+        agent.gold = Gold(2);
+        let mut society = Society::from_scenario(MarketScenario {
+            name: "salt-money-project-input",
+            scenario: ScenarioName::RoundaboutCapital,
+            seed: 1,
+            periods: 1,
+            agents: vec![agent],
+            recipes: Vec::new(),
+            events: Vec::new(),
+            money: MarketMoneyConfig::Designated(DesignatedMoney { good: SALT }),
+        });
+        society.project_lines = vec![salt_money_input_line(2, 0, 5000)];
+
+        society.ensure_project_started(0, &project_schedule(), SALT);
+
+        assert_eq!(society.m2_projects.len(), 1);
+        assert_eq!(society.agents[0].gold, Gold::ZERO);
+        assert_eq!(society.agents[0].stock.get(SALT), 0);
+        assert_eq!(
+            society.m2_projects[0].input_goods_committed,
+            vec![(SALT, 2)]
+        );
+    }
+
+    #[test]
+    fn project_start_reserves_satisfied_current_money_wants() {
+        let mut agent = test_capitalist(Stock::new(6));
+        agent.gold = Gold(2);
+        agent.scale = vec![Want {
+            kind: WantKind::Good(SALT),
+            horizon: Horizon::Now,
+            qty: 1,
+            satisfied: false,
+        }];
+        agent.recompute_satisfaction_for_money(SALT);
+        let mut society = Society::from_scenario(MarketScenario {
+            name: "salt-money-project-input",
+            scenario: ScenarioName::RoundaboutCapital,
+            seed: 1,
+            periods: 1,
+            agents: vec![agent],
+            recipes: Vec::new(),
+            events: Vec::new(),
+            money: MarketMoneyConfig::Designated(DesignatedMoney { good: SALT }),
+        });
+        society.project_lines = vec![salt_money_input_line(2, 0, 5000)];
+
+        society.ensure_project_started(0, &project_schedule(), SALT);
+
+        assert!(society.m2_projects.is_empty());
+        assert_eq!(society.agents[0].gold, Gold(2));
+        assert!(society.agents[0].scale[0].satisfied);
+    }
+
+    #[test]
+    fn m3_project_money_good_input_updates_ledgers() {
+        let mut agent = test_capitalist(Stock::new(6));
+        agent.gold = Gold(2);
+        let mut society = test_m3_society(agent, SALT, Vec::new());
+        society.project_lines = vec![salt_money_input_line(2, 0, 5000)];
+
+        society.ensure_project_started(0, &project_schedule(), SALT);
+
+        let money_system = society
+            .money_system
+            .as_ref()
+            .expect("M3 ledger is initialized");
+        assert_eq!(society.m2_projects.len(), 1);
+        assert_eq!(society.agents[0].gold, Gold::ZERO);
+        assert_eq!(money_system.snapshot().public_specie, Gold::ZERO);
+        assert_eq!(money_system.base.commodity_base, Gold::ZERO);
+        assert!(society.money_ledgers_reconcile());
+    }
+
+    #[test]
+    fn abandoned_project_money_good_input_salvage_returns_to_money_balance() {
+        let mut agent = test_capitalist(Stock::new(6));
+        agent.gold = Gold(3);
+        let mut society = Society::from_scenario(MarketScenario {
+            name: "salt-money-project-salvage",
+            scenario: ScenarioName::RoundaboutCapital,
+            seed: 1,
+            periods: 1,
+            agents: vec![agent],
+            recipes: Vec::new(),
+            events: Vec::new(),
+            money: MarketMoneyConfig::Designated(DesignatedMoney { good: SALT }),
+        });
+        society.project_lines = vec![salt_money_input_line(2, 1, 5000)];
+
+        society.ensure_project_started(0, &project_schedule(), SALT);
+        assert_eq!(society.agents[0].gold, Gold(1));
+
+        society.abandon_unviable_projects(&[], SALT);
+
+        assert_eq!(society.m2_projects[0].state, M2ProjectState::Abandoned);
+        assert_eq!(society.agents[0].gold, Gold(2));
+        assert_eq!(society.agents[0].stock.get(SALT), 0);
+        assert_eq!(society.capital_goods_consumed, 1);
     }
 
     #[test]
@@ -3775,7 +5049,7 @@ mod tests {
         society.agents[0].consume_now_wants_with_provisions();
         society.project_lines = vec![wood_input_line(3)];
 
-        society.ensure_project_started(0, &project_schedule());
+        society.ensure_project_started(0, &project_schedule(), GOLD);
 
         assert_eq!(society.m2_projects.len(), 1);
         assert_eq!(society.agents[0].stock.get(WOOD), 0);
@@ -3790,7 +5064,7 @@ mod tests {
         let mut society = test_society(agent);
         society.project_lines = vec![duplicate_input_line()];
 
-        society.ensure_project_started(0, &project_schedule());
+        society.ensure_project_started(0, &project_schedule(), GOLD);
 
         assert!(society.m2_projects.is_empty());
         assert_eq!(society.agents[0].stock.get(WOOD), 4);
@@ -3805,7 +5079,7 @@ mod tests {
         let mut society = test_society(agent);
         society.project_lines = vec![duplicate_input_line()];
 
-        society.ensure_project_started(0, &project_schedule());
+        society.ensure_project_started(0, &project_schedule(), GOLD);
 
         assert!(society.m2_projects.is_empty());
         assert_eq!(society.agents[0].stock.get(WOOD), 4);
@@ -3818,7 +5092,7 @@ mod tests {
         let mut society = test_society(test_capitalist(stock));
         society.project_lines = vec![duplicate_input_line()];
 
-        society.ensure_project_started(0, &project_schedule());
+        society.ensure_project_started(0, &project_schedule(), GOLD);
 
         assert_eq!(society.m2_projects.len(), 1);
         assert_eq!(society.agents[0].stock.get(WOOD), 0);
@@ -3828,7 +5102,7 @@ mod tests {
         );
         assert_eq!(society.m2_projects[0].input_cost_basis, Gold(4));
 
-        society.abandon_unviable_projects(&[]);
+        society.abandon_unviable_projects(&[], GOLD);
 
         assert_eq!(society.m2_projects[0].state, M2ProjectState::Abandoned);
         assert_eq!(society.agents[0].stock.get(WOOD), 2);
@@ -3849,7 +5123,7 @@ mod tests {
         let mut society = test_society(test_capitalist(stock));
         society.project_lines = vec![duplicate_input_line(), dry_fish_short_line()];
 
-        society.ensure_project_started(0, &project_schedule());
+        society.ensure_project_started(0, &project_schedule(), GOLD);
 
         assert_eq!(society.m2_projects.len(), 1);
         assert_eq!(society.m2_projects[0].line, ProjectLineId(1));
@@ -3860,7 +5134,7 @@ mod tests {
     fn project_start_derives_missing_schedule_for_owner() {
         let mut society = test_society(patient_capitalist());
 
-        society.ensure_project_started(0, &[]);
+        society.ensure_project_started(0, &[], GOLD);
 
         assert_eq!(society.m2_projects.len(), 1);
         assert_eq!(society.m2_projects[0].line, ProjectLineId(2));
@@ -3918,11 +5192,11 @@ mod tests {
             ],
             recipes: Vec::new(),
             events: Vec::new(),
-            money: DesignatedMoney { good: GOLD },
+            money: MarketMoneyConfig::Designated(DesignatedMoney { good: GOLD }),
         });
         society.project_lines = vec![borrow_to_build_line()];
 
-        society.post_project_funding_borrows();
+        society.post_project_funding_borrows(GOLD);
 
         assert_eq!(society.loan_book.borrows.len(), 2);
         assert_eq!(society.project_funding_plans.len(), 2);
@@ -3952,7 +5226,7 @@ mod tests {
         plan.started_project = Some(M2ProjectId(1));
         society.project_funding_plans.push(plan);
 
-        society.abandon_unviable_projects(&[]);
+        society.abandon_unviable_projects(&[], GOLD);
 
         assert_eq!(society.m2_projects[0].state, M2ProjectState::Abandoned);
         assert_eq!(society.project_funding_plans[0].reserved_gold, Gold::ZERO);
@@ -3980,7 +5254,7 @@ mod tests {
             salvage_bps: 5000,
         });
 
-        society.abandon_unviable_projects(&[]);
+        society.abandon_unviable_projects(&[], GOLD);
 
         assert_eq!(society.m2_projects[0].state, M2ProjectState::Abandoned);
         assert_eq!(society.agents[0].stock.get(WOOD), 1);
@@ -4011,7 +5285,7 @@ mod tests {
             salvage_bps: 5000,
         });
 
-        society.abandon_unviable_projects(&[]);
+        society.abandon_unviable_projects(&[], GOLD);
 
         assert_eq!(society.m2_projects[0].state, M2ProjectState::Abandoned);
         assert_eq!(society.agents[0].stock.get(WOOD), 4);
@@ -4039,7 +5313,7 @@ mod tests {
         };
         let schedules = vec![(AgentId(1), AgioSchedule::default())];
 
-        assert!(!society.project_should_abandon(&project, &schedules));
+        assert!(!society.project_should_abandon(&project, &schedules, GOLD));
     }
 
     #[test]
@@ -4075,7 +5349,7 @@ mod tests {
             },
         )];
 
-        society.abandon_unviable_projects(&schedules);
+        society.abandon_unviable_projects(&schedules, GOLD);
 
         assert_eq!(society.m2_projects[0].state, M2ProjectState::Abandoned);
         assert_eq!(society.agents[0].stock.get(WOOD), 4);
@@ -4132,7 +5406,7 @@ mod tests {
             enabled: true,
         };
 
-        society.post_bank_lend_orders(&[]);
+        society.post_bank_lend_orders(&[], GOLD);
 
         assert_eq!(society.loan_book.lends.len(), 0);
         assert_eq!(
