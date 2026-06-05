@@ -525,6 +525,9 @@ fn help_text() -> String {
         "  prax run menger-salt-money --barter-tape",
         "  prax run menger-salt-money --saleability-tape",
         "  prax run menger-salt-money --spot-tape",
+        "  prax run menger-gold-money -f table",
+        "  prax run menger-gold-money --saleability-tape",
+        "  prax run menger-gold-money --spot-tape",
         "  prax run sound-money-100pct --loan-tape",
         "  prax run fiat-credit-expansion --money-tape",
         "  prax run fractional-reserve --bank-tape",
@@ -553,6 +556,21 @@ mod tests {
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| value.to_string()).collect()
+    }
+
+    fn run_to_temp(values: &[&str], label: &str) -> String {
+        let path =
+            std::env::temp_dir().join(format!("praxsim-cli-{}-{label}.csv", std::process::id()));
+        let path_string = path.to_string_lossy().into_owned();
+        let mut command = args(values);
+        command.push("-o".to_string());
+        command.push(path_string);
+
+        run_cli(command).unwrap();
+
+        let output = fs::read_to_string(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        output
     }
 
     #[test]
@@ -688,6 +706,16 @@ mod tests {
     }
 
     #[test]
+    fn cli_lists_menger_gold_money() {
+        let help = help_text();
+        let scenarios = scenarios_text();
+
+        assert!(help.contains("menger-gold-money"));
+        assert!(scenarios.contains("menger-gold-money"));
+        assert!(scenarios.contains("physical gold emerges as commodity money"));
+    }
+
+    #[test]
     fn cli_rejects_barter_tape_for_m1_m2_m3() {
         for scenario in [
             "market-price-discovery",
@@ -764,6 +792,67 @@ mod tests {
             let _ = fs::remove_file(&path);
             assert_eq!(output.lines().next(), Some(header));
         }
+    }
+
+    #[test]
+    fn cli_menger_gold_money_commands_work() {
+        let table = run_to_temp(
+            &["run", "menger-gold-money", "-f", "table"],
+            "menger-gold-table",
+        );
+        assert!(table.contains("   3 barter   gold    true"));
+        assert!(table.contains("   4  money   gold   false"));
+
+        let csv = run_to_temp(
+            &["run", "menger-gold-money", "-f", "csv"],
+            "menger-gold-csv",
+        );
+        assert_eq!(
+            csv.lines().next(),
+            Some("tick,phase,money_good,promoted_this_tick,barter_trades,spot_trades,candidate_good,candidate_share_bps,runner_up_share_bps,total_money_units,bid_count,ask_count,expired_orders")
+        );
+        assert!(csv
+            .lines()
+            .any(|line| line == "3,barter,gold,true,3,0,gold,5000,2222,16,0,0,0"));
+
+        let barter = run_to_temp(
+            &["run", "menger-gold-money", "--barter-tape"],
+            "menger-gold-barter",
+        );
+        assert_eq!(
+            barter.lines().next(),
+            Some("tick,a,b,a_gives,b_gives,qty,a_reason,b_reason")
+        );
+        assert!(barter.lines().skip(1).all(|line| line
+            .split(',')
+            .next()
+            .and_then(|tick| tick.parse::<u64>().ok())
+            <= Some(3)));
+
+        let saleability = run_to_temp(
+            &["run", "menger-gold-money", "--saleability-tape"],
+            "menger-gold-saleability",
+        );
+        assert!(saleability
+            .lines()
+            .any(|line| line == "3,gold,9,5000,6,4,true,true"));
+        assert!(saleability
+            .lines()
+            .any(|line| line == "3,food,4,2222,2,1,false,false"));
+
+        let spot = run_to_temp(
+            &["run", "menger-gold-money", "--spot-tape"],
+            "menger-gold-spot",
+        );
+        assert_eq!(
+            spot.lines().next(),
+            Some("tick,good,buyer,seller,price,qty")
+        );
+        assert!(spot.lines().skip(1).any(|line| line.starts_with("4,")));
+        assert!(spot
+            .lines()
+            .skip(1)
+            .all(|line| !line.split(',').nth(1).is_some_and(|good| good == "gold")));
     }
 
     #[test]

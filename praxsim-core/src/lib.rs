@@ -79,12 +79,58 @@ mod tests {
             concat!("Mengerian", "Emergence").to_string(),
             concat!("Mengerian", "Config").to_string(),
         ];
-        for (module, source) in [
-            ("bank.rs", include_str!("bank.rs")),
-            ("issuer.rs", include_str!("issuer.rs")),
-            ("ledger.rs", include_str!("ledger.rs")),
-        ] {
+        for (module, source) in m5_banking_sources() {
             assert_no_patterns(module, source, &saleability_patterns, "M5 saleability type");
+        }
+    }
+
+    #[test]
+    fn m6_source_gate_keeps_reporting_out_of_v2_decisions() {
+        let reporting_patterns = [
+            concat!("crate", "::", "report").to_string(),
+            concat!("report", "::").to_string(),
+            concat!("crate", "::", "metrics").to_string(),
+            concat!("metrics", "::").to_string(),
+            concat!("V2", "Record").to_string(),
+            concat!("M4", "Record").to_string(),
+            concat!("Sweep", "Record").to_string(),
+        ];
+
+        for (module, source) in [
+            ("agent.rs", include_str!("agent.rs")),
+            ("barter.rs", include_str!("barter.rs")),
+            ("menger.rs", include_str!("menger.rs")),
+        ] {
+            assert_no_patterns(
+                module,
+                source,
+                &reporting_patterns,
+                "M6 reporting or metrics feedback",
+            );
+        }
+
+        let society_source = include_str!("society.rs");
+        let promotion_patterns = [
+            concat!("crate", "::", "report").to_string(),
+            concat!("report", "::").to_string(),
+            concat!("crate", "::", "metrics").to_string(),
+            concat!("metrics", "::").to_string(),
+            concat!("Metric", "Observation").to_string(),
+            concat!("M4", "Record").to_string(),
+            concat!("Sweep", "Record").to_string(),
+        ];
+        for signature in [
+            "fn generate_direct_barter_offers(",
+            "fn generate_indirect_barter_offers(",
+            "fn v2_promotion_candidate_after_tick(",
+            "fn promote_v2_money_good(",
+        ] {
+            assert_no_patterns(
+                signature,
+                function_source(society_source, signature),
+                &promotion_patterns,
+                "M6 reporting or metrics feedback",
+            );
         }
     }
 
@@ -143,5 +189,17 @@ mod tests {
                 "{module} must not contain {label} {pattern}"
             );
         }
+    }
+
+    fn function_source<'a>(source: &'a str, signature: &str) -> &'a str {
+        let start = source
+            .find(signature)
+            .unwrap_or_else(|| panic!("missing function signature {signature}"));
+        let rest = &source[start + signature.len()..];
+        let end = rest
+            .find("\n    fn ")
+            .or_else(|| rest.find("\n    pub fn "))
+            .unwrap_or(rest.len());
+        &source[start..start + signature.len() + end]
     }
 }

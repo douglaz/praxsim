@@ -32,6 +32,7 @@ pub enum ScenarioName {
     FiatFiscalCantillon,
     CantillonIsolation,
     MengerSaltMoney,
+    MengerGoldMoney,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,6 +139,11 @@ pub const BUILTIN_SCENARIOS: &[ScenarioInfo] = &[
         description:
             "barter society where salt becomes commodity money through realized saleability",
     },
+    ScenarioInfo {
+        name: "menger-gold-money",
+        scenario: ScenarioName::MengerGoldMoney,
+        description: "barter society where physical gold emerges as commodity money",
+    },
 ];
 
 #[derive(Clone, Debug)]
@@ -229,7 +235,7 @@ impl ScenarioName {
             | ScenarioName::FiatCreditExpansion
             | ScenarioName::FiatFiscalCantillon
             | ScenarioName::CantillonIsolation => ScenarioKind::MarketM3,
-            ScenarioName::MengerSaltMoney => ScenarioKind::MarketV2,
+            ScenarioName::MengerSaltMoney | ScenarioName::MengerGoldMoney => ScenarioKind::MarketV2,
         }
     }
 
@@ -251,7 +257,8 @@ impl ScenarioName {
             | ScenarioName::BorrowToBuild
             | ScenarioName::SoundMoney100Pct
             | ScenarioName::CommodityCreditNeutral
-            | ScenarioName::MengerSaltMoney => Regime::SoundGold,
+            | ScenarioName::MengerSaltMoney
+            | ScenarioName::MengerGoldMoney => Regime::SoundGold,
         }
     }
 }
@@ -286,7 +293,8 @@ pub fn builtin_scenario(name: ScenarioName) -> Scenario {
         | ScenarioName::FiatCreditExpansion
         | ScenarioName::FiatFiscalCantillon
         | ScenarioName::CantillonIsolation
-        | ScenarioName::MengerSaltMoney => {
+        | ScenarioName::MengerSaltMoney
+        | ScenarioName::MengerGoldMoney => {
             panic!("market scenarios use builtin_market_scenario")
         }
     }
@@ -308,6 +316,7 @@ pub fn builtin_market_scenario(name: ScenarioName) -> MarketScenario {
         ScenarioName::CantillonIsolation => cantillon_isolation(),
         ScenarioName::FractionalReserve => fractional_reserve(),
         ScenarioName::MengerSaltMoney => menger_salt_money(),
+        ScenarioName::MengerGoldMoney => menger_gold_money(),
         ScenarioName::CrusoeSurvival
         | ScenarioName::CrusoeCapital
         | ScenarioName::CrusoeAbandon => {
@@ -332,7 +341,12 @@ fn stock(food: u32, wood: u32, nets: u32) -> Stock {
 }
 
 fn v2_stock(food: u32, wood: u32, salt: u32, cloth: u32, ore: u32) -> Stock {
+    v2_stock_with_gold(0, food, wood, salt, cloth, ore)
+}
+
+fn v2_stock_with_gold(gold: u32, food: u32, wood: u32, salt: u32, cloth: u32, ore: u32) -> Stock {
     let mut stock = Stock::new(ORE.0);
+    stock.add(GOLD, gold);
     stock.add(FOOD, food);
     stock.add(WOOD, wood);
     stock.add(SALT, salt);
@@ -735,6 +749,111 @@ fn menger_salt_money() -> MarketScenario {
         events: Vec::new(),
         money: MarketMoneyConfig::Emergent(MengerianConfig {
             candidate_goods: vec![FOOD, WOOD, SALT, CLOTH, ORE],
+            min_total_acceptances: 12,
+            promotion_threshold_bps: 4_500,
+            lead_margin_bps: 1_500,
+            min_acceptor_agents: 3,
+            min_counterpart_goods: 2,
+            stability_ticks: 2,
+            indirect_min_acceptance_share_bps: 3_000,
+        }),
+    }
+}
+
+fn menger_gold_money() -> MarketScenario {
+    MarketScenario {
+        name: scenario_info(ScenarioName::MengerGoldMoney).name,
+        scenario: ScenarioName::MengerGoldMoney,
+        seed: 51,
+        periods: 12,
+        agents: vec![
+            v2_agent(
+                1,
+                v2_stock_with_gold(0, 3, 0, 0, 0, 0),
+                scale(&[
+                    (WantKind::Good(GOLD), Horizon::Next, 3),
+                    (WantKind::Good(WOOD), Horizon::Next, 1),
+                ]),
+            ),
+            v2_agent(
+                2,
+                v2_stock_with_gold(0, 3, 0, 0, 0, 0),
+                scale(&[
+                    (WantKind::Good(GOLD), Horizon::Next, 3),
+                    (WantKind::Good(CLOTH), Horizon::Next, 1),
+                ]),
+            ),
+            v2_agent(
+                3,
+                v2_stock_with_gold(0, 0, 3, 0, 0, 0),
+                scale(&[
+                    (WantKind::Good(GOLD), Horizon::Next, 3),
+                    (WantKind::Good(FOOD), Horizon::Next, 1),
+                ]),
+            ),
+            v2_agent(
+                4,
+                v2_stock_with_gold(0, 0, 3, 0, 0, 0),
+                scale(&[
+                    (WantKind::Good(GOLD), Horizon::Next, 3),
+                    (WantKind::Good(CLOTH), Horizon::Next, 1),
+                ]),
+            ),
+            v2_agent(
+                5,
+                v2_stock_with_gold(0, 0, 0, 0, 3, 0),
+                scale(&[
+                    (WantKind::Good(GOLD), Horizon::Next, 3),
+                    (WantKind::Good(FOOD), Horizon::Next, 1),
+                ]),
+            ),
+            v2_agent(
+                6,
+                v2_stock_with_gold(0, 0, 0, 0, 0, 1),
+                scale(&[(WantKind::Good(WOOD), Horizon::Next, 1)]),
+            ),
+            v2_agent(
+                7,
+                v2_stock_with_gold(8, 0, 0, 0, 0, 0),
+                scale(&[
+                    (WantKind::Good(FOOD), Horizon::Next, 1),
+                    (WantKind::Good(WOOD), Horizon::Next, 1),
+                    (WantKind::Good(ORE), Horizon::Next, 1),
+                    (WantKind::Good(FOOD), Horizon::Next, 1),
+                    (WantKind::Good(WOOD), Horizon::Next, 1),
+                    (WantKind::Good(CLOTH), Horizon::Next, 1),
+                ]),
+            ),
+            v2_agent(
+                8,
+                v2_stock_with_gold(8, 0, 0, 0, 0, 0),
+                scale(&[
+                    (WantKind::Good(FOOD), Horizon::Next, 1),
+                    (WantKind::Good(WOOD), Horizon::Next, 1),
+                    (WantKind::Good(CLOTH), Horizon::Next, 1),
+                    (WantKind::Good(FOOD), Horizon::Next, 1),
+                    (WantKind::Good(WOOD), Horizon::Next, 1),
+                    (WantKind::Good(ORE), Horizon::Next, 1),
+                ]),
+            ),
+            v2_agent(
+                9,
+                v2_stock_with_gold(0, 2, 2, 0, 1, 0),
+                scale(&[(WantKind::Good(GOLD), Horizon::Later(4), 6)]),
+            ),
+            v2_agent(
+                10,
+                v2_stock_with_gold(0, 0, 0, 0, 1, 3),
+                scale(&[
+                    (WantKind::Good(WOOD), Horizon::Next, 1),
+                    (WantKind::Good(GOLD), Horizon::Later(4), 6),
+                ]),
+            ),
+        ],
+        recipes: Vec::new(),
+        events: Vec::new(),
+        money: MarketMoneyConfig::Emergent(MengerianConfig {
+            candidate_goods: vec![GOLD, FOOD, WOOD, SALT, CLOTH, ORE],
             min_total_acceptances: 12,
             promotion_threshold_bps: 4_500,
             lead_margin_bps: 1_500,

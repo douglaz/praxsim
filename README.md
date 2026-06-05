@@ -33,20 +33,30 @@ directory's `plan.md`; this repository is the executable kernel.
 - M5 adds a barter-to-commodity-money V2 milestone: agents start with no
   designated money, trade goods for goods, derive saleability only from realized
   barter acceptance, promote SALT to commodity money, and then trade other goods
-  against the emerged salt money. This is not a banking or fiat milestone; SALT
-  is the proving commodity because physical gold is still represented by the
-  existing money-balance field.
+  against the emerged salt money. This is the non-gold control.
+- M6 adds the physical-gold emergence control: gold starts as ordinary stock,
+  participates in barter like FOOD, WOOD, SALT, CLOTH, and ORE, wins saleability,
+  and is promoted into the existing gold money-balance representation. This is a
+  sound-gold emergence control, not a fiat displacement claim.
 
 ## V2 scenario
 
 | Scenario | Description | Example |
 | --- | --- | --- |
-| `menger-salt-money` | Barter society where salt becomes commodity money through realized saleability. | `cargo run -p praxsim -- run menger-salt-money -f table` |
+| `menger-salt-money` | Non-gold control where salt becomes commodity money through realized saleability. | `cargo run -p praxsim -- run menger-salt-money -f table` |
+| `menger-gold-money` | Physical-gold control where gold starts as stock and emerges as commodity money. | `cargo run -p praxsim -- run menger-gold-money -f table` |
 
 V2 reports include the barter phase, the promotion tick, the emerged money good,
 post-promotion spot trades, live quote counts, and the conserved money-unit total.
-The V2 tapes expose realized barter swaps, saleability snapshots, and post-money
-spot trades:
+In `menger-gold-money`, all 16 gold units are physical `stock[GOLD]` before
+promotion; every `Agent.gold` money balance is zero and records show
+`money_good = None` with `total_money_units = 0`. At tick 3, gold promotes once:
+the 16 stock units move into `Agent.gold`, `GOLD` leaves the traded-good books,
+and later spot trades are WOOD, CLOTH, or ORE priced in gold. Gold's promotion
+snapshot is 9 acceptances, 5000 bps share, 6 acceptor agents, and 4 counterpart
+goods; the runner-up is FOOD with 4 acceptances, 2222 bps share, 2 acceptor
+agents, and 1 counterpart good. The V2 tapes expose realized barter swaps,
+saleability snapshots, and post-money spot trades:
 
 ```bash
 cargo run -p praxsim -- run menger-salt-money -f table
@@ -54,6 +64,11 @@ cargo run -p praxsim -- run menger-salt-money -f csv
 cargo run -p praxsim -- run menger-salt-money --barter-tape
 cargo run -p praxsim -- run menger-salt-money --saleability-tape
 cargo run -p praxsim -- run menger-salt-money --spot-tape
+cargo run -p praxsim -- run menger-gold-money -f table
+cargo run -p praxsim -- run menger-gold-money -f csv
+cargo run -p praxsim -- run menger-gold-money --barter-tape
+cargo run -p praxsim -- run menger-gold-money --saleability-tape
+cargo run -p praxsim -- run menger-gold-money --spot-tape
 ```
 
 ## M3 scenarios
@@ -100,6 +115,11 @@ cargo run -p praxsim -- run menger-salt-money -f csv
 cargo run -p praxsim -- run menger-salt-money --barter-tape
 cargo run -p praxsim -- run menger-salt-money --saleability-tape
 cargo run -p praxsim -- run menger-salt-money --spot-tape
+cargo run -p praxsim -- run menger-gold-money -f table
+cargo run -p praxsim -- run menger-gold-money -f csv
+cargo run -p praxsim -- run menger-gold-money --barter-tape
+cargo run -p praxsim -- run menger-gold-money --saleability-tape
+cargo run -p praxsim -- run menger-gold-money --spot-tape
 cargo run -p praxsim -- metrics fiat-credit-expansion -f table
 cargo run -p praxsim -- metrics fiat-fiscal-cantillon -f csv
 cargo run -p praxsim -- sweep fiat-credit-expansion --vary issuer-credit-per-tick=0,1,2,3 -f csv
