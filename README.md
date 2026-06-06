@@ -38,6 +38,10 @@ directory's `plan.md`; this repository is the executable kernel.
   participates in barter like FOOD, WOOD, SALT, CLOTH, and ORE, wins saleability,
   and is promoted into the existing gold money-balance representation. This is a
   sound-gold emergence control, not a fiat displacement claim.
+- M7 bridges emerged gold into M3: the ledger starts from the exact M6
+  gold-promotion endowment, then a separate fiat-displacement scenario applies a
+  tick-0 fiscal fiat event. Ordinary payments spend fiat before specie, so first
+  receivers retain emerged gold while fiat circulates.
 
 ## V2 scenario
 
@@ -84,6 +88,32 @@ counts, capital consumption, Cantillon deltas, and the shadow rate gap.
 | `fiat-credit-expansion` | Fiat credit boom, stop, abandonment, and capital consumption. | `cargo run -p praxsim -- run fiat-credit-expansion -f table` |
 | `fiat-fiscal-cantillon` | Fiat fiscal issuance routed to named first receivers without forced credit bust. | `cargo run -p praxsim -- run fiat-fiscal-cantillon -f table` |
 | `cantillon-isolation` | Narrow first-receiver fiat injection and realized wealth redistribution. | `cargo run -p praxsim -- run cantillon-isolation -f table` |
+| `emerged-gold-sound-control` | M3 sound-gold ledger bridge from the M6 emerged-gold endowment. | `cargo run -p praxsim -- run emerged-gold-sound-control -f table` |
+| `emerged-gold-fiat-displacement` | Tick-0 fiscal fiat routed to first receivers and spent before emerged-gold specie. | `cargo run -p praxsim -- run emerged-gold-fiat-displacement -f table` |
+
+### Emerged-gold M3 bridge
+
+M6 selected gold through realized barter saleability and promoted 16 physical
+gold units into `Agent.gold`. M7 starts M3 from that promoted endowment: all
+16 units enter the public-specie ledger, `stock[GOLD]` is zero, and no bank
+claims or fiat exist at construction.
+
+The fiat-displacement scenario starts from the same sound-gold bridge state,
+then applies three tick-0 events: switch the regime to fiat, enable fiscal
+issuance, and print 8 fiat units to agents 7 and 8. The existing ledger payment
+order spends fiat before demand claims before specie, so their first purchases
+pay out fiat while their public specie remains 4 each. This is a narrow
+fiat-first displacement control against emerged gold; it is not fractional
+banking, an ABCT replay from emergent money, or a legal-tender, redemption, or
+confiscation model.
+
+```bash
+cargo run -p praxsim -- run emerged-gold-sound-control -f table
+cargo run -p praxsim -- run emerged-gold-fiat-displacement -f table
+cargo run -p praxsim -- run emerged-gold-fiat-displacement --money-tape
+cargo run -p praxsim -- run emerged-gold-fiat-displacement --spot-tape
+cargo run -p praxsim -- metrics emerged-gold-fiat-displacement -f table
+```
 
 ## Commands
 
@@ -110,6 +140,10 @@ cargo run -p praxsim -- run fiat-credit-expansion -f table
 cargo run -p praxsim -- run fiat-credit-expansion --money-tape
 cargo run -p praxsim -- run fiat-fiscal-cantillon -f table
 cargo run -p praxsim -- run cantillon-isolation -f table
+cargo run -p praxsim -- run emerged-gold-sound-control -f table
+cargo run -p praxsim -- run emerged-gold-fiat-displacement -f table
+cargo run -p praxsim -- run emerged-gold-fiat-displacement --money-tape
+cargo run -p praxsim -- run emerged-gold-fiat-displacement --spot-tape
 cargo run -p praxsim -- run menger-salt-money -f table
 cargo run -p praxsim -- run menger-salt-money -f csv
 cargo run -p praxsim -- run menger-salt-money --barter-tape
@@ -120,6 +154,7 @@ cargo run -p praxsim -- run menger-gold-money -f csv
 cargo run -p praxsim -- run menger-gold-money --barter-tape
 cargo run -p praxsim -- run menger-gold-money --saleability-tape
 cargo run -p praxsim -- run menger-gold-money --spot-tape
+cargo run -p praxsim -- metrics emerged-gold-fiat-displacement -f table
 cargo run -p praxsim -- metrics fiat-credit-expansion -f table
 cargo run -p praxsim -- metrics fiat-fiscal-cantillon -f csv
 cargo run -p praxsim -- sweep fiat-credit-expansion --vary issuer-credit-per-tick=0,1,2,3 -f csv

@@ -37,7 +37,9 @@ use crate::record::{
     V2Phase, V2Record,
 };
 use crate::rng::Rng;
-use crate::scenario::{Event, EventKind, MarketScenario, ScenarioKind, ScenarioName};
+use crate::scenario::{
+    Event, EventKind, MarketScenario, ScenarioKind, ScenarioName, ScenarioProjectLines,
+};
 use crate::shadow::ShadowSeries;
 use crate::sim::{
     direct_recipe_candidates, direct_recipe_candidates_excluding_good,
@@ -408,7 +410,7 @@ impl Society {
         self.m3_shadow_attached = true;
     }
 
-    pub(crate) fn m3_shadow_attached(&self) -> bool {
+    pub fn m3_shadow_attached(&self) -> bool {
         self.m3_shadow_attached
     }
 
@@ -873,6 +875,10 @@ impl Society {
 
     pub fn current_money_good(&self) -> Option<GoodId> {
         self.money.current_money_good()
+    }
+
+    pub fn regime(&self) -> Regime {
+        self.regime
     }
 
     pub fn market_goods(&self) -> &[GoodId] {
@@ -4283,17 +4289,16 @@ pub(crate) fn banks_for_scenario(scenario: crate::scenario::ScenarioName) -> Vec
 }
 
 pub(crate) fn issuers_for_scenario(scenario: crate::scenario::ScenarioName) -> Vec<Issuer> {
-    match scenario {
-        crate::scenario::ScenarioName::FiatCreditExpansion
-        | crate::scenario::ScenarioName::FiatFiscalCantillon
-        | crate::scenario::ScenarioName::CantillonIsolation => vec![Issuer {
+    if scenario.starts_with_fiat_issuer() {
+        vec![Issuer {
             id: crate::ledger::IssuerId(1),
             fiat_issued: Gold::ZERO,
             fiat_retired: Gold::ZERO,
             fiat_credit_outstanding: Gold::ZERO,
             policy: IssuerPolicy::default(),
-        }],
-        _ => Vec::new(),
+        }]
+    } else {
+        Vec::new()
     }
 }
 
@@ -4508,17 +4513,11 @@ fn traded_qty(trades: &[Trade], agent: AgentId, good: GoodId, bought: bool) -> u
 }
 
 fn project_lines_for_scenario(scenario: crate::scenario::ScenarioName) -> Vec<ProjectLine> {
-    if matches!(
-        scenario,
-        crate::scenario::ScenarioName::BorrowToBuild
-            | crate::scenario::ScenarioName::FractionalReserve
-            | crate::scenario::ScenarioName::SuspensionOfConvertibility
-    ) {
-        vec![borrow_to_build_line()]
-    } else if matches!(scenario, crate::scenario::ScenarioName::FiatCreditExpansion) {
-        vec![credit_boom_long_line()]
-    } else {
-        builtin_project_lines()
+    match scenario.project_lines() {
+        ScenarioProjectLines::None => Vec::new(),
+        ScenarioProjectLines::Builtin => builtin_project_lines(),
+        ScenarioProjectLines::BorrowToBuild => vec![borrow_to_build_line()],
+        ScenarioProjectLines::CreditBoomLong => vec![credit_boom_long_line()],
     }
 }
 

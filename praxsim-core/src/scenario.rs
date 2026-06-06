@@ -13,6 +13,8 @@ use crate::project::{
     ProjectState, ProjectTemplate, Recipe, RecipeId, Tick,
 };
 
+const EMERGED_GOLD_FIRST_RECEIVERS: [AgentId; 2] = [AgentId(7), AgentId(8)];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScenarioName {
     CrusoeSurvival,
@@ -31,6 +33,8 @@ pub enum ScenarioName {
     FiatCreditExpansion,
     FiatFiscalCantillon,
     CantillonIsolation,
+    EmergedGoldSoundControl,
+    EmergedGoldFiatDisplacement,
     MengerSaltMoney,
     MengerGoldMoney,
 }
@@ -42,6 +46,14 @@ pub enum ScenarioKind {
     MarketM2,
     MarketM3,
     MarketV2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScenarioProjectLines {
+    None,
+    Builtin,
+    BorrowToBuild,
+    CreditBoomLong,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,6 +144,16 @@ pub const BUILTIN_SCENARIOS: &[ScenarioInfo] = &[
         name: "cantillon-isolation",
         scenario: ScenarioName::CantillonIsolation,
         description: "single narrow fiat injection showing first-receiver redistribution",
+    },
+    ScenarioInfo {
+        name: "emerged-gold-sound-control",
+        scenario: ScenarioName::EmergedGoldSoundControl,
+        description: "M3 sound-gold ledger bridge from the M6 emerged-gold endowment",
+    },
+    ScenarioInfo {
+        name: "emerged-gold-fiat-displacement",
+        scenario: ScenarioName::EmergedGoldFiatDisplacement,
+        description: "tick-0 fiat fiscal issue spent before retained emerged-gold specie",
     },
     ScenarioInfo {
         name: "menger-salt-money",
@@ -234,7 +256,9 @@ impl ScenarioName {
             | ScenarioName::SuspensionOfConvertibility
             | ScenarioName::FiatCreditExpansion
             | ScenarioName::FiatFiscalCantillon
-            | ScenarioName::CantillonIsolation => ScenarioKind::MarketM3,
+            | ScenarioName::CantillonIsolation
+            | ScenarioName::EmergedGoldSoundControl
+            | ScenarioName::EmergedGoldFiatDisplacement => ScenarioKind::MarketM3,
             ScenarioName::MengerSaltMoney | ScenarioName::MengerGoldMoney => ScenarioKind::MarketV2,
         }
     }
@@ -257,8 +281,33 @@ impl ScenarioName {
             | ScenarioName::BorrowToBuild
             | ScenarioName::SoundMoney100Pct
             | ScenarioName::CommodityCreditNeutral
+            | ScenarioName::EmergedGoldSoundControl
+            | ScenarioName::EmergedGoldFiatDisplacement
             | ScenarioName::MengerSaltMoney
             | ScenarioName::MengerGoldMoney => Regime::SoundGold,
+        }
+    }
+
+    pub(crate) fn starts_with_fiat_issuer(self) -> bool {
+        matches!(
+            self,
+            ScenarioName::FiatCreditExpansion
+                | ScenarioName::FiatFiscalCantillon
+                | ScenarioName::CantillonIsolation
+                | ScenarioName::EmergedGoldFiatDisplacement
+        )
+    }
+
+    pub(crate) fn project_lines(self) -> ScenarioProjectLines {
+        match self {
+            ScenarioName::EmergedGoldSoundControl | ScenarioName::EmergedGoldFiatDisplacement => {
+                ScenarioProjectLines::None
+            }
+            ScenarioName::BorrowToBuild
+            | ScenarioName::FractionalReserve
+            | ScenarioName::SuspensionOfConvertibility => ScenarioProjectLines::BorrowToBuild,
+            ScenarioName::FiatCreditExpansion => ScenarioProjectLines::CreditBoomLong,
+            _ => ScenarioProjectLines::Builtin,
         }
     }
 }
@@ -293,6 +342,8 @@ pub fn builtin_scenario(name: ScenarioName) -> Scenario {
         | ScenarioName::FiatCreditExpansion
         | ScenarioName::FiatFiscalCantillon
         | ScenarioName::CantillonIsolation
+        | ScenarioName::EmergedGoldSoundControl
+        | ScenarioName::EmergedGoldFiatDisplacement
         | ScenarioName::MengerSaltMoney
         | ScenarioName::MengerGoldMoney => {
             panic!("market scenarios use builtin_market_scenario")
@@ -314,6 +365,8 @@ pub fn builtin_market_scenario(name: ScenarioName) -> MarketScenario {
         ScenarioName::FiatCreditExpansion => fiat_credit_expansion(),
         ScenarioName::FiatFiscalCantillon => fiat_fiscal_cantillon(),
         ScenarioName::CantillonIsolation => cantillon_isolation(),
+        ScenarioName::EmergedGoldSoundControl => emerged_gold_sound_control(),
+        ScenarioName::EmergedGoldFiatDisplacement => emerged_gold_fiat_displacement(),
         ScenarioName::FractionalReserve => fractional_reserve(),
         ScenarioName::MengerSaltMoney => menger_salt_money(),
         ScenarioName::MengerGoldMoney => menger_gold_money(),
@@ -863,6 +916,195 @@ fn menger_gold_money() -> MarketScenario {
             indirect_min_acceptance_share_bps: 3_000,
         }),
     }
+}
+
+pub fn emerged_gold_bridge_agents() -> Vec<Agent> {
+    // These are the M6 value scales at promotion, including repeated entries
+    // that weight the first receivers' demand under the M3 runner.
+    vec![
+        bridge_agent(
+            1,
+            2,
+            1,
+            0,
+            0,
+            0,
+            scale(&[
+                (WantKind::Good(GOLD), Horizon::Next, 3),
+                (WantKind::Good(WOOD), Horizon::Next, 1),
+            ]),
+        ),
+        bridge_agent(
+            2,
+            2,
+            1,
+            0,
+            0,
+            0,
+            scale(&[
+                (WantKind::Good(GOLD), Horizon::Next, 3),
+                (WantKind::Good(CLOTH), Horizon::Next, 1),
+            ]),
+        ),
+        bridge_agent(
+            3,
+            2,
+            0,
+            1,
+            0,
+            0,
+            scale(&[
+                (WantKind::Good(GOLD), Horizon::Next, 3),
+                (WantKind::Good(FOOD), Horizon::Next, 1),
+            ]),
+        ),
+        bridge_agent(
+            4,
+            1,
+            0,
+            2,
+            0,
+            0,
+            scale(&[
+                (WantKind::Good(GOLD), Horizon::Next, 3),
+                (WantKind::Good(CLOTH), Horizon::Next, 1),
+            ]),
+        ),
+        bridge_agent(
+            5,
+            1,
+            0,
+            0,
+            2,
+            0,
+            scale(&[
+                (WantKind::Good(GOLD), Horizon::Next, 3),
+                (WantKind::Good(FOOD), Horizon::Next, 1),
+            ]),
+        ),
+        bridge_agent(
+            6,
+            0,
+            0,
+            1,
+            0,
+            0,
+            scale(&[(WantKind::Good(WOOD), Horizon::Next, 1)]),
+        ),
+        bridge_agent(
+            7,
+            4,
+            2,
+            1,
+            0,
+            1,
+            scale(&[
+                (WantKind::Good(FOOD), Horizon::Next, 1),
+                (WantKind::Good(WOOD), Horizon::Next, 1),
+                (WantKind::Good(ORE), Horizon::Next, 1),
+                (WantKind::Good(FOOD), Horizon::Next, 1),
+                (WantKind::Good(WOOD), Horizon::Next, 1),
+                (WantKind::Good(CLOTH), Horizon::Next, 1),
+            ]),
+        ),
+        bridge_agent(
+            8,
+            4,
+            2,
+            1,
+            1,
+            0,
+            scale(&[
+                (WantKind::Good(FOOD), Horizon::Next, 1),
+                (WantKind::Good(WOOD), Horizon::Next, 1),
+                (WantKind::Good(CLOTH), Horizon::Next, 1),
+                (WantKind::Good(FOOD), Horizon::Next, 1),
+                (WantKind::Good(WOOD), Horizon::Next, 1),
+                (WantKind::Good(ORE), Horizon::Next, 1),
+            ]),
+        ),
+        bridge_agent(
+            9,
+            0,
+            2,
+            2,
+            1,
+            0,
+            scale(&[(WantKind::Good(GOLD), Horizon::Later(4), 6)]),
+        ),
+        bridge_agent(
+            10,
+            0,
+            0,
+            0,
+            1,
+            3,
+            scale(&[
+                (WantKind::Good(WOOD), Horizon::Next, 1),
+                (WantKind::Good(GOLD), Horizon::Later(4), 6),
+            ]),
+        ),
+    ]
+}
+
+fn bridge_agent(
+    id: u32,
+    gold: u64,
+    food: u32,
+    wood: u32,
+    cloth: u32,
+    ore: u32,
+    scale: Vec<Want>,
+) -> Agent {
+    Agent {
+        gold: Gold(gold),
+        ..v2_agent(id, emerged_gold_bridge_stock(food, wood, cloth, ore), scale)
+    }
+}
+
+fn emerged_gold_bridge_stock(food: u32, wood: u32, cloth: u32, ore: u32) -> Stock {
+    v2_stock_with_gold(0, food, wood, 0, cloth, ore)
+}
+
+fn emerged_gold_sound_control() -> MarketScenario {
+    MarketScenario {
+        name: scenario_info(ScenarioName::EmergedGoldSoundControl).name,
+        scenario: ScenarioName::EmergedGoldSoundControl,
+        seed: 52,
+        periods: 8,
+        agents: emerged_gold_bridge_agents(),
+        recipes: Vec::new(),
+        events: Vec::new(),
+        money: MarketMoneyConfig::Designated(DesignatedMoney { good: GOLD }),
+    }
+}
+
+fn emerged_gold_fiat_displacement() -> MarketScenario {
+    let mut scenario = emerged_gold_sound_control();
+    scenario.name = scenario_info(ScenarioName::EmergedGoldFiatDisplacement).name;
+    scenario.scenario = ScenarioName::EmergedGoldFiatDisplacement;
+    scenario.events = vec![
+        Event {
+            tick: Tick(0),
+            kind: EventKind::SetRegime(Regime::Fiat),
+        },
+        Event {
+            tick: Tick(0),
+            kind: EventKind::SetIssuerPolicy {
+                issuer: IssuerId(1),
+                policy: fiscal_issuer_policy(Gold(8)),
+            },
+        },
+        Event {
+            tick: Tick(0),
+            kind: EventKind::FiatPrint {
+                issuer: IssuerId(1),
+                amount: Gold(8),
+                route: CantillonRoute::Agents(EMERGED_GOLD_FIRST_RECEIVERS.to_vec()),
+            },
+        },
+    ];
+    scenario
 }
 
 fn time_market_basic() -> MarketScenario {

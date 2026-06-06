@@ -528,9 +528,14 @@ fn help_text() -> String {
         "  prax run menger-gold-money -f table",
         "  prax run menger-gold-money --saleability-tape",
         "  prax run menger-gold-money --spot-tape",
+        "  prax run emerged-gold-sound-control -f table",
+        "  prax run emerged-gold-fiat-displacement -f table",
+        "  prax run emerged-gold-fiat-displacement --money-tape",
+        "  prax run emerged-gold-fiat-displacement --spot-tape",
         "  prax run sound-money-100pct --loan-tape",
         "  prax run fiat-credit-expansion --money-tape",
         "  prax run fractional-reserve --bank-tape",
+        "  prax metrics emerged-gold-fiat-displacement -f table",
         "  prax metrics fiat-credit-expansion -f table",
         "  prax sweep fiat-credit-expansion --vary issuer-credit-per-tick=0,1,2,3 -f csv",
         "",
@@ -552,6 +557,7 @@ fn scenarios_text() -> String {
 #[cfg(test)]
 mod tests {
     use super::{help_text, run_cli, scenarios_text, take_value};
+    use praxsim_core::report::M3_CSV_HEADER;
     use std::fs;
 
     fn args(values: &[&str]) -> Vec<String> {
@@ -571,6 +577,17 @@ mod tests {
         let output = fs::read_to_string(&path).unwrap();
         let _ = fs::remove_file(&path);
         output
+    }
+
+    fn assert_agent7_or8_money_row(output: &str, agent: &str) {
+        let prefix = format!("0,{agent},");
+        let row = output
+            .lines()
+            .find(|line| line.starts_with(&prefix))
+            .unwrap_or_else(|| panic!("missing tick 0 money row for agent {agent}"));
+        let fields = row.split(',').collect::<Vec<_>>();
+        assert_eq!(fields[2], "4");
+        assert!(fields[3].parse::<u64>().expect("fiat field parses") < 4);
     }
 
     #[test]
@@ -716,6 +733,19 @@ mod tests {
     }
 
     #[test]
+    fn cli_lists_emerged_gold_m7_scenarios() {
+        let help = help_text();
+        let scenarios = scenarios_text();
+
+        assert!(help.contains("emerged-gold-sound-control"));
+        assert!(help.contains("emerged-gold-fiat-displacement"));
+        assert!(scenarios.contains("emerged-gold-sound-control"));
+        assert!(scenarios.contains("M3 sound-gold ledger bridge"));
+        assert!(scenarios.contains("emerged-gold-fiat-displacement"));
+        assert!(scenarios.contains("tick-0 fiat fiscal issue"));
+    }
+
+    #[test]
     fn cli_rejects_barter_tape_for_m1_m2_m3() {
         for scenario in [
             "market-price-discovery",
@@ -853,6 +883,67 @@ mod tests {
             .lines()
             .skip(1)
             .all(|line| !line.split(',').nth(1).is_some_and(|good| good == "gold")));
+    }
+
+    #[test]
+    fn cli_emerged_gold_m7_commands_work() {
+        let sound_csv = run_to_temp(
+            &["run", "emerged-gold-sound-control", "-f", "csv"],
+            "emerged-gold-sound-csv",
+        );
+        assert_eq!(sound_csv.lines().next(), Some(M3_CSV_HEADER));
+
+        let displacement_table = run_to_temp(
+            &["run", "emerged-gold-fiat-displacement", "-f", "table"],
+            "emerged-gold-displacement-table",
+        );
+        let tick0 = displacement_table
+            .lines()
+            .nth(1)
+            .expect("tick 0 table row")
+            .split_whitespace()
+            .collect::<Vec<_>>();
+        assert_eq!(tick0[0], "0");
+        assert_eq!(tick0[1], "fiat");
+        assert_eq!(tick0[15], "8");
+
+        let displacement_csv = run_to_temp(
+            &["run", "emerged-gold-fiat-displacement", "-f", "csv"],
+            "emerged-gold-displacement-csv",
+        );
+        assert_eq!(displacement_csv.lines().next(), Some(M3_CSV_HEADER));
+
+        let money = run_to_temp(
+            &["run", "emerged-gold-fiat-displacement", "--money-tape"],
+            "emerged-gold-displacement-money",
+        );
+        let mut money_lines = money.lines();
+        assert_eq!(
+            money_lines.next(),
+            Some("tick,agent,public_specie,public_fiat,demand_claims,spendable_money")
+        );
+        assert_agent7_or8_money_row(&money, "7");
+        assert_agent7_or8_money_row(&money, "8");
+
+        let spot = run_to_temp(
+            &["run", "emerged-gold-fiat-displacement", "--spot-tape"],
+            "emerged-gold-displacement-spot",
+        );
+        assert_eq!(
+            spot.lines().next(),
+            Some("tick,good,buyer,seller,price,qty")
+        );
+        assert!(spot.lines().skip(1).any(|line| line.starts_with("0,")));
+
+        let metrics = run_to_temp(
+            &["metrics", "emerged-gold-fiat-displacement", "-f", "table"],
+            "emerged-gold-displacement-metrics",
+        );
+        assert!(metrics
+            .lines()
+            .next()
+            .is_some_and(|line| line.contains("regime") && line.contains("tms")));
+        assert!(metrics.lines().skip(1).any(|line| line.contains("fiat")));
     }
 
     #[test]

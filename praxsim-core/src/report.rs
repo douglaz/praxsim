@@ -12,6 +12,8 @@ use crate::record::{
 use crate::sweep::{SweepKey, SweepRecord};
 use crate::timemarket::LoanTrade;
 
+pub const M3_CSV_HEADER: &str = "tick,regime,total_gold,spot_trades,labor_trades,loan_trades,public_specie,public_fiat,demand_claims,bank_reserves,fiduciary,time_deposits,tms,bank_credit_issued,fiat_credit_issued,fiat_fiscal_issued,credit_retired,bank_loan_trades,fiat_loan_trades,market_rate_bps,shadow_natural_rate_bps,shadow_rate_gap_bps,structure_length_ticks_x100,boom_projects_started,bust_abandoned_projects,abandoned_projects,capital_labor_consumed,capital_goods_consumed,debts_settled,debts_defaulted,project_debts_defaulted,early_receiver_wealth_delta,late_receiver_wealth_delta";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputFormat {
     Table,
@@ -755,7 +757,8 @@ fn m3_table_record_values(record: &M3Record) -> Vec<String> {
 
 fn render_m3_csv(records: &[M3Record]) -> String {
     let mut out = String::new();
-    out.push_str("tick,regime,total_gold,spot_trades,labor_trades,loan_trades,public_specie,public_fiat,demand_claims,bank_reserves,fiduciary,time_deposits,tms,bank_credit_issued,fiat_credit_issued,fiat_fiscal_issued,credit_retired,bank_loan_trades,fiat_loan_trades,market_rate_bps,shadow_natural_rate_bps,shadow_rate_gap_bps,structure_length_ticks_x100,boom_projects_started,bust_abandoned_projects,abandoned_projects,capital_labor_consumed,capital_goods_consumed,debts_settled,debts_defaulted,project_debts_defaulted,early_receiver_wealth_delta,late_receiver_wealth_delta\n");
+    out.push_str(M3_CSV_HEADER);
+    out.push('\n');
     for record in records {
         out.push_str(&format!(
             "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",

@@ -192,6 +192,7 @@ mod tests {
             ScenarioName::SuspensionOfConvertibility,
             ScenarioName::FiatCreditExpansion,
             ScenarioName::FiatFiscalCantillon,
+            ScenarioName::EmergedGoldFiatDisplacement,
         ] {
             let scenario = credit_disabled_scenario(&builtin_market_scenario(name));
             let periods = scenario.periods;
@@ -313,6 +314,33 @@ mod tests {
                     && policy.max_fiscal_issue_per_tick == Gold::ZERO
                     && policy.max_credit_issue_per_tick == Gold::ZERO,
             _ => true,
+        }));
+    }
+
+    #[test]
+    fn emerged_gold_fiat_displacement_shadow_removes_printing() {
+        let scenario = builtin_market_scenario(ScenarioName::EmergedGoldFiatDisplacement);
+        assert!(scenario
+            .events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::FiatPrint { .. })));
+
+        let neutralized = credit_disabled_scenario(&scenario);
+        assert!(neutralized
+            .events
+            .iter()
+            .all(|event| !matches!(event.kind, EventKind::FiatPrint { .. })));
+
+        let periods = neutralized.periods;
+        let mut society = Society::from_scenario(neutralized);
+        society.run(periods);
+
+        assert!(society.m3_records.iter().all(|record| {
+            record.bank_credit_issued == Gold::ZERO
+                && record.fiat_credit_issued == Gold::ZERO
+                && record.fiat_fiscal_issued == Gold::ZERO
+                && record.bank_loan_trades == 0
+                && record.fiat_loan_trades == 0
         }));
     }
 
