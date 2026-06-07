@@ -4272,7 +4272,8 @@ fn validate_v2_initial_money_balances_zero(
 pub(crate) fn banks_for_scenario(scenario: crate::scenario::ScenarioName) -> Vec<Bank> {
     match scenario {
         crate::scenario::ScenarioName::FractionalReserve
-        | crate::scenario::ScenarioName::SuspensionOfConvertibility => vec![Bank {
+        | crate::scenario::ScenarioName::SuspensionOfConvertibility
+        | crate::scenario::ScenarioName::EmergedGoldFractionalReserve => vec![Bank {
             id: BankId(1),
             name: "fractional bank",
             reserves: Gold::ZERO,

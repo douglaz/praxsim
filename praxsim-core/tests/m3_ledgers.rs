@@ -8,7 +8,7 @@ use praxsim_core::purpose::CreditSource;
 use praxsim_core::scenario::{builtin_market_scenario, Event, EventKind, ScenarioName};
 use praxsim_core::society::Society;
 
-const M3_SCENARIOS: [ScenarioName; 8] = [
+const M3_SCENARIOS: [ScenarioName; 10] = [
     ScenarioName::CommodityCreditNeutral,
     ScenarioName::FractionalReserve,
     ScenarioName::SuspensionOfConvertibility,
@@ -17,6 +17,8 @@ const M3_SCENARIOS: [ScenarioName; 8] = [
     ScenarioName::CantillonIsolation,
     ScenarioName::EmergedGoldSoundControl,
     ScenarioName::EmergedGoldFiatDisplacement,
+    ScenarioName::EmergedGoldFractionalReserve,
+    ScenarioName::EmergedGoldFiatCreditExpansion,
 ];
 
 #[test]
@@ -51,6 +53,7 @@ fn money_ledgers_reconcile_every_tick() {
                     | ScenarioName::FiatFiscalCantillon
                     | ScenarioName::CantillonIsolation
                     | ScenarioName::EmergedGoldFiatDisplacement
+                    | ScenarioName::EmergedGoldFiatCreditExpansion
             ) {
                 assert_eq!(
                     record.tms,
@@ -70,7 +73,9 @@ fn money_ledgers_reconcile_every_tick() {
             assert_eq!(record.time_deposits, Gold::ZERO);
             if matches!(
                 name,
-                ScenarioName::FractionalReserve | ScenarioName::SuspensionOfConvertibility
+                ScenarioName::FractionalReserve
+                    | ScenarioName::SuspensionOfConvertibility
+                    | ScenarioName::EmergedGoldFractionalReserve
             ) {
                 assert_eq!(
                     record.tms,
@@ -93,11 +98,14 @@ fn expected_regime_for_tick(name: ScenarioName, tick: u64) -> Regime {
     match name {
         ScenarioName::SuspensionOfConvertibility if tick >= 4 => Regime::SuspendedConvertibility,
         ScenarioName::SuspensionOfConvertibility => Regime::FractionalConvertible,
-        ScenarioName::FractionalReserve => Regime::FractionalConvertible,
+        ScenarioName::FractionalReserve | ScenarioName::EmergedGoldFractionalReserve => {
+            Regime::FractionalConvertible
+        }
         ScenarioName::FiatCreditExpansion
         | ScenarioName::FiatFiscalCantillon
         | ScenarioName::CantillonIsolation
-        | ScenarioName::EmergedGoldFiatDisplacement => Regime::Fiat,
+        | ScenarioName::EmergedGoldFiatDisplacement
+        | ScenarioName::EmergedGoldFiatCreditExpansion => Regime::Fiat,
         ScenarioName::CommodityCreditNeutral | ScenarioName::EmergedGoldSoundControl => {
             Regime::SoundGold
         }

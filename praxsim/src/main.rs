@@ -532,11 +532,17 @@ fn help_text() -> String {
         "  prax run emerged-gold-fiat-displacement -f table",
         "  prax run emerged-gold-fiat-displacement --money-tape",
         "  prax run emerged-gold-fiat-displacement --spot-tape",
+        "  prax run emerged-gold-fractional-reserve --bank-tape",
+        "  prax run emerged-gold-fiat-credit-expansion --money-tape",
         "  prax run sound-money-100pct --loan-tape",
         "  prax run fiat-credit-expansion --money-tape",
         "  prax run fractional-reserve --bank-tape",
         "  prax metrics emerged-gold-fiat-displacement -f table",
+        "  prax metrics emerged-gold-fractional-reserve -f table",
+        "  prax metrics emerged-gold-fiat-credit-expansion -f table",
         "  prax metrics fiat-credit-expansion -f table",
+        "  prax sweep emerged-gold-fractional-reserve --vary bank-credit-per-tick=0,1,2 -f csv",
+        "  prax sweep emerged-gold-fiat-credit-expansion --vary issuer-credit-per-tick=0,1,2,3 -f csv",
         "  prax sweep fiat-credit-expansion --vary issuer-credit-per-tick=0,1,2,3 -f csv",
         "",
     ]
@@ -588,6 +594,13 @@ mod tests {
         let fields = row.split(',').collect::<Vec<_>>();
         assert_eq!(fields[2], "4");
         assert!(fields[3].parse::<u64>().expect("fiat field parses") < 4);
+    }
+
+    fn header_index(headers: &[&str], name: &str) -> usize {
+        headers
+            .iter()
+            .position(|header| *header == name)
+            .unwrap_or_else(|| panic!("missing header {name}"))
     }
 
     #[test]
@@ -947,6 +960,94 @@ mod tests {
     }
 
     #[test]
+    fn cli_lists_emerged_gold_m8_scenarios() {
+        let help = help_text();
+        let scenarios = scenarios_text();
+
+        assert!(help.contains("emerged-gold-fractional-reserve"));
+        assert!(help.contains("emerged-gold-fiat-credit-expansion"));
+        assert!(scenarios.contains("emerged-gold-fractional-reserve"));
+        assert!(scenarios.contains("convertible bank fiduciary credit"));
+        assert!(scenarios.contains("emerged-gold-fiat-credit-expansion"));
+        assert!(scenarios.contains("fiat credit boom, stop, bust"));
+    }
+
+    #[test]
+    fn cli_emerged_gold_fractional_reserve_commands_work() {
+        let csv = run_to_temp(
+            &["run", "emerged-gold-fractional-reserve", "-f", "csv"],
+            "emerged-gold-fractional-csv",
+        );
+        assert_eq!(csv.lines().next(), Some(M3_CSV_HEADER));
+
+        let bank = run_to_temp(
+            &["run", "emerged-gold-fractional-reserve", "--bank-tape"],
+            "emerged-gold-fractional-bank",
+        );
+        let mut bank_lines = bank.lines();
+        assert_eq!(
+            bank_lines.next(),
+            Some("tick,bank,reserves,demand_deposits,time_deposits,loans_outstanding,fiduciary_issued,reserve_ratio_bps,convertible,policy_enabled,policy_max_new_fiduciary_per_tick")
+        );
+        assert!(bank_lines.any(|line| line == "0,1,0,1,0,1,1,0,true,true,1"));
+
+        let metrics = run_to_temp(
+            &["metrics", "emerged-gold-fractional-reserve", "-f", "table"],
+            "emerged-gold-fractional-metrics",
+        );
+        assert!(metrics
+            .lines()
+            .next()
+            .is_some_and(|line| line.contains("regime") && line.contains("tms")));
+        assert!(metrics
+            .lines()
+            .skip(1)
+            .any(|line| line.contains("fractional")));
+    }
+
+    #[test]
+    fn cli_emerged_gold_fiat_credit_commands_work() {
+        let table = run_to_temp(
+            &["run", "emerged-gold-fiat-credit-expansion", "-f", "table"],
+            "emerged-gold-fiat-credit-table",
+        );
+        let tick0 = table
+            .lines()
+            .nth(1)
+            .expect("tick 0 table row")
+            .split_whitespace()
+            .collect::<Vec<_>>();
+        assert_eq!(tick0[0], "0");
+        assert_eq!(tick0[1], "fiat");
+        assert!(tick0[14].parse::<u64>().unwrap() > 0);
+        assert_eq!(tick0[15], "0");
+
+        let money = run_to_temp(
+            &["run", "emerged-gold-fiat-credit-expansion", "--money-tape"],
+            "emerged-gold-fiat-credit-money",
+        );
+        assert_eq!(
+            money.lines().next(),
+            Some("tick,agent,public_specie,public_fiat,demand_claims,spendable_money")
+        );
+
+        let metrics = run_to_temp(
+            &[
+                "metrics",
+                "emerged-gold-fiat-credit-expansion",
+                "-f",
+                "table",
+            ],
+            "emerged-gold-fiat-credit-metrics",
+        );
+        assert!(metrics
+            .lines()
+            .next()
+            .is_some_and(|line| line.contains("regime") && line.contains("tms")));
+        assert!(metrics.lines().skip(1).any(|line| line.contains("fiat")));
+    }
+
+    #[test]
     fn metrics_cli_outputs_csv_header() {
         let path = std::env::temp_dir().join(format!(
             "praxsim-cli-{}-metrics-cli-outputs-csv-header.csv",
@@ -1232,6 +1333,80 @@ mod tests {
             .iter()
             .position(|header| *header == "total_fiat_credit_issued")
             .unwrap();
+        let first = lines[1].split(',').collect::<Vec<_>>()[total_credit]
+            .parse::<u64>()
+            .unwrap();
+        let second = lines[2].split(',').collect::<Vec<_>>()[total_credit]
+            .parse::<u64>()
+            .unwrap();
+
+        assert_eq!(first, 0);
+        assert!(second > first);
+    }
+
+    #[test]
+    fn sweep_emerged_gold_issuer_credit_capacity_changes_fiat_credit_issued() {
+        let path = std::env::temp_dir().join(format!(
+            "praxsim-cli-{}-sweep-emerged-gold-issuer-credit.csv",
+            std::process::id()
+        ));
+        let path_string = path.to_string_lossy().into_owned();
+
+        run_cli(args(&[
+            "sweep",
+            "emerged-gold-fiat-credit-expansion",
+            "--vary",
+            "issuer-credit-per-tick=0,3",
+            "-f",
+            "csv",
+            "-o",
+            &path_string,
+        ]))
+        .unwrap();
+
+        let output = fs::read_to_string(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        let lines = output.lines().collect::<Vec<_>>();
+        let headers = lines[0].split(',').collect::<Vec<_>>();
+        let total_credit = header_index(&headers, "total_fiat_credit_issued");
+        let busts = header_index(&headers, "total_bust_abandoned_projects");
+        let labor = header_index(&headers, "final_capital_labor_consumed");
+        let goods = header_index(&headers, "final_capital_goods_consumed");
+        let first = lines[1].split(',').collect::<Vec<_>>();
+        let second = lines[2].split(',').collect::<Vec<_>>();
+
+        assert_eq!(first[total_credit].parse::<u64>().unwrap(), 0);
+        assert_eq!(first[busts].parse::<u64>().unwrap(), 0);
+        assert_eq!(first[labor].parse::<u64>().unwrap(), 0);
+        assert_eq!(first[goods].parse::<u64>().unwrap(), 0);
+        assert!(second[total_credit].parse::<u64>().unwrap() > 0);
+    }
+
+    #[test]
+    fn sweep_emerged_gold_bank_credit_capacity_changes_bank_credit_issued() {
+        let path = std::env::temp_dir().join(format!(
+            "praxsim-cli-{}-sweep-emerged-gold-bank-credit.csv",
+            std::process::id()
+        ));
+        let path_string = path.to_string_lossy().into_owned();
+
+        run_cli(args(&[
+            "sweep",
+            "emerged-gold-fractional-reserve",
+            "--vary",
+            "bank-credit-per-tick=0,1",
+            "-f",
+            "csv",
+            "-o",
+            &path_string,
+        ]))
+        .unwrap();
+
+        let output = fs::read_to_string(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        let lines = output.lines().collect::<Vec<_>>();
+        let headers = lines[0].split(',').collect::<Vec<_>>();
+        let total_credit = header_index(&headers, "total_bank_credit_issued");
         let first = lines[1].split(',').collect::<Vec<_>>()[total_credit]
             .parse::<u64>()
             .unwrap();

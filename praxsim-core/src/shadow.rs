@@ -44,7 +44,7 @@ pub fn run_credit_disabled_shadow(scenario: &MarketScenario) -> ShadowSeries {
     }
 }
 
-fn credit_disabled_scenario(scenario: &MarketScenario) -> MarketScenario {
+pub fn credit_disabled_scenario(scenario: &MarketScenario) -> MarketScenario {
     let mut neutralized = scenario.clone();
     neutralized.events = Vec::new();
 
@@ -193,6 +193,8 @@ mod tests {
             ScenarioName::FiatCreditExpansion,
             ScenarioName::FiatFiscalCantillon,
             ScenarioName::EmergedGoldFiatDisplacement,
+            ScenarioName::EmergedGoldFractionalReserve,
+            ScenarioName::EmergedGoldFiatCreditExpansion,
         ] {
             let scenario = credit_disabled_scenario(&builtin_market_scenario(name));
             let periods = scenario.periods;

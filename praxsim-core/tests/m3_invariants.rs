@@ -24,6 +24,8 @@ fn money_ledgers_reconcile_every_tick() {
         ScenarioName::CantillonIsolation,
         ScenarioName::EmergedGoldSoundControl,
         ScenarioName::EmergedGoldFiatDisplacement,
+        ScenarioName::EmergedGoldFractionalReserve,
+        ScenarioName::EmergedGoldFiatCreditExpansion,
     ] {
         let scenario = builtin_market_scenario(name);
         let society = run_m3_with_shadow(scenario);
@@ -104,33 +106,12 @@ fn commodity_credit_is_cycle_neutral() {
 
 #[test]
 fn fiduciary_expansion_opens_a_rate_gap() {
-    let scenario = builtin_market_scenario(ScenarioName::FractionalReserve);
-    let society = run_m3_with_shadow(scenario);
+    assert_fiduciary_expansion_opens_a_rate_gap(ScenarioName::FractionalReserve);
+}
 
-    assert!(society
-        .loan_trades
-        .iter()
-        .any(|trade| matches!(trade.funding, CreditSource::BankFiduciary(_))));
-    assert!(society
-        .m3_records
-        .iter()
-        .any(|record| record.demand_claims > Gold::ZERO));
-    assert!(society
-        .m3_records
-        .iter()
-        .any(|record| record.fiduciary > Gold::ZERO));
-
-    let active_positive_gap_ticks = society
-        .m3_records
-        .iter()
-        .filter(|record| {
-            record.bank_credit_issued > Gold::ZERO && record.shadow_rate_gap_bps.unwrap_or(0) > 0
-        })
-        .count();
-    assert!(
-        active_positive_gap_ticks >= 2,
-        "expected at least two active bank-credit ticks with positive shadow gap"
-    );
+#[test]
+fn emerged_gold_fiduciary_expansion_opens_a_rate_gap() {
+    assert_fiduciary_expansion_opens_a_rate_gap(ScenarioName::EmergedGoldFractionalReserve);
 }
 
 #[test]
@@ -215,15 +196,109 @@ fn hard_vs_soft_money() {
 
 #[test]
 fn expansion_then_stop_busts_and_consumes_capital() {
-    let scenario = builtin_market_scenario(ScenarioName::FiatCreditExpansion);
-    let stop_tick = scenario
+    assert_fiat_credit_expansion_then_stop_busts_and_consumes_capital(
+        ScenarioName::FiatCreditExpansion,
+    );
+}
+
+#[test]
+fn emerged_gold_fiat_credit_expands_stops_and_busts() {
+    assert_fiat_credit_expansion_then_stop_busts_and_consumes_capital(
+        ScenarioName::EmergedGoldFiatCreditExpansion,
+    );
+}
+
+#[test]
+fn fractional_then_suspension_widens_gap() {
+    let scenario = builtin_market_scenario(ScenarioName::SuspensionOfConvertibility);
+    let suspension_tick = scenario
         .events
         .iter()
         .find_map(|event| match event.kind {
+            EventKind::SetRegime(Regime::SuspendedConvertibility) => Some(event.tick.0),
+            _ => None,
+        })
+        .expect("suspension event exists");
+    let society = run_m3_with_shadow(scenario);
+
+    let before_peak = peak_shadow_gap(&society.m3_records, |tick| tick < suspension_tick);
+    let after_peak = peak_shadow_gap(&society.m3_records, |tick| tick >= suspension_tick);
+    assert!(
+        after_peak > before_peak,
+        "suspension should widen the peak shadow gap"
+    );
+
+    let before_capacity = society
+        .m3_records
+        .iter()
+        .filter(|record| record.m2.tick < suspension_tick)
+        .map(|record| record.bank_credit_issued.0)
+        .max()
+        .unwrap_or(0);
+    let after_capacity = society
+        .m3_records
+        .iter()
+        .filter(|record| record.m2.tick >= suspension_tick)
+        .map(|record| record.bank_credit_issued.0)
+        .max()
+        .unwrap_or(0);
+    assert!(after_capacity > before_capacity);
+}
+
+#[test]
+fn golden_m3_series_is_stable() {
+    // Updated when credit-channel Cantillon receipts were added (concerns2.md B1): the
+    // fiat-credit boom's first receivers now populate early/late receiver wealth deltas,
+    // which this hash covers. The rest of the M3 series is byte-identical.
+    const EXPECTED: u64 = 0x27c2_820c_7db0_795a;
+    let mut scenario = builtin_market_scenario(ScenarioName::FiatCreditExpansion);
+    scenario.seed = 31;
+    let society = run_m3_with_shadow(scenario);
+
+    let actual = hash_m3_series(&society.m3_records);
+    assert_eq!(actual, EXPECTED, "actual golden hash: {actual:#018x}");
+}
+
+fn assert_fiduciary_expansion_opens_a_rate_gap(name: ScenarioName) {
+    let scenario = builtin_market_scenario(name);
+    let society = run_m3_with_shadow(scenario);
+
+    assert!(society
+        .loan_trades
+        .iter()
+        .any(|trade| matches!(trade.funding, CreditSource::BankFiduciary(_))));
+    assert!(society
+        .m3_records
+        .iter()
+        .any(|record| record.demand_claims > Gold::ZERO));
+    assert!(society
+        .m3_records
+        .iter()
+        .any(|record| record.fiduciary > Gold::ZERO));
+
+    let active_positive_gap_ticks = society
+        .m3_records
+        .iter()
+        .filter(|record| {
+            record.bank_credit_issued > Gold::ZERO && record.shadow_rate_gap_bps.unwrap_or(0) > 0
+        })
+        .count();
+    assert!(
+        active_positive_gap_ticks >= 2,
+        "{name:?} should have at least two active bank-credit ticks with positive shadow gap"
+    );
+}
+
+fn assert_fiat_credit_expansion_then_stop_busts_and_consumes_capital(name: ScenarioName) {
+    let scenario = builtin_market_scenario(name);
+    let stop_tick = scenario
+        .events
+        .iter()
+        .find_map(|event| match &event.kind {
             EventKind::StopIssuerCredit { .. } => Some(event.tick.0),
             _ => None,
         })
-        .expect("fiat-credit-expansion has a stop event");
+        .expect("fiat-credit scenario has a stop event");
     let shadow = run_credit_disabled_shadow(&scenario);
     let society = run_m3_with_shadow(scenario);
     let records = &society.m3_records;
@@ -284,57 +359,6 @@ fn expansion_then_stop_busts_and_consumes_capital() {
         .iter()
         .filter(|record| record.m2.tick >= stop_tick)
         .all(|record| record.fiat_credit_issued == Gold::ZERO));
-}
-
-#[test]
-fn fractional_then_suspension_widens_gap() {
-    let scenario = builtin_market_scenario(ScenarioName::SuspensionOfConvertibility);
-    let suspension_tick = scenario
-        .events
-        .iter()
-        .find_map(|event| match event.kind {
-            EventKind::SetRegime(Regime::SuspendedConvertibility) => Some(event.tick.0),
-            _ => None,
-        })
-        .expect("suspension event exists");
-    let society = run_m3_with_shadow(scenario);
-
-    let before_peak = peak_shadow_gap(&society.m3_records, |tick| tick < suspension_tick);
-    let after_peak = peak_shadow_gap(&society.m3_records, |tick| tick >= suspension_tick);
-    assert!(
-        after_peak > before_peak,
-        "suspension should widen the peak shadow gap"
-    );
-
-    let before_capacity = society
-        .m3_records
-        .iter()
-        .filter(|record| record.m2.tick < suspension_tick)
-        .map(|record| record.bank_credit_issued.0)
-        .max()
-        .unwrap_or(0);
-    let after_capacity = society
-        .m3_records
-        .iter()
-        .filter(|record| record.m2.tick >= suspension_tick)
-        .map(|record| record.bank_credit_issued.0)
-        .max()
-        .unwrap_or(0);
-    assert!(after_capacity > before_capacity);
-}
-
-#[test]
-fn golden_m3_series_is_stable() {
-    // Updated when credit-channel Cantillon receipts were added (concerns2.md B1): the
-    // fiat-credit boom's first receivers now populate early/late receiver wealth deltas,
-    // which this hash covers. The rest of the M3 series is byte-identical.
-    const EXPECTED: u64 = 0x27c2_820c_7db0_795a;
-    let mut scenario = builtin_market_scenario(ScenarioName::FiatCreditExpansion);
-    scenario.seed = 31;
-    let society = run_m3_with_shadow(scenario);
-
-    let actual = hash_m3_series(&society.m3_records);
-    assert_eq!(actual, EXPECTED, "actual golden hash: {actual:#018x}");
 }
 
 fn peak_shadow_gap(records: &[M3Record], tick_filter: impl Fn(u64) -> bool) -> i64 {

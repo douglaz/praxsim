@@ -42,6 +42,10 @@ directory's `plan.md`; this repository is the executable kernel.
   gold-promotion endowment, then a separate fiat-displacement scenario applies a
   tick-0 fiscal fiat event. Ordinary payments spend fiat before specie, so first
   receivers retain emerged gold while fiat circulates.
+- M8 adds the emerged-gold credit ladder: the M6 bridge remains intact while a
+  separate credit-cycle cohort is appended so bank fiduciary credit and fiat
+  circulation credit can run through the existing M3 shadow-gap and boom/bust
+  machinery.
 
 ## V2 scenario
 
@@ -90,6 +94,8 @@ counts, capital consumption, Cantillon deltas, and the shadow rate gap.
 | `cantillon-isolation` | Narrow first-receiver fiat injection and realized wealth redistribution. | `cargo run -p praxsim -- run cantillon-isolation -f table` |
 | `emerged-gold-sound-control` | M3 sound-gold ledger bridge from the M6 emerged-gold endowment. | `cargo run -p praxsim -- run emerged-gold-sound-control -f table` |
 | `emerged-gold-fiat-displacement` | Tick-0 fiscal fiat routed to first receivers and spent before emerged-gold specie. | `cargo run -p praxsim -- run emerged-gold-fiat-displacement -f table` |
+| `emerged-gold-fractional-reserve` | Emerged-gold bridge with convertible bank fiduciary credit. | `cargo run -p praxsim -- run emerged-gold-fractional-reserve -f table` |
+| `emerged-gold-fiat-credit-expansion` | Emerged-gold bridge with fiat credit boom, stop, bust, and capital consumption. | `cargo run -p praxsim -- run emerged-gold-fiat-credit-expansion -f table` |
 
 ### Emerged-gold M3 bridge
 
@@ -113,6 +119,38 @@ cargo run -p praxsim -- run emerged-gold-fiat-displacement -f table
 cargo run -p praxsim -- run emerged-gold-fiat-displacement --money-tape
 cargo run -p praxsim -- run emerged-gold-fiat-displacement --spot-tape
 cargo run -p praxsim -- metrics emerged-gold-fiat-displacement -f table
+```
+
+### Emerged-gold credit ladder
+
+M8 keeps agents 1 through 10 exactly equal to `emerged_gold_bridge_agents()`.
+Those bridge agents carry the 16 public-specie units selected in M6, and their
+`stock[GOLD]` remains zero. The credit scenarios then append a separate
+credit-cycle add-on cohort with non-overlapping agent IDs. Any add-on specie is
+accounted separately from the 16-unit bridge base.
+
+The claim is: the M6 bridge remains intact and the credit layer is introduced on
+top. It is not a claim that every specie unit in the enlarged M8 society emerged
+in M6.
+
+`emerged-gold-fractional-reserve` switches from sound gold to fractional
+convertibility at tick 0, enables one bank, and issues bank fiduciary credit
+through crossed loan orders. `emerged-gold-fiat-credit-expansion` switches from
+sound gold to fiat at tick 0, enables issuer credit without fiscal printing, then
+stops issuer credit and lets the long-project bust occur through the existing
+M3 capital/project machinery.
+
+```bash
+cargo run -p praxsim -- run emerged-gold-fractional-reserve -f table
+cargo run -p praxsim -- run emerged-gold-fractional-reserve --bank-tape
+cargo run -p praxsim -- run emerged-gold-fractional-reserve --loan-tape
+cargo run -p praxsim -- metrics emerged-gold-fractional-reserve -f table
+cargo run -p praxsim -- sweep emerged-gold-fractional-reserve --vary bank-credit-per-tick=0,1,2 -f csv
+cargo run -p praxsim -- run emerged-gold-fiat-credit-expansion -f table
+cargo run -p praxsim -- run emerged-gold-fiat-credit-expansion --money-tape
+cargo run -p praxsim -- run emerged-gold-fiat-credit-expansion --loan-tape
+cargo run -p praxsim -- metrics emerged-gold-fiat-credit-expansion -f table
+cargo run -p praxsim -- sweep emerged-gold-fiat-credit-expansion --vary issuer-credit-per-tick=0,1,2,3 -f csv
 ```
 
 ## Commands
@@ -144,6 +182,12 @@ cargo run -p praxsim -- run emerged-gold-sound-control -f table
 cargo run -p praxsim -- run emerged-gold-fiat-displacement -f table
 cargo run -p praxsim -- run emerged-gold-fiat-displacement --money-tape
 cargo run -p praxsim -- run emerged-gold-fiat-displacement --spot-tape
+cargo run -p praxsim -- run emerged-gold-fractional-reserve -f table
+cargo run -p praxsim -- run emerged-gold-fractional-reserve --bank-tape
+cargo run -p praxsim -- run emerged-gold-fractional-reserve --loan-tape
+cargo run -p praxsim -- run emerged-gold-fiat-credit-expansion -f table
+cargo run -p praxsim -- run emerged-gold-fiat-credit-expansion --money-tape
+cargo run -p praxsim -- run emerged-gold-fiat-credit-expansion --loan-tape
 cargo run -p praxsim -- run menger-salt-money -f table
 cargo run -p praxsim -- run menger-salt-money -f csv
 cargo run -p praxsim -- run menger-salt-money --barter-tape
@@ -155,8 +199,12 @@ cargo run -p praxsim -- run menger-gold-money --barter-tape
 cargo run -p praxsim -- run menger-gold-money --saleability-tape
 cargo run -p praxsim -- run menger-gold-money --spot-tape
 cargo run -p praxsim -- metrics emerged-gold-fiat-displacement -f table
+cargo run -p praxsim -- metrics emerged-gold-fractional-reserve -f table
+cargo run -p praxsim -- metrics emerged-gold-fiat-credit-expansion -f table
 cargo run -p praxsim -- metrics fiat-credit-expansion -f table
 cargo run -p praxsim -- metrics fiat-fiscal-cantillon -f csv
+cargo run -p praxsim -- sweep emerged-gold-fractional-reserve --vary bank-credit-per-tick=0,1,2 -f csv
+cargo run -p praxsim -- sweep emerged-gold-fiat-credit-expansion --vary issuer-credit-per-tick=0,1,2,3 -f csv
 cargo run -p praxsim -- sweep fiat-credit-expansion --vary issuer-credit-per-tick=0,1,2,3 -f csv
 ```
 
