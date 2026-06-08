@@ -8,7 +8,7 @@ use praxsim_core::purpose::CreditSource;
 use praxsim_core::scenario::{builtin_market_scenario, Event, EventKind, ScenarioName};
 use praxsim_core::society::Society;
 
-const M3_SCENARIOS: [ScenarioName; 12] = [
+const M3_SCENARIOS: [ScenarioName; 14] = [
     ScenarioName::CommodityCreditNeutral,
     ScenarioName::FractionalReserve,
     ScenarioName::SuspensionOfConvertibility,
@@ -21,6 +21,8 @@ const M3_SCENARIOS: [ScenarioName; 12] = [
     ScenarioName::EmergedGoldFiatCreditExpansion,
     ScenarioName::EmergedGoldReserveLeashControl,
     ScenarioName::EmergedGoldSuspensionOfConvertibility,
+    ScenarioName::EmergedGoldRedemptionRun,
+    ScenarioName::EmergedGoldSuspendedRedemption,
 ];
 
 #[test]
@@ -84,6 +86,8 @@ fn money_ledgers_reconcile_every_tick() {
                     | ScenarioName::EmergedGoldFractionalReserve
                     | ScenarioName::EmergedGoldReserveLeashControl
                     | ScenarioName::EmergedGoldSuspensionOfConvertibility
+                    | ScenarioName::EmergedGoldRedemptionRun
+                    | ScenarioName::EmergedGoldSuspendedRedemption
             ) {
                 assert_eq!(
                     record.tms,
@@ -108,8 +112,13 @@ fn expected_regime_for_tick(name: ScenarioName, tick: u64) -> Regime {
         ScenarioName::EmergedGoldSuspensionOfConvertibility if tick >= 4 => {
             Regime::SuspendedConvertibility
         }
+        ScenarioName::EmergedGoldSuspendedRedemption if tick >= 4 => {
+            Regime::SuspendedConvertibility
+        }
         ScenarioName::SuspensionOfConvertibility => Regime::FractionalConvertible,
         ScenarioName::EmergedGoldSuspensionOfConvertibility
+        | ScenarioName::EmergedGoldSuspendedRedemption
+        | ScenarioName::EmergedGoldRedemptionRun
         | ScenarioName::FractionalReserve
         | ScenarioName::EmergedGoldFractionalReserve
         | ScenarioName::EmergedGoldReserveLeashControl => Regime::FractionalConvertible,

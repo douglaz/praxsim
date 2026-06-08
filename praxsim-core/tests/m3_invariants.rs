@@ -28,6 +28,8 @@ fn money_ledgers_reconcile_every_tick() {
         ScenarioName::EmergedGoldFiatCreditExpansion,
         ScenarioName::EmergedGoldReserveLeashControl,
         ScenarioName::EmergedGoldSuspensionOfConvertibility,
+        ScenarioName::EmergedGoldRedemptionRun,
+        ScenarioName::EmergedGoldSuspendedRedemption,
     ] {
         let scenario = builtin_market_scenario(name);
         let society = run_m3_with_shadow(scenario);
@@ -55,6 +57,28 @@ fn money_ledgers_reconcile_every_tick() {
             }
         }
     }
+}
+
+#[test]
+fn redemption_run_exposes_reserve_shortfall_without_fiat() {
+    let society = run_m3_with_shadow(builtin_market_scenario(
+        ScenarioName::EmergedGoldRedemptionRun,
+    ));
+
+    let requested = sum_redemption_requested(&society.redemption_audit);
+    let honored = sum_redemption_honored(&society.redemption_audit);
+    let failed = sum_redemption_failed(&society.redemption_audit);
+    let final_record = society.m3_records.last().expect("redemption run records");
+
+    assert_eq!(requested, Gold(4));
+    assert_eq!(honored, Gold(2));
+    assert_eq!(failed, Gold(2));
+    assert_eq!(final_record.public_fiat, Gold::ZERO);
+    assert_eq!(final_record.fiat_credit_issued, Gold::ZERO);
+    assert_eq!(final_record.fiat_fiscal_issued, Gold::ZERO);
+    assert_eq!(final_record.bank_reserves, Gold::ZERO);
+    assert_eq!(final_record.demand_claims, Gold(2));
+    assert!(final_record.demand_claims > final_record.bank_reserves);
 }
 
 #[test]
@@ -439,6 +463,24 @@ fn sum_goods_consumed(records: &[M3Record]) -> u32 {
     records.iter().fold(0u32, |sum, record| {
         sum.saturating_add(record.m2.capital_goods_consumed)
     })
+}
+
+fn sum_redemption_requested(records: &[praxsim_core::record::RedemptionAuditRecord]) -> Gold {
+    records.iter().fold(Gold::ZERO, |sum, record| {
+        sum.saturating_add(record.requested)
+    })
+}
+
+fn sum_redemption_honored(records: &[praxsim_core::record::RedemptionAuditRecord]) -> Gold {
+    records
+        .iter()
+        .fold(Gold::ZERO, |sum, record| sum.saturating_add(record.honored))
+}
+
+fn sum_redemption_failed(records: &[praxsim_core::record::RedemptionAuditRecord]) -> Gold {
+    records
+        .iter()
+        .fold(Gold::ZERO, |sum, record| sum.saturating_add(record.failed))
 }
 
 fn hash_m3_series(records: &[M3Record]) -> u64 {

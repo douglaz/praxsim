@@ -49,6 +49,9 @@ directory's `plan.md`; this repository is the executable kernel.
 - M9 adds emerged-gold reserve-leash and suspension scenarios: a nonzero-reserve
   convertible bank is constrained by its reserve ratio, then suspended
   convertibility cuts that capacity leash and widens bank credit without fiat.
+- M10 adds demand-claim redemption and deterministic bank-run queues: claim
+  holders request specie, convertible banks honor requests until reserves are
+  exhausted, and suspended redemption refuses conversion without fiat.
 
 ## V2 scenario
 
@@ -101,6 +104,8 @@ counts, capital consumption, Cantillon deltas, and the shadow rate gap.
 | `emerged-gold-fiat-credit-expansion` | Emerged-gold bridge with fiat credit boom, stop, bust, and capital consumption. | `cargo run -p praxsim -- run emerged-gold-fiat-credit-expansion -f table` |
 | `emerged-gold-reserve-leash-control` | Emerged-gold bridge with a reserve-ratio-constrained convertible bank. | `cargo run -p praxsim -- run emerged-gold-reserve-leash-control -f table` |
 | `emerged-gold-suspension-of-convertibility` | Emerged-gold bridge where suspended redemption widens bank credit. | `cargo run -p praxsim -- run emerged-gold-suspension-of-convertibility -f table` |
+| `emerged-gold-redemption-run` | Emerged-gold bank run where demand-claim redemption exhausts reserves. | `cargo run -p praxsim -- run emerged-gold-redemption-run --redemption-tape` |
+| `emerged-gold-suspended-redemption` | Emerged-gold suspended redemption refuses demand-claim conversion. | `cargo run -p praxsim -- run emerged-gold-suspended-redemption --redemption-tape` |
 
 ### Emerged-gold M3 bridge
 
@@ -191,6 +196,33 @@ cargo run -p praxsim -- metrics emerged-gold-suspension-of-convertibility -f tab
 cargo run -p praxsim -- sweep emerged-gold-suspension-of-convertibility --vary bank-credit-per-tick=0,1,3 -f csv
 ```
 
+### Emerged-gold redemption runs
+
+M10 models redemption requests from demand-claim holders. The
+`emerged-gold-redemption-run` scenario follows the M9 reserve-leash control
+through tick 3, then all claim holders ask the bank for specie at tick 4. Honored
+redemption transfers bank reserves to public specie without changing the
+commodity base; failed redemption exposes reserve exhaustion once the bank's
+`Gold(2)` reserves are spent against `Gold(4)` claims.
+
+`emerged-gold-suspended-redemption` uses the same prefix and request stock, but
+switches to suspended convertibility, marks the bank non-convertible, and stops
+bank credit before the requests. The requests are recorded and refused; reserves
+stay in the bank and claims remain outstanding. This does not model legal
+tender, forced acceptance, depositor panic, or an endogenous bank-closure
+reaction.
+
+```bash
+cargo run -p praxsim -- run emerged-gold-redemption-run -f table
+cargo run -p praxsim -- run emerged-gold-redemption-run --redemption-tape
+cargo run -p praxsim -- run emerged-gold-redemption-run --bank-tape
+cargo run -p praxsim -- run emerged-gold-redemption-run --money-tape
+cargo run -p praxsim -- run emerged-gold-suspended-redemption -f table
+cargo run -p praxsim -- run emerged-gold-suspended-redemption --redemption-tape
+cargo run -p praxsim -- run emerged-gold-suspended-redemption --bank-tape
+cargo run -p praxsim -- run emerged-gold-suspended-redemption --money-tape
+```
+
 ## Commands
 
 ```bash
@@ -231,6 +263,14 @@ cargo run -p praxsim -- run emerged-gold-reserve-leash-control --bank-tape
 cargo run -p praxsim -- run emerged-gold-suspension-of-convertibility -f table
 cargo run -p praxsim -- run emerged-gold-suspension-of-convertibility --bank-tape
 cargo run -p praxsim -- run emerged-gold-suspension-of-convertibility --loan-tape
+cargo run -p praxsim -- run emerged-gold-redemption-run -f table
+cargo run -p praxsim -- run emerged-gold-redemption-run --redemption-tape
+cargo run -p praxsim -- run emerged-gold-redemption-run --bank-tape
+cargo run -p praxsim -- run emerged-gold-redemption-run --money-tape
+cargo run -p praxsim -- run emerged-gold-suspended-redemption -f table
+cargo run -p praxsim -- run emerged-gold-suspended-redemption --redemption-tape
+cargo run -p praxsim -- run emerged-gold-suspended-redemption --bank-tape
+cargo run -p praxsim -- run emerged-gold-suspended-redemption --money-tape
 cargo run -p praxsim -- run menger-salt-money -f table
 cargo run -p praxsim -- run menger-salt-money -f csv
 cargo run -p praxsim -- run menger-salt-money --barter-tape

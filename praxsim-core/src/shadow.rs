@@ -142,7 +142,8 @@ fn shadow_bank_ids(scenario: &MarketScenario) -> Vec<BankId> {
             EventKind::SetReserveRatio { bank, .. }
             | EventKind::SetBankConvertibility { bank, .. }
             | EventKind::SetBankCreditPolicy { bank, .. }
-            | EventKind::StopBankCredit { bank } => ids.push(bank),
+            | EventKind::StopBankCredit { bank }
+            | EventKind::RedeemDemandClaims { bank, .. } => ids.push(bank),
             _ => {}
         }
     }

@@ -158,6 +158,7 @@ impl World {
             | EventKind::SetBankConvertibility { .. }
             | EventKind::SetBankCreditPolicy { .. }
             | EventKind::StopBankCredit { .. }
+            | EventKind::RedeemDemandClaims { .. }
             | EventKind::SetRegime(_)
             | EventKind::FiatPrint { .. }
             | EventKind::SetIssuerPolicy { .. }

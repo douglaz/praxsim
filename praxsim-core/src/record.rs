@@ -259,3 +259,24 @@ pub struct BankAuditRecord {
     pub policy_enabled: bool,
     pub policy_max_new_fiduciary_per_tick: Gold,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RedemptionOutcome {
+    Honored,
+    PartiallyHonored,
+    ReserveExhausted,
+    Suspended,
+    NoClaim,
+    BankMissing,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RedemptionAuditRecord {
+    pub tick: u64,
+    pub bank: BankId,
+    pub agent: AgentId,
+    pub requested: Gold,
+    pub honored: Gold,
+    pub failed: Gold,
+    pub outcome: RedemptionOutcome,
+}

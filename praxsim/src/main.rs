@@ -5,8 +5,8 @@ use std::process;
 use praxsim_core::metrics::build_m4_records;
 use praxsim_core::report::{
     render, render_bank_tape, render_barter_tape, render_labor_tape, render_loan_tape, render_m2,
-    render_m3, render_m4, render_market, render_money_tape, render_saleability_tape, render_sweep,
-    render_tape, render_v2, OutputFormat,
+    render_m3, render_m4, render_market, render_money_tape, render_redemption_tape,
+    render_saleability_tape, render_sweep, render_tape, render_v2, OutputFormat,
 };
 use praxsim_core::scenario::{
     builtin_market_scenario, builtin_scenario, scenario_infos, ScenarioKind, ScenarioName,
@@ -219,6 +219,7 @@ fn run_scenario(args: &[String]) -> Result<(), String> {
     let mut spot_tape = false;
     let mut money_tape = false;
     let mut bank_tape = false;
+    let mut redemption_tape = false;
     let mut barter_tape = false;
     let mut saleability_tape = false;
     let mut periods = None;
@@ -282,6 +283,10 @@ fn run_scenario(args: &[String]) -> Result<(), String> {
                 bank_tape = true;
                 i += 1;
             }
+            "--redemption-tape" => {
+                redemption_tape = true;
+                i += 1;
+            }
             "--barter-tape" => {
                 barter_tape = true;
                 i += 1;
@@ -300,6 +305,7 @@ fn run_scenario(args: &[String]) -> Result<(), String> {
         spot_tape,
         money_tape,
         bank_tape,
+        redemption_tape,
         barter_tape,
         saleability_tape,
     ]
@@ -313,10 +319,10 @@ fn run_scenario(args: &[String]) -> Result<(), String> {
     if (barter_tape || saleability_tape) && scenario_kind != ScenarioKind::MarketV2 {
         return Err("V2 tapes are only available for V2 scenarios".to_string());
     }
-    if (money_tape || bank_tape) && scenario_kind == ScenarioKind::MarketV2 {
+    if (money_tape || bank_tape || redemption_tape) && scenario_kind == ScenarioKind::MarketV2 {
         return Err("M3 audit tapes are not available for V2 scenarios".to_string());
     }
-    if (money_tape || bank_tape) && scenario_kind != ScenarioKind::MarketM3 {
+    if (money_tape || bank_tape || redemption_tape) && scenario_kind != ScenarioKind::MarketM3 {
         return Err("M3 audit tapes are only available for M3 scenarios".to_string());
     }
 
@@ -397,7 +403,7 @@ fn run_scenario(args: &[String]) -> Result<(), String> {
             if let Some(seed) = seed {
                 scenario.seed = seed;
             }
-            if money_tape || bank_tape {
+            if money_tape || bank_tape || redemption_tape {
                 let periods = scenario.periods;
                 let mut society =
                     Society::try_from_scenario(scenario).map_err(|err| err.to_string())?;
@@ -410,8 +416,12 @@ fn run_scenario(args: &[String]) -> Result<(), String> {
                 society.run(periods);
                 if money_tape {
                     render_money_tape(&society.money_audit)
-                } else {
+                } else if bank_tape {
                     render_bank_tape(&society.bank_audit)
+                } else if redemption_tape {
+                    render_redemption_tape(&society.redemption_audit)
+                } else {
+                    unreachable!("M3 tape branch requires a selected tape")
                 }
             } else if loan_tape {
                 let society = run_m3_with_shadow_without_metrics(scenario);
@@ -511,7 +521,7 @@ fn help_text() -> String {
         "prax commands:",
         "  prax help",
         "  prax scenarios",
-        "  prax run <scenario> [-p PERIODS] [-s SEED] [-f table|csv] [--tape] [--loan-tape] [--labor-tape] [--spot-tape] [--money-tape] [--bank-tape] [--barter-tape] [--saleability-tape] [-o FILE]",
+        "  prax run <scenario> [-p PERIODS] [-s SEED] [-f table|csv] [--tape] [--loan-tape] [--labor-tape] [--spot-tape] [--money-tape] [--bank-tape] [--redemption-tape] [--barter-tape] [--saleability-tape] [-o FILE]",
         "  prax metrics <scenario> [-p PERIODS] [-s SEED] [-f table|csv] [-o FILE]",
         "  prax sweep <scenario> --vary KEY=VALUES [--vary KEY=VALUES ...] [-p PERIODS] [-s SEED] [-f table|csv] [-o FILE]",
         "  sweep keys: issuer-credit-per-tick, bank-credit-per-tick, reserve-ratio-bps, fiscal-print",
@@ -542,6 +552,8 @@ fn help_text() -> String {
         "  prax metrics emerged-gold-fiat-credit-expansion -f table",
         "  prax run emerged-gold-reserve-leash-control --bank-tape",
         "  prax run emerged-gold-suspension-of-convertibility --bank-tape",
+        "  prax run emerged-gold-redemption-run --redemption-tape",
+        "  prax run emerged-gold-suspended-redemption --redemption-tape",
         "  prax metrics emerged-gold-suspension-of-convertibility -f table",
         "  prax metrics fiat-credit-expansion -f table",
         "  prax sweep emerged-gold-fractional-reserve --vary bank-credit-per-tick=0,1,2 -f csv",
@@ -605,6 +617,18 @@ mod tests {
             .iter()
             .position(|header| *header == name)
             .unwrap_or_else(|| panic!("missing header {name}"))
+    }
+
+    fn sum_csv_column(lines: &[&str], column: usize) -> u64 {
+        lines.iter().skip(1).fold(0u64, |sum, line| {
+            let value = line
+                .split(',')
+                .nth(column)
+                .unwrap_or("0")
+                .parse::<u64>()
+                .unwrap();
+            sum.saturating_add(value)
+        })
     }
 
     #[test]
@@ -780,6 +804,10 @@ mod tests {
     fn cli_rejects_money_tape_for_v2() {
         assert_eq!(
             run_cli(args(&["run", "menger-salt-money", "--money-tape"])),
+            Err("M3 audit tapes are not available for V2 scenarios".to_string())
+        );
+        assert_eq!(
+            run_cli(args(&["run", "menger-salt-money", "--redemption-tape"])),
             Err("M3 audit tapes are not available for V2 scenarios".to_string())
         );
     }
@@ -1023,6 +1051,20 @@ mod tests {
     }
 
     #[test]
+    fn cli_lists_emerged_gold_m10_scenarios() {
+        let help = help_text();
+        let scenarios = scenarios_text();
+
+        assert!(help.contains("--redemption-tape"));
+        assert!(help.contains("emerged-gold-redemption-run"));
+        assert!(help.contains("emerged-gold-suspended-redemption"));
+        assert!(scenarios.contains("emerged-gold-redemption-run"));
+        assert!(scenarios.contains("demand-claim redemption exhausts reserves"));
+        assert!(scenarios.contains("emerged-gold-suspended-redemption"));
+        assert!(scenarios.contains("refuses demand-claim conversion"));
+    }
+
+    #[test]
     fn cli_emerged_gold_reserve_leash_control_commands_work() {
         let csv = run_to_temp(
             &["run", "emerged-gold-reserve-leash-control", "-f", "csv"],
@@ -1113,6 +1155,83 @@ mod tests {
             .lines()
             .skip(1)
             .any(|line| line.contains("suspended")));
+    }
+
+    #[test]
+    fn cli_emerged_gold_redemption_commands_work() {
+        let redemption = run_to_temp(
+            &["run", "emerged-gold-redemption-run", "--redemption-tape"],
+            "emerged-gold-redemption-run-redemption",
+        );
+        let lines = redemption.lines().collect::<Vec<_>>();
+        assert_eq!(
+            lines.first().copied(),
+            Some("tick,bank,agent,requested,honored,failed,outcome")
+        );
+        assert_eq!(sum_csv_column(&lines, 3), 4);
+        assert_eq!(sum_csv_column(&lines, 4), 2);
+        assert_eq!(sum_csv_column(&lines, 5), 2);
+        assert!(lines
+            .iter()
+            .skip(1)
+            .any(|line| { line.ends_with(",partial") || line.ends_with(",reserve-exhausted") }));
+
+        let bank = run_to_temp(
+            &["run", "emerged-gold-redemption-run", "--bank-tape"],
+            "emerged-gold-redemption-run-bank",
+        );
+        let tick4_bank = bank
+            .lines()
+            .find(|line| line.starts_with("4,1,"))
+            .expect("tick 4 bank row")
+            .split(',')
+            .collect::<Vec<_>>();
+        assert_eq!(tick4_bank[2], "0");
+
+        let table = run_to_temp(
+            &["run", "emerged-gold-redemption-run", "-f", "table"],
+            "emerged-gold-redemption-run-table",
+        );
+        assert!(table
+            .lines()
+            .next()
+            .is_some_and(|line| line.contains("regime") && line.contains("tms")));
+    }
+
+    #[test]
+    fn cli_emerged_gold_suspended_redemption_commands_work() {
+        let redemption = run_to_temp(
+            &[
+                "run",
+                "emerged-gold-suspended-redemption",
+                "--redemption-tape",
+            ],
+            "emerged-gold-suspended-redemption-redemption",
+        );
+        let lines = redemption.lines().collect::<Vec<_>>();
+        assert_eq!(
+            lines.first().copied(),
+            Some("tick,bank,agent,requested,honored,failed,outcome")
+        );
+        assert_eq!(sum_csv_column(&lines, 3), 4);
+        assert_eq!(sum_csv_column(&lines, 4), 0);
+        assert_eq!(sum_csv_column(&lines, 5), 4);
+        assert!(lines
+            .iter()
+            .skip(1)
+            .all(|line| line.ends_with(",suspended")));
+
+        let bank = run_to_temp(
+            &["run", "emerged-gold-suspended-redemption", "--bank-tape"],
+            "emerged-gold-suspended-redemption-bank",
+        );
+        let tick4_bank = bank
+            .lines()
+            .find(|line| line.starts_with("4,1,"))
+            .expect("tick 4 bank row")
+            .split(',')
+            .collect::<Vec<_>>();
+        assert_eq!(tick4_bank[2], "2");
     }
 
     #[test]
@@ -1270,6 +1389,24 @@ mod tests {
                 "fiat-credit-expansion",
                 "--money-tape",
                 "--loan-tape",
+            ])),
+            Err("only one tape may be selected".to_string())
+        );
+        assert_eq!(
+            run_cli(args(&[
+                "run",
+                "emerged-gold-redemption-run",
+                "--redemption-tape",
+                "--bank-tape",
+            ])),
+            Err("only one tape may be selected".to_string())
+        );
+        assert_eq!(
+            run_cli(args(&[
+                "run",
+                "emerged-gold-redemption-run",
+                "--redemption-tape",
+                "--tape",
             ])),
             Err("only one tape may be selected".to_string())
         );

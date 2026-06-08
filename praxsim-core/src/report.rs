@@ -6,8 +6,8 @@ use crate::good::{good_name, Gold, GoodId};
 use crate::market::Trade;
 use crate::menger::SaleabilitySnapshot;
 use crate::record::{
-    BankAuditRecord, M2Record, M3Record, M4Record, MarketRecord, MoneyAuditRecord, Record, V2Phase,
-    V2Record,
+    BankAuditRecord, M2Record, M3Record, M4Record, MarketRecord, MoneyAuditRecord, Record,
+    RedemptionAuditRecord, RedemptionOutcome, V2Phase, V2Record,
 };
 use crate::sweep::{SweepKey, SweepRecord};
 use crate::timemarket::LoanTrade;
@@ -233,6 +233,35 @@ pub fn render_bank_tape(records: &[BankAuditRecord]) -> String {
         ));
     }
     out
+}
+
+pub fn render_redemption_tape(records: &[RedemptionAuditRecord]) -> String {
+    let mut out = String::new();
+    out.push_str("tick,bank,agent,requested,honored,failed,outcome\n");
+    for record in records {
+        out.push_str(&format!(
+            "{},{},{},{},{},{},{}\n",
+            record.tick,
+            record.bank.0,
+            record.agent.0,
+            record.requested.0,
+            record.honored.0,
+            record.failed.0,
+            redemption_outcome_name(record.outcome)
+        ));
+    }
+    out
+}
+
+fn redemption_outcome_name(outcome: RedemptionOutcome) -> &'static str {
+    match outcome {
+        RedemptionOutcome::Honored => "honored",
+        RedemptionOutcome::PartiallyHonored => "partial",
+        RedemptionOutcome::ReserveExhausted => "reserve-exhausted",
+        RedemptionOutcome::Suspended => "suspended",
+        RedemptionOutcome::NoClaim => "no-claim",
+        RedemptionOutcome::BankMissing => "bank-missing",
+    }
 }
 
 fn render_table(records: &[Record]) -> String {
@@ -1230,9 +1259,11 @@ fn csv_early_late_gap(record: &M4Record) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{render, render_m4, render_sweep, OutputFormat};
+    use super::{render, render_m4, render_redemption_tape, render_sweep, OutputFormat};
+    use crate::agent::AgentId;
     use crate::good::Gold;
-    use crate::record::{M4Record, Record};
+    use crate::ledger::BankId;
+    use crate::record::{M4Record, Record, RedemptionAuditRecord, RedemptionOutcome};
     use crate::sweep::{SweepKey, SweepRecord};
 
     #[test]
@@ -1362,6 +1393,40 @@ mod tests {
                 .unwrap();
             assert_eq!(row[index], expected);
         }
+    }
+
+    #[test]
+    fn redemption_tape_preserves_audit_order() {
+        let output = render_redemption_tape(&[
+            RedemptionAuditRecord {
+                tick: 4,
+                bank: BankId(1),
+                agent: AgentId(2),
+                requested: Gold(1),
+                honored: Gold(1),
+                failed: Gold::ZERO,
+                outcome: RedemptionOutcome::Honored,
+            },
+            RedemptionAuditRecord {
+                tick: 4,
+                bank: BankId(1),
+                agent: AgentId(1),
+                requested: Gold(1),
+                honored: Gold::ZERO,
+                failed: Gold(1),
+                outcome: RedemptionOutcome::ReserveExhausted,
+            },
+        ]);
+
+        let lines = output.lines().collect::<Vec<_>>();
+        assert_eq!(
+            lines,
+            vec![
+                "tick,bank,agent,requested,honored,failed,outcome",
+                "4,1,2,1,1,0,honored",
+                "4,1,1,1,0,1,reserve-exhausted",
+            ]
+        );
     }
 
     #[test]

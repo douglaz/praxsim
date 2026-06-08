@@ -34,11 +34,12 @@ use crate::project::{Recipe, RecipeId, Tick};
 use crate::purpose::{CreditLender, CreditSource, DebtPurpose, LoanPurpose, ProjectPlanId};
 use crate::record::{
     BankAuditRecord, M2Record, M3Record, MarketRecord, MetricObservation, MoneyAuditRecord,
-    V2Phase, V2Record,
+    RedemptionAuditRecord, RedemptionOutcome, V2Phase, V2Record,
 };
 use crate::rng::Rng;
 use crate::scenario::{
-    Event, EventKind, MarketScenario, ScenarioKind, ScenarioName, ScenarioProjectLines,
+    Event, EventKind, MarketScenario, RedemptionRoute, ScenarioKind, ScenarioName,
+    ScenarioProjectLines,
 };
 use crate::shadow::ShadowSeries;
 use crate::sim::{
@@ -179,6 +180,7 @@ pub struct Society {
     pub metric_observations: Vec<MetricObservation>,
     pub money_audit: Vec<MoneyAuditRecord>,
     pub bank_audit: Vec<BankAuditRecord>,
+    pub redemption_audit: Vec<RedemptionAuditRecord>,
     pub barter_trades: Vec<BarterTrade>,
     pub saleability_snapshots: Vec<SaleabilitySnapshot>,
     pub v2_records: Vec<V2Record>,
@@ -299,6 +301,7 @@ impl Society {
             metric_observations: Vec::new(),
             money_audit: Vec::new(),
             bank_audit: Vec::new(),
+            redemption_audit: Vec::new(),
             barter_trades: Vec::new(),
             saleability_snapshots: Vec::new(),
             v2_records: Vec::new(),
@@ -954,6 +957,11 @@ impl Society {
                 self.loan_book
                     .cancel_lender(CreditLender::Bank(bank), &mut self.loan_reservations);
             }
+            EventKind::RedeemDemandClaims {
+                bank,
+                route,
+                max_per_agent,
+            } => self.apply_redemption_event(bank, &route, max_per_agent),
             EventKind::FiatPrint {
                 issuer,
                 amount,
@@ -971,6 +979,149 @@ impl Society {
                 self.loan_book
                     .cancel_lender(CreditLender::Issuer(issuer), &mut self.loan_reservations);
             }
+        }
+    }
+
+    fn apply_redemption_event(
+        &mut self,
+        bank_id: BankId,
+        route: &RedemptionRoute,
+        max_per_agent: Option<Gold>,
+    ) {
+        let Some(money_system) = self.money_system.as_mut() else {
+            return;
+        };
+        let requesters = match route {
+            RedemptionRoute::AllClaimHolders => money_system
+                .demand_claim_holders(bank_id)
+                .into_iter()
+                .map(|(agent, claim)| (agent, Some(claim), false))
+                .collect::<Vec<_>>(),
+            RedemptionRoute::Agents(agents) => agents
+                .iter()
+                .copied()
+                .map(|agent| (agent, None, true))
+                .collect::<Vec<_>>(),
+        };
+        let bank_index = self.banks.iter().position(|bank| bank.id == bank_id);
+        let tick = self.tick.0;
+        let regime = self.regime;
+        let banks = &mut self.banks;
+        let agents = &mut self.agents;
+        let redemption_audit = &mut self.redemption_audit;
+        let mut cache_needs_reconcile = false;
+
+        for (agent, claim, explicit) in requesters {
+            let claim = claim.unwrap_or_else(|| money_system.demand_claim_on(agent, bank_id));
+            let requested = max_per_agent.map_or(claim, |limit| claim.min(limit));
+
+            let Some(found_bank_index) = bank_index else {
+                if requested > Gold::ZERO || explicit {
+                    redemption_audit.push(RedemptionAuditRecord {
+                        tick,
+                        bank: bank_id,
+                        agent,
+                        requested,
+                        honored: Gold::ZERO,
+                        failed: requested,
+                        outcome: RedemptionOutcome::BankMissing,
+                    });
+                }
+                continue;
+            };
+
+            if claim == Gold::ZERO {
+                if explicit {
+                    redemption_audit.push(RedemptionAuditRecord {
+                        tick,
+                        bank: bank_id,
+                        agent,
+                        requested: Gold::ZERO,
+                        honored: Gold::ZERO,
+                        failed: Gold::ZERO,
+                        outcome: RedemptionOutcome::NoClaim,
+                    });
+                }
+                continue;
+            }
+            if requested == Gold::ZERO {
+                if explicit {
+                    redemption_audit.push(RedemptionAuditRecord {
+                        tick,
+                        bank: bank_id,
+                        agent,
+                        requested,
+                        honored: Gold::ZERO,
+                        failed: Gold::ZERO,
+                        outcome: RedemptionOutcome::Honored,
+                    });
+                }
+                continue;
+            }
+
+            if !banks[found_bank_index].convertible || regime == Regime::SuspendedConvertibility {
+                redemption_audit.push(RedemptionAuditRecord {
+                    tick,
+                    bank: bank_id,
+                    agent,
+                    requested,
+                    honored: Gold::ZERO,
+                    failed: requested,
+                    outcome: RedemptionOutcome::Suspended,
+                });
+                continue;
+            }
+
+            let planned_honored = requested.min(banks[found_bank_index].reserves);
+            let mut honored = Gold::ZERO;
+            let mut failed = requested;
+            if planned_honored > Gold::ZERO {
+                let mut staged_bank = banks[found_bank_index].clone();
+                let staged = staged_bank
+                    .retire_redeemed_claim(planned_honored)
+                    .and_then(|_| staged_bank.debit_reserves(planned_honored));
+                debug_assert!(
+                    staged.is_ok(),
+                    "staged bank redemption failed despite planned reserves"
+                );
+                if staged.is_ok() {
+                    let redeemed = money_system.redeem_demand_claim_for_specie(
+                        agent,
+                        bank_id,
+                        planned_honored,
+                    );
+                    debug_assert!(
+                        redeemed.is_ok(),
+                        "money-system redemption failed despite positive claim and staged bank"
+                    );
+                    if redeemed.is_ok() {
+                        honored = planned_honored;
+                        failed = requested.saturating_sub(honored);
+                        banks[found_bank_index] = staged_bank;
+                        cache_needs_reconcile = true;
+                    }
+                }
+            }
+
+            let outcome = if honored == requested {
+                RedemptionOutcome::Honored
+            } else if honored > Gold::ZERO {
+                RedemptionOutcome::PartiallyHonored
+            } else {
+                RedemptionOutcome::ReserveExhausted
+            };
+            redemption_audit.push(RedemptionAuditRecord {
+                tick,
+                bank: bank_id,
+                agent,
+                requested,
+                honored,
+                failed,
+                outcome,
+            });
+        }
+        if cache_needs_reconcile {
+            money_system.reconcile_agent_cache(agents);
         }
     }
 
@@ -4277,7 +4428,9 @@ pub(crate) fn banks_for_scenario(scenario: crate::scenario::ScenarioName) -> Vec
             vec![default_fractional_bank()]
         }
         crate::scenario::ScenarioName::EmergedGoldReserveLeashControl
-        | crate::scenario::ScenarioName::EmergedGoldSuspensionOfConvertibility => {
+        | crate::scenario::ScenarioName::EmergedGoldSuspensionOfConvertibility
+        | crate::scenario::ScenarioName::EmergedGoldRedemptionRun
+        | crate::scenario::ScenarioName::EmergedGoldSuspendedRedemption => {
             vec![reserve_leashed_bank()]
         }
         _ => Vec::new(),
@@ -4711,6 +4864,272 @@ mod tests {
             events: Vec::new(),
             money: MarketMoneyConfig::Designated(DesignatedMoney { good: money_good }),
         })
+    }
+
+    fn redemption_agent(id: u32, gold: Gold) -> Agent {
+        Agent {
+            id: AgentId(id),
+            scale: Vec::new(),
+            stock: Stock::new(3),
+            gold,
+            labor_capacity: 0,
+            hunger_deficit: 0,
+            roles: vec![Role::Trader],
+            expect: Vec::new(),
+        }
+    }
+
+    fn small_redemption_society() -> Society {
+        let mut society = Society::from_scenario(MarketScenario {
+            name: "small-redemption",
+            scenario: ScenarioName::EmergedGoldReserveLeashControl,
+            seed: 1,
+            periods: 1,
+            agents: vec![redemption_agent(2, Gold(1)), redemption_agent(1, Gold(1))],
+            recipes: Vec::new(),
+            events: Vec::new(),
+            money: MarketMoneyConfig::Designated(DesignatedMoney { good: GOLD }),
+        });
+        society.regime = Regime::FractionalConvertible;
+        society.banks[0].reserves = Gold(1);
+        society.banks[0].demand_deposits = Gold(2);
+        society.banks[0].fiduciary_issued = Gold(1);
+        society.money_system =
+            Some(MoneySystem::from_agents_with_banks(&society.agents, &society.banks).unwrap());
+        if let Some(money_system) = &society.money_system {
+            money_system.reconcile_agent_cache(&mut society.agents);
+        }
+        society
+    }
+
+    fn partial_redemption_society() -> Society {
+        let mut society = Society::from_scenario(MarketScenario {
+            name: "partial-redemption",
+            scenario: ScenarioName::EmergedGoldReserveLeashControl,
+            seed: 1,
+            periods: 1,
+            agents: vec![redemption_agent(1, Gold(2))],
+            recipes: Vec::new(),
+            events: Vec::new(),
+            money: MarketMoneyConfig::Designated(DesignatedMoney { good: GOLD }),
+        });
+        society.regime = Regime::FractionalConvertible;
+        society.banks[0].reserves = Gold(1);
+        society.banks[0].demand_deposits = Gold(2);
+        society.banks[0].fiduciary_issued = Gold(1);
+        society.money_system =
+            Some(MoneySystem::from_agents_with_banks(&society.agents, &society.banks).unwrap());
+        if let Some(money_system) = &society.money_system {
+            money_system.reconcile_agent_cache(&mut society.agents);
+        }
+        society
+    }
+
+    fn agent_gold_rows(agents: &[Agent]) -> Vec<(AgentId, Gold)> {
+        let mut rows = agents
+            .iter()
+            .map(|agent| (agent.id, agent.gold))
+            .collect::<Vec<_>>();
+        rows.sort_by_key(|(agent, _)| *agent);
+        rows
+    }
+
+    #[test]
+    fn redemption_event_honors_until_reserves_exhausted() {
+        let mut society = small_redemption_society();
+
+        society.apply_redemption_event(BankId(1), &RedemptionRoute::AllClaimHolders, None);
+
+        assert_eq!(society.redemption_audit.len(), 2);
+        assert_eq!(society.redemption_audit[0].agent, AgentId(1));
+        assert_eq!(society.redemption_audit[0].requested, Gold(1));
+        assert_eq!(society.redemption_audit[0].honored, Gold(1));
+        assert_eq!(society.redemption_audit[0].failed, Gold::ZERO);
+        assert_eq!(
+            society.redemption_audit[0].outcome,
+            RedemptionOutcome::Honored
+        );
+        assert_eq!(society.redemption_audit[1].agent, AgentId(2));
+        assert_eq!(society.redemption_audit[1].requested, Gold(1));
+        assert_eq!(society.redemption_audit[1].honored, Gold::ZERO);
+        assert_eq!(society.redemption_audit[1].failed, Gold(1));
+        assert_eq!(
+            society.redemption_audit[1].outcome,
+            RedemptionOutcome::ReserveExhausted
+        );
+        assert_eq!(society.banks[0].reserves, Gold::ZERO);
+        assert_eq!(society.banks[0].demand_deposits, Gold(1));
+        assert!(society.money_ledgers_reconcile());
+    }
+
+    #[test]
+    fn redemption_event_partially_honors_single_oversized_claim() {
+        let mut society = partial_redemption_society();
+
+        society.apply_redemption_event(BankId(1), &RedemptionRoute::AllClaimHolders, None);
+
+        assert_eq!(society.redemption_audit.len(), 1);
+        assert_eq!(society.redemption_audit[0].agent, AgentId(1));
+        assert_eq!(society.redemption_audit[0].requested, Gold(2));
+        assert_eq!(society.redemption_audit[0].honored, Gold(1));
+        assert_eq!(society.redemption_audit[0].failed, Gold(1));
+        assert_eq!(
+            society.redemption_audit[0].outcome,
+            RedemptionOutcome::PartiallyHonored
+        );
+        assert_eq!(society.banks[0].reserves, Gold::ZERO);
+        assert_eq!(society.banks[0].demand_deposits, Gold(1));
+        assert!(society.money_ledgers_reconcile());
+    }
+
+    #[test]
+    fn targeted_redemption_route_honors_named_claim_holder() {
+        let mut society = small_redemption_society();
+
+        society.apply_redemption_event(BankId(1), &RedemptionRoute::Agents(vec![AgentId(2)]), None);
+
+        assert_eq!(society.redemption_audit.len(), 1);
+        assert_eq!(society.redemption_audit[0].agent, AgentId(2));
+        assert_eq!(society.redemption_audit[0].requested, Gold(1));
+        assert_eq!(society.redemption_audit[0].honored, Gold(1));
+        assert_eq!(society.redemption_audit[0].failed, Gold::ZERO);
+        assert_eq!(
+            society.redemption_audit[0].outcome,
+            RedemptionOutcome::Honored
+        );
+        assert_eq!(society.banks[0].reserves, Gold::ZERO);
+        assert_eq!(society.banks[0].demand_deposits, Gold(1));
+        let money_system = society.money_system.as_ref().unwrap();
+        assert_eq!(money_system.demand_claim_on(AgentId(1), BankId(1)), Gold(1));
+        assert_eq!(
+            money_system.demand_claim_on(AgentId(2), BankId(1)),
+            Gold::ZERO
+        );
+        assert!(society.money_ledgers_reconcile());
+    }
+
+    #[test]
+    fn redemption_event_respects_max_per_agent_cap() {
+        let mut society = partial_redemption_society();
+        society.banks[0].reserves = Gold(2);
+        society.banks[0].fiduciary_issued = Gold::ZERO;
+        society.money_system =
+            Some(MoneySystem::from_agents_with_banks(&society.agents, &society.banks).unwrap());
+        if let Some(money_system) = &society.money_system {
+            money_system.reconcile_agent_cache(&mut society.agents);
+        }
+
+        society.apply_redemption_event(
+            BankId(1),
+            &RedemptionRoute::Agents(vec![AgentId(1)]),
+            Some(Gold(1)),
+        );
+
+        assert_eq!(society.redemption_audit.len(), 1);
+        assert_eq!(society.redemption_audit[0].agent, AgentId(1));
+        assert_eq!(society.redemption_audit[0].requested, Gold(1));
+        assert_eq!(society.redemption_audit[0].honored, Gold(1));
+        assert_eq!(society.redemption_audit[0].failed, Gold::ZERO);
+        assert_eq!(
+            society.redemption_audit[0].outcome,
+            RedemptionOutcome::Honored
+        );
+        assert_eq!(society.banks[0].reserves, Gold(1));
+        assert_eq!(society.banks[0].demand_deposits, Gold(1));
+        let money_system = society.money_system.as_ref().unwrap();
+        assert_eq!(money_system.demand_claim_on(AgentId(1), BankId(1)), Gold(1));
+        assert!(society.money_ledgers_reconcile());
+    }
+
+    #[test]
+    fn targeted_redemption_route_records_zero_cap_without_mutation() {
+        let mut society = partial_redemption_society();
+        let bank_before = society.banks.clone();
+        let money_before = society.money_system.clone();
+        let agent_gold_before = agent_gold_rows(&society.agents);
+
+        society.apply_redemption_event(
+            BankId(1),
+            &RedemptionRoute::Agents(vec![AgentId(1)]),
+            Some(Gold::ZERO),
+        );
+
+        assert_eq!(society.redemption_audit.len(), 1);
+        assert_eq!(society.redemption_audit[0].agent, AgentId(1));
+        assert_eq!(society.redemption_audit[0].requested, Gold::ZERO);
+        assert_eq!(society.redemption_audit[0].honored, Gold::ZERO);
+        assert_eq!(society.redemption_audit[0].failed, Gold::ZERO);
+        assert_eq!(
+            society.redemption_audit[0].outcome,
+            RedemptionOutcome::Honored
+        );
+        assert_eq!(society.banks, bank_before);
+        assert_eq!(society.money_system, money_before);
+        assert_eq!(agent_gold_rows(&society.agents), agent_gold_before);
+        assert!(society.money_ledgers_reconcile());
+    }
+
+    #[test]
+    fn suspended_redemption_event_records_refusal_without_mutation() {
+        let mut society = small_redemption_society();
+        society.regime = Regime::SuspendedConvertibility;
+        let bank_before = society.banks.clone();
+        let money_before = society.money_system.clone();
+        let agent_gold_before = agent_gold_rows(&society.agents);
+
+        society.apply_redemption_event(BankId(1), &RedemptionRoute::AllClaimHolders, None);
+
+        assert_eq!(society.redemption_audit.len(), 2);
+        assert!(society.redemption_audit.iter().all(|row| {
+            row.requested == Gold(1)
+                && row.honored == Gold::ZERO
+                && row.failed == Gold(1)
+                && row.outcome == RedemptionOutcome::Suspended
+        }));
+        assert_eq!(society.banks, bank_before);
+        assert_eq!(society.money_system, money_before);
+        assert_eq!(agent_gold_rows(&society.agents), agent_gold_before);
+        assert!(society.money_ledgers_reconcile());
+    }
+
+    #[test]
+    fn targeted_redemption_route_records_explicit_failures() {
+        let mut society = small_redemption_society();
+        let bank_before = society.banks.clone();
+        let money_before = society.money_system.clone();
+        let agent_gold_before = agent_gold_rows(&society.agents);
+
+        society.apply_redemption_event(BankId(1), &RedemptionRoute::Agents(vec![AgentId(3)]), None);
+
+        assert_eq!(society.redemption_audit.len(), 1);
+        assert_eq!(society.redemption_audit[0].agent, AgentId(3));
+        assert_eq!(society.redemption_audit[0].requested, Gold::ZERO);
+        assert_eq!(society.redemption_audit[0].honored, Gold::ZERO);
+        assert_eq!(society.redemption_audit[0].failed, Gold::ZERO);
+        assert_eq!(
+            society.redemption_audit[0].outcome,
+            RedemptionOutcome::NoClaim
+        );
+        assert_eq!(society.banks, bank_before);
+        assert_eq!(society.money_system, money_before);
+        assert_eq!(agent_gold_rows(&society.agents), agent_gold_before);
+
+        society.redemption_audit.clear();
+        society.apply_redemption_event(BankId(2), &RedemptionRoute::Agents(vec![AgentId(1)]), None);
+
+        assert_eq!(society.redemption_audit.len(), 1);
+        assert_eq!(society.redemption_audit[0].agent, AgentId(1));
+        assert_eq!(society.redemption_audit[0].requested, Gold::ZERO);
+        assert_eq!(society.redemption_audit[0].honored, Gold::ZERO);
+        assert_eq!(society.redemption_audit[0].failed, Gold::ZERO);
+        assert_eq!(
+            society.redemption_audit[0].outcome,
+            RedemptionOutcome::BankMissing
+        );
+        assert_eq!(society.banks, bank_before);
+        assert_eq!(society.money_system, money_before);
+        assert_eq!(agent_gold_rows(&society.agents), agent_gold_before);
+        assert!(society.money_ledgers_reconcile());
     }
 
     #[test]

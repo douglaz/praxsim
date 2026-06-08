@@ -250,6 +250,22 @@ impl MoneySystem {
             .unwrap_or(Gold::ZERO)
     }
 
+    pub fn demand_claim_on(&self, agent: AgentId, bank: BankId) -> Gold {
+        self.balance(agent)
+            .map(|balance| claim_amount(&balance.demand_claims, bank))
+            .unwrap_or(Gold::ZERO)
+    }
+
+    pub fn demand_claim_holders(&self, bank: BankId) -> Vec<(AgentId, Gold)> {
+        self.balances
+            .iter()
+            .filter_map(|balance| {
+                let claim = claim_amount(&balance.demand_claims, bank);
+                (claim > Gold::ZERO).then_some((balance.agent, claim))
+            })
+            .collect()
+    }
+
     pub fn validate_specie_credit(&self, agent: AgentId, amount: Gold) -> Result<(), MoneyError> {
         if amount == Gold::ZERO {
             return Ok(());
@@ -404,6 +420,54 @@ impl MoneySystem {
 
         self.set_balance(balance);
         self.claims.demand_claims = ledger_demand_claims;
+        self.base.bank_reserves = bank_reserves;
+        self.refresh_fiduciary();
+        Ok(())
+    }
+
+    pub fn redeem_demand_claim_for_specie(
+        &mut self,
+        agent: AgentId,
+        bank: BankId,
+        amount: Gold,
+    ) -> Result<(), MoneyError> {
+        if amount == Gold::ZERO {
+            return Ok(());
+        }
+
+        let mut balance = self.balance(agent).cloned().unwrap_or(AgentMoneyBalance {
+            agent,
+            ..AgentMoneyBalance::default()
+        });
+        remove_claim(&mut balance.demand_claims, agent, bank, amount)?;
+        if self.base.bank_reserves < amount {
+            return Err(MoneyError::InsufficientFunds {
+                agent,
+                requested: amount,
+                available: self.base.bank_reserves,
+            });
+        }
+        if self.claims.demand_claims < amount {
+            return Err(MoneyError::ReconciliationFailed);
+        }
+
+        balance.public_specie = balance
+            .public_specie
+            .checked_add(amount)
+            .ok_or(MoneyError::Overflow)?;
+        let demand_claims = self
+            .claims
+            .demand_claims
+            .checked_sub(amount)
+            .ok_or(MoneyError::ReconciliationFailed)?;
+        let bank_reserves = self
+            .base
+            .bank_reserves
+            .checked_sub(amount)
+            .ok_or(MoneyError::ReconciliationFailed)?;
+
+        self.set_balance(balance);
+        self.claims.demand_claims = demand_claims;
         self.base.bank_reserves = bank_reserves;
         self.refresh_fiduciary();
         Ok(())
@@ -1121,6 +1185,14 @@ fn claim_limit(claim_limits: &[(BankId, Gold)], bank: BankId) -> Gold {
         .unwrap_or(Gold::ZERO)
 }
 
+fn claim_amount(claims: &[(BankId, Gold)], bank: BankId) -> Gold {
+    claims
+        .binary_search_by_key(&bank, |(entry, _)| *entry)
+        .ok()
+        .map(|index| claims[index].1)
+        .unwrap_or(Gold::ZERO)
+}
+
 fn checked_sum3(a: Gold, b: Gold, c: Gold) -> Option<Gold> {
     a.checked_add(b)?.checked_add(c)
 }
@@ -1248,6 +1320,84 @@ mod tests {
         assert_eq!(system.claims.fiduciary, Gold::ZERO);
         assert_eq!(agents[0].gold, Gold(5));
         assert!(system.invariants_hold(&agents));
+    }
+
+    #[test]
+    fn redeem_claim_for_specie_preserves_commodity_base() {
+        let mut system = MoneySystem::from_agents_with_bank_reserves(&[agent(1, Gold(1))], Gold(1));
+        let commodity_base = system.base.commodity_base;
+        system
+            .issue_demand_claim(BankId(1), AgentId(1), Gold(1), Gold::ZERO)
+            .unwrap();
+
+        system
+            .redeem_demand_claim_for_specie(AgentId(1), BankId(1), Gold(1))
+            .unwrap();
+
+        let balance = system.balance_snapshot(AgentId(1)).unwrap();
+        assert_eq!(balance.public_specie, Gold(2));
+        assert_eq!(balance.demand_claims_total(), Gold::ZERO);
+        assert_eq!(system.claims.demand_claims, Gold::ZERO);
+        assert_eq!(system.base.bank_reserves, Gold::ZERO);
+        assert_eq!(system.base.commodity_base, commodity_base);
+    }
+
+    #[test]
+    fn redeem_claim_for_specie_rejects_missing_claim_without_mutation() {
+        let mut system = MoneySystem::from_agents_with_bank_reserves(&[agent(1, Gold(1))], Gold(1));
+        let before = system.clone();
+
+        assert_eq!(
+            system.redeem_demand_claim_for_specie(AgentId(1), BankId(1), Gold(1)),
+            Err(MoneyError::InsufficientFunds {
+                agent: AgentId(1),
+                requested: Gold(1),
+                available: Gold::ZERO,
+            })
+        );
+        assert_eq!(system, before);
+    }
+
+    #[test]
+    fn redeem_claim_for_specie_rejects_insufficient_aggregate_reserves() {
+        let mut system = MoneySystem::from_agents(&[agent(1, Gold::ZERO)]);
+        system
+            .issue_demand_claim(BankId(1), AgentId(1), Gold(1), Gold::ZERO)
+            .unwrap();
+        let before = system.clone();
+
+        assert_eq!(
+            system.redeem_demand_claim_for_specie(AgentId(1), BankId(1), Gold(1)),
+            Err(MoneyError::InsufficientFunds {
+                agent: AgentId(1),
+                requested: Gold(1),
+                available: Gold::ZERO,
+            })
+        );
+        assert_eq!(system, before);
+    }
+
+    #[test]
+    fn demand_claim_holders_are_agent_id_ordered() {
+        let mut system = MoneySystem::from_agents(&[
+            agent(3, Gold::ZERO),
+            agent(1, Gold::ZERO),
+            agent(2, Gold::ZERO),
+        ]);
+        system
+            .issue_demand_claim(BankId(1), AgentId(3), Gold(1), Gold::ZERO)
+            .unwrap();
+        system
+            .issue_demand_claim(BankId(1), AgentId(1), Gold(2), Gold::ZERO)
+            .unwrap();
+        system
+            .issue_demand_claim(BankId(2), AgentId(2), Gold(9), Gold::ZERO)
+            .unwrap();
+
+        assert_eq!(
+            system.demand_claim_holders(BankId(1)),
+            vec![(AgentId(1), Gold(2)), (AgentId(3), Gold(1))]
+        );
     }
 
     #[test]

@@ -39,6 +39,8 @@ pub enum ScenarioName {
     EmergedGoldFiatCreditExpansion,
     EmergedGoldReserveLeashControl,
     EmergedGoldSuspensionOfConvertibility,
+    EmergedGoldRedemptionRun,
+    EmergedGoldSuspendedRedemption,
     MengerSaltMoney,
     MengerGoldMoney,
 }
@@ -181,6 +183,16 @@ pub const BUILTIN_SCENARIOS: &[ScenarioInfo] = &[
         description: "emerged-gold bridge where suspended redemption widens bank credit",
     },
     ScenarioInfo {
+        name: "emerged-gold-redemption-run",
+        scenario: ScenarioName::EmergedGoldRedemptionRun,
+        description: "emerged-gold bank run where demand-claim redemption exhausts reserves",
+    },
+    ScenarioInfo {
+        name: "emerged-gold-suspended-redemption",
+        scenario: ScenarioName::EmergedGoldSuspendedRedemption,
+        description: "emerged-gold suspended redemption refuses demand-claim conversion",
+    },
+    ScenarioInfo {
         name: "menger-salt-money",
         scenario: ScenarioName::MengerSaltMoney,
         description:
@@ -223,6 +235,12 @@ pub struct Event {
     pub kind: EventKind,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RedemptionRoute {
+    Agents(Vec<AgentId>),
+    AllClaimHolders,
+}
+
 #[derive(Clone, Debug)]
 pub enum EventKind {
     DisableRecipe(RecipeId),
@@ -241,6 +259,11 @@ pub enum EventKind {
     },
     StopBankCredit {
         bank: BankId,
+    },
+    RedeemDemandClaims {
+        bank: BankId,
+        route: RedemptionRoute,
+        max_per_agent: Option<Gold>,
     },
     FiatPrint {
         issuer: IssuerId,
@@ -287,7 +310,9 @@ impl ScenarioName {
             | ScenarioName::EmergedGoldFractionalReserve
             | ScenarioName::EmergedGoldFiatCreditExpansion
             | ScenarioName::EmergedGoldReserveLeashControl
-            | ScenarioName::EmergedGoldSuspensionOfConvertibility => ScenarioKind::MarketM3,
+            | ScenarioName::EmergedGoldSuspensionOfConvertibility
+            | ScenarioName::EmergedGoldRedemptionRun
+            | ScenarioName::EmergedGoldSuspendedRedemption => ScenarioKind::MarketM3,
             ScenarioName::MengerSaltMoney | ScenarioName::MengerGoldMoney => ScenarioKind::MarketV2,
         }
     }
@@ -316,6 +341,8 @@ impl ScenarioName {
             | ScenarioName::EmergedGoldFiatCreditExpansion
             | ScenarioName::EmergedGoldReserveLeashControl
             | ScenarioName::EmergedGoldSuspensionOfConvertibility
+            | ScenarioName::EmergedGoldRedemptionRun
+            | ScenarioName::EmergedGoldSuspendedRedemption
             | ScenarioName::MengerSaltMoney
             | ScenarioName::MengerGoldMoney => Regime::SoundGold,
         }
@@ -342,9 +369,9 @@ impl ScenarioName {
             | ScenarioName::SuspensionOfConvertibility
             | ScenarioName::EmergedGoldFractionalReserve
             | ScenarioName::EmergedGoldReserveLeashControl
-            | ScenarioName::EmergedGoldSuspensionOfConvertibility => {
-                ScenarioProjectLines::BorrowToBuild
-            }
+            | ScenarioName::EmergedGoldSuspensionOfConvertibility
+            | ScenarioName::EmergedGoldRedemptionRun
+            | ScenarioName::EmergedGoldSuspendedRedemption => ScenarioProjectLines::BorrowToBuild,
             ScenarioName::FiatCreditExpansion | ScenarioName::EmergedGoldFiatCreditExpansion => {
                 ScenarioProjectLines::CreditBoomLong
             }
@@ -389,6 +416,8 @@ pub fn builtin_scenario(name: ScenarioName) -> Scenario {
         | ScenarioName::EmergedGoldFiatCreditExpansion
         | ScenarioName::EmergedGoldReserveLeashControl
         | ScenarioName::EmergedGoldSuspensionOfConvertibility
+        | ScenarioName::EmergedGoldRedemptionRun
+        | ScenarioName::EmergedGoldSuspendedRedemption
         | ScenarioName::MengerSaltMoney
         | ScenarioName::MengerGoldMoney => {
             panic!("market scenarios use builtin_market_scenario")
@@ -418,6 +447,8 @@ pub fn builtin_market_scenario(name: ScenarioName) -> MarketScenario {
         ScenarioName::EmergedGoldSuspensionOfConvertibility => {
             emerged_gold_suspension_of_convertibility()
         }
+        ScenarioName::EmergedGoldRedemptionRun => emerged_gold_redemption_run(),
+        ScenarioName::EmergedGoldSuspendedRedemption => emerged_gold_suspended_redemption(),
         ScenarioName::FractionalReserve => fractional_reserve(),
         ScenarioName::MengerSaltMoney => menger_salt_money(),
         ScenarioName::MengerGoldMoney => menger_gold_money(),
@@ -1284,6 +1315,53 @@ fn emerged_gold_suspension_of_convertibility() -> MarketScenario {
             kind: EventKind::SetBankCreditPolicy {
                 bank: BankId(1),
                 policy: standard_bank_credit_policy(Gold(3)),
+            },
+        },
+    ]);
+    scenario
+}
+
+fn emerged_gold_redemption_run() -> MarketScenario {
+    let mut scenario = emerged_gold_reserve_leash_control();
+    scenario.name = scenario_info(ScenarioName::EmergedGoldRedemptionRun).name;
+    scenario.scenario = ScenarioName::EmergedGoldRedemptionRun;
+    scenario.events.push(Event {
+        tick: Tick(4),
+        kind: EventKind::RedeemDemandClaims {
+            bank: BankId(1),
+            route: RedemptionRoute::AllClaimHolders,
+            max_per_agent: None,
+        },
+    });
+    scenario
+}
+
+fn emerged_gold_suspended_redemption() -> MarketScenario {
+    let mut scenario = emerged_gold_reserve_leash_control();
+    scenario.name = scenario_info(ScenarioName::EmergedGoldSuspendedRedemption).name;
+    scenario.scenario = ScenarioName::EmergedGoldSuspendedRedemption;
+    scenario.events.extend([
+        Event {
+            tick: Tick(4),
+            kind: EventKind::SetRegime(Regime::SuspendedConvertibility),
+        },
+        Event {
+            tick: Tick(4),
+            kind: EventKind::SetBankConvertibility {
+                bank: BankId(1),
+                convertible: false,
+            },
+        },
+        Event {
+            tick: Tick(4),
+            kind: EventKind::StopBankCredit { bank: BankId(1) },
+        },
+        Event {
+            tick: Tick(4),
+            kind: EventKind::RedeemDemandClaims {
+                bank: BankId(1),
+                route: RedemptionRoute::AllClaimHolders,
+                max_per_agent: None,
             },
         },
     ]);
