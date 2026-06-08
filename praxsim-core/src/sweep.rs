@@ -431,6 +431,18 @@ mod tests {
     }
 
     #[test]
+    fn bank_credit_sweep_updates_all_enabled_policies_for_every_value() {
+        let mut zero = builtin_market_scenario(ScenarioName::EmergedGoldSuspensionOfConvertibility);
+        apply_sweep_values(&mut zero, &[(SweepKey::BankCreditPerTick, 0)]).unwrap();
+        assert_eq!(bank_credit_caps(&zero), vec![Gold::ZERO, Gold::ZERO]);
+
+        let mut positive =
+            builtin_market_scenario(ScenarioName::EmergedGoldSuspensionOfConvertibility);
+        apply_sweep_values(&mut positive, &[(SweepKey::BankCreditPerTick, 2)]).unwrap();
+        assert_eq!(bank_credit_caps(&positive), vec![Gold(2), Gold(2)]);
+    }
+
+    #[test]
     fn sweep_rejects_duplicate_axis() {
         let scenario = builtin_market_scenario(ScenarioName::FiatCreditExpansion);
 
@@ -559,5 +571,18 @@ mod tests {
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].total_fiat_credit_issued, Gold::ZERO);
         assert!(records[1].total_fiat_credit_issued > records[0].total_fiat_credit_issued);
+    }
+
+    fn bank_credit_caps(scenario: &crate::scenario::MarketScenario) -> Vec<Gold> {
+        scenario
+            .events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::SetBankCreditPolicy { policy, .. } if policy.enabled => {
+                    Some(policy.max_new_fiduciary_per_tick)
+                }
+                _ => None,
+            })
+            .collect()
     }
 }

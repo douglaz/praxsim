@@ -46,6 +46,9 @@ directory's `plan.md`; this repository is the executable kernel.
   separate credit-cycle cohort is appended so bank fiduciary credit and fiat
   circulation credit can run through the existing M3 shadow-gap and boom/bust
   machinery.
+- M9 adds emerged-gold reserve-leash and suspension scenarios: a nonzero-reserve
+  convertible bank is constrained by its reserve ratio, then suspended
+  convertibility cuts that capacity leash and widens bank credit without fiat.
 
 ## V2 scenario
 
@@ -96,6 +99,8 @@ counts, capital consumption, Cantillon deltas, and the shadow rate gap.
 | `emerged-gold-fiat-displacement` | Tick-0 fiscal fiat routed to first receivers and spent before emerged-gold specie. | `cargo run -p praxsim -- run emerged-gold-fiat-displacement -f table` |
 | `emerged-gold-fractional-reserve` | Emerged-gold bridge with convertible bank fiduciary credit. | `cargo run -p praxsim -- run emerged-gold-fractional-reserve -f table` |
 | `emerged-gold-fiat-credit-expansion` | Emerged-gold bridge with fiat credit boom, stop, bust, and capital consumption. | `cargo run -p praxsim -- run emerged-gold-fiat-credit-expansion -f table` |
+| `emerged-gold-reserve-leash-control` | Emerged-gold bridge with a reserve-ratio-constrained convertible bank. | `cargo run -p praxsim -- run emerged-gold-reserve-leash-control -f table` |
+| `emerged-gold-suspension-of-convertibility` | Emerged-gold bridge where suspended redemption widens bank credit. | `cargo run -p praxsim -- run emerged-gold-suspension-of-convertibility -f table` |
 
 ### Emerged-gold M3 bridge
 
@@ -153,6 +158,39 @@ cargo run -p praxsim -- metrics emerged-gold-fiat-credit-expansion -f table
 cargo run -p praxsim -- sweep emerged-gold-fiat-credit-expansion --vary issuer-credit-per-tick=0,1,2,3 -f csv
 ```
 
+### Emerged-gold suspension
+
+M9 reuses the M8 fractional add-on cohort and starts both new scenarios from
+the exact M6 bridge prefix. The control adds one bank with `Gold(2)` reserves,
+switches to fractional convertibility at tick 0, sets a 50 percent reserve
+ratio, and reaches the resulting 4-unit demand-claim capacity. The suspension
+scenario follows the same path through tick 3, then at tick 4 switches to
+suspended convertibility, marks the bank non-convertible, and widens bank credit
+without adding any fiat issuer. The M9 horizon is intentionally single-phase:
+it stops once the control has visibly stayed at the cap and the suspended path
+has moved beyond the would-have-applied convertible cap. Later bust dynamics
+remain the job of the existing credit-boom scenarios.
+
+The reserve leash is only the bank capacity rule already exposed by the audit
+tape: while convertible, deposits are capped by reserves and the reserve ratio.
+M9 does not model depositor redemption requests, bank runs, legal tender, or
+forced refusal to redeem. The bank reserve specie is accounted separately from
+the 16 public-specie units in the M6 bridge; it is an institutional reserve
+layer, not additional emerged bridge gold. Because those reserves cover the
+first claims, `bank_credit_issued` can rise before the `fiduciary` metric does;
+`fiduciary` reports demand claims above bank reserves.
+
+```bash
+cargo run -p praxsim -- run emerged-gold-reserve-leash-control -f table
+cargo run -p praxsim -- run emerged-gold-reserve-leash-control --bank-tape
+cargo run -p praxsim -- metrics emerged-gold-reserve-leash-control -f table
+cargo run -p praxsim -- run emerged-gold-suspension-of-convertibility -f table
+cargo run -p praxsim -- run emerged-gold-suspension-of-convertibility --bank-tape
+cargo run -p praxsim -- run emerged-gold-suspension-of-convertibility --loan-tape
+cargo run -p praxsim -- metrics emerged-gold-suspension-of-convertibility -f table
+cargo run -p praxsim -- sweep emerged-gold-suspension-of-convertibility --vary bank-credit-per-tick=0,1,3 -f csv
+```
+
 ## Commands
 
 ```bash
@@ -188,6 +226,11 @@ cargo run -p praxsim -- run emerged-gold-fractional-reserve --loan-tape
 cargo run -p praxsim -- run emerged-gold-fiat-credit-expansion -f table
 cargo run -p praxsim -- run emerged-gold-fiat-credit-expansion --money-tape
 cargo run -p praxsim -- run emerged-gold-fiat-credit-expansion --loan-tape
+cargo run -p praxsim -- run emerged-gold-reserve-leash-control -f table
+cargo run -p praxsim -- run emerged-gold-reserve-leash-control --bank-tape
+cargo run -p praxsim -- run emerged-gold-suspension-of-convertibility -f table
+cargo run -p praxsim -- run emerged-gold-suspension-of-convertibility --bank-tape
+cargo run -p praxsim -- run emerged-gold-suspension-of-convertibility --loan-tape
 cargo run -p praxsim -- run menger-salt-money -f table
 cargo run -p praxsim -- run menger-salt-money -f csv
 cargo run -p praxsim -- run menger-salt-money --barter-tape
@@ -201,9 +244,12 @@ cargo run -p praxsim -- run menger-gold-money --spot-tape
 cargo run -p praxsim -- metrics emerged-gold-fiat-displacement -f table
 cargo run -p praxsim -- metrics emerged-gold-fractional-reserve -f table
 cargo run -p praxsim -- metrics emerged-gold-fiat-credit-expansion -f table
+cargo run -p praxsim -- metrics emerged-gold-reserve-leash-control -f table
+cargo run -p praxsim -- metrics emerged-gold-suspension-of-convertibility -f table
 cargo run -p praxsim -- metrics fiat-credit-expansion -f table
 cargo run -p praxsim -- metrics fiat-fiscal-cantillon -f csv
 cargo run -p praxsim -- sweep emerged-gold-fractional-reserve --vary bank-credit-per-tick=0,1,2 -f csv
+cargo run -p praxsim -- sweep emerged-gold-suspension-of-convertibility --vary bank-credit-per-tick=0,1,3 -f csv
 cargo run -p praxsim -- sweep emerged-gold-fiat-credit-expansion --vary issuer-credit-per-tick=0,1,2,3 -f csv
 cargo run -p praxsim -- sweep fiat-credit-expansion --vary issuer-credit-per-tick=0,1,2,3 -f csv
 ```

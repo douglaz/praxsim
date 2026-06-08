@@ -4273,19 +4273,46 @@ pub(crate) fn banks_for_scenario(scenario: crate::scenario::ScenarioName) -> Vec
     match scenario {
         crate::scenario::ScenarioName::FractionalReserve
         | crate::scenario::ScenarioName::SuspensionOfConvertibility
-        | crate::scenario::ScenarioName::EmergedGoldFractionalReserve => vec![Bank {
-            id: BankId(1),
-            name: "fractional bank",
-            reserves: Gold::ZERO,
-            demand_deposits: Gold::ZERO,
-            time_deposits: Gold::ZERO,
-            loans_outstanding: Gold::ZERO,
-            fiduciary_issued: Gold::ZERO,
-            reserve_ratio_bps: crate::money::ReserveRatioBps::FULL,
-            convertible: true,
-            policy: BankPolicy::default(),
-        }],
+        | crate::scenario::ScenarioName::EmergedGoldFractionalReserve => {
+            vec![default_fractional_bank()]
+        }
+        crate::scenario::ScenarioName::EmergedGoldReserveLeashControl
+        | crate::scenario::ScenarioName::EmergedGoldSuspensionOfConvertibility => {
+            vec![reserve_leashed_bank()]
+        }
         _ => Vec::new(),
+    }
+}
+
+fn default_fractional_bank() -> Bank {
+    Bank {
+        id: BankId(1),
+        name: "fractional bank",
+        reserves: Gold::ZERO,
+        demand_deposits: Gold::ZERO,
+        time_deposits: Gold::ZERO,
+        loans_outstanding: Gold::ZERO,
+        fiduciary_issued: Gold::ZERO,
+        reserve_ratio_bps: crate::money::ReserveRatioBps::FULL,
+        convertible: true,
+        policy: BankPolicy::default(),
+    }
+}
+
+fn reserve_leashed_bank() -> Bank {
+    Bank {
+        id: BankId(1),
+        name: "reserve-leashed bank",
+        // Institutional reserve specie is accounted as bank reserves, separate
+        // from the public emerged-gold bridge balances and excluded from TMS.
+        reserves: Gold(2),
+        demand_deposits: Gold::ZERO,
+        time_deposits: Gold::ZERO,
+        loans_outstanding: Gold::ZERO,
+        fiduciary_issued: Gold::ZERO,
+        reserve_ratio_bps: crate::money::ReserveRatioBps::FULL,
+        convertible: true,
+        policy: BankPolicy::default(),
     }
 }
 

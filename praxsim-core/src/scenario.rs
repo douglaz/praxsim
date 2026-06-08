@@ -37,6 +37,8 @@ pub enum ScenarioName {
     EmergedGoldFiatDisplacement,
     EmergedGoldFractionalReserve,
     EmergedGoldFiatCreditExpansion,
+    EmergedGoldReserveLeashControl,
+    EmergedGoldSuspensionOfConvertibility,
     MengerSaltMoney,
     MengerGoldMoney,
 }
@@ -169,6 +171,16 @@ pub const BUILTIN_SCENARIOS: &[ScenarioInfo] = &[
             "emerged-gold bridge with fiat credit boom, stop, bust, and capital consumption",
     },
     ScenarioInfo {
+        name: "emerged-gold-reserve-leash-control",
+        scenario: ScenarioName::EmergedGoldReserveLeashControl,
+        description: "emerged-gold bridge with a reserve-ratio-constrained convertible bank",
+    },
+    ScenarioInfo {
+        name: "emerged-gold-suspension-of-convertibility",
+        scenario: ScenarioName::EmergedGoldSuspensionOfConvertibility,
+        description: "emerged-gold bridge where suspended redemption widens bank credit",
+    },
+    ScenarioInfo {
         name: "menger-salt-money",
         scenario: ScenarioName::MengerSaltMoney,
         description:
@@ -273,7 +285,9 @@ impl ScenarioName {
             | ScenarioName::EmergedGoldSoundControl
             | ScenarioName::EmergedGoldFiatDisplacement
             | ScenarioName::EmergedGoldFractionalReserve
-            | ScenarioName::EmergedGoldFiatCreditExpansion => ScenarioKind::MarketM3,
+            | ScenarioName::EmergedGoldFiatCreditExpansion
+            | ScenarioName::EmergedGoldReserveLeashControl
+            | ScenarioName::EmergedGoldSuspensionOfConvertibility => ScenarioKind::MarketM3,
             ScenarioName::MengerSaltMoney | ScenarioName::MengerGoldMoney => ScenarioKind::MarketV2,
         }
     }
@@ -300,6 +314,8 @@ impl ScenarioName {
             | ScenarioName::EmergedGoldFiatDisplacement
             | ScenarioName::EmergedGoldFractionalReserve
             | ScenarioName::EmergedGoldFiatCreditExpansion
+            | ScenarioName::EmergedGoldReserveLeashControl
+            | ScenarioName::EmergedGoldSuspensionOfConvertibility
             | ScenarioName::MengerSaltMoney
             | ScenarioName::MengerGoldMoney => Regime::SoundGold,
         }
@@ -324,7 +340,11 @@ impl ScenarioName {
             ScenarioName::BorrowToBuild
             | ScenarioName::FractionalReserve
             | ScenarioName::SuspensionOfConvertibility
-            | ScenarioName::EmergedGoldFractionalReserve => ScenarioProjectLines::BorrowToBuild,
+            | ScenarioName::EmergedGoldFractionalReserve
+            | ScenarioName::EmergedGoldReserveLeashControl
+            | ScenarioName::EmergedGoldSuspensionOfConvertibility => {
+                ScenarioProjectLines::BorrowToBuild
+            }
             ScenarioName::FiatCreditExpansion | ScenarioName::EmergedGoldFiatCreditExpansion => {
                 ScenarioProjectLines::CreditBoomLong
             }
@@ -367,6 +387,8 @@ pub fn builtin_scenario(name: ScenarioName) -> Scenario {
         | ScenarioName::EmergedGoldFiatDisplacement
         | ScenarioName::EmergedGoldFractionalReserve
         | ScenarioName::EmergedGoldFiatCreditExpansion
+        | ScenarioName::EmergedGoldReserveLeashControl
+        | ScenarioName::EmergedGoldSuspensionOfConvertibility
         | ScenarioName::MengerSaltMoney
         | ScenarioName::MengerGoldMoney => {
             panic!("market scenarios use builtin_market_scenario")
@@ -392,6 +414,10 @@ pub fn builtin_market_scenario(name: ScenarioName) -> MarketScenario {
         ScenarioName::EmergedGoldFiatDisplacement => emerged_gold_fiat_displacement(),
         ScenarioName::EmergedGoldFractionalReserve => emerged_gold_fractional_reserve(),
         ScenarioName::EmergedGoldFiatCreditExpansion => emerged_gold_fiat_credit_expansion(),
+        ScenarioName::EmergedGoldReserveLeashControl => emerged_gold_reserve_leash_control(),
+        ScenarioName::EmergedGoldSuspensionOfConvertibility => {
+            emerged_gold_suspension_of_convertibility()
+        }
         ScenarioName::FractionalReserve => fractional_reserve(),
         ScenarioName::MengerSaltMoney => menger_salt_money(),
         ScenarioName::MengerGoldMoney => menger_gold_money(),
@@ -1116,6 +1142,16 @@ fn emerged_gold_credit_ladder_agents(profile: EmergedGoldCreditLadderProfile) ->
     agents
 }
 
+fn standard_bank_credit_policy(max_new_fiduciary_per_tick: Gold) -> BankPolicy {
+    BankPolicy {
+        max_new_fiduciary_per_tick,
+        loan_present: Gold(1),
+        loan_horizon: 7,
+        loan_future_due: Gold(1),
+        enabled: true,
+    }
+}
+
 fn emerged_gold_sound_control() -> MarketScenario {
     MarketScenario {
         name: scenario_info(ScenarioName::EmergedGoldSoundControl).name,
@@ -1183,18 +1219,75 @@ fn emerged_gold_fractional_reserve() -> MarketScenario {
                 tick: Tick(0),
                 kind: EventKind::SetBankCreditPolicy {
                     bank: BankId(1),
-                    policy: BankPolicy {
-                        max_new_fiduciary_per_tick: Gold(1),
-                        loan_present: Gold(1),
-                        loan_horizon: 7,
-                        loan_future_due: Gold(1),
-                        enabled: true,
-                    },
+                    policy: standard_bank_credit_policy(Gold(1)),
                 },
             },
         ],
         money: MarketMoneyConfig::Designated(DesignatedMoney { good: GOLD }),
     }
+}
+
+fn emerged_gold_reserve_leash_control() -> MarketScenario {
+    MarketScenario {
+        name: scenario_info(ScenarioName::EmergedGoldReserveLeashControl).name,
+        scenario: ScenarioName::EmergedGoldReserveLeashControl,
+        seed: 55,
+        // Single-phase M9 horizon: tick 3 binds the reserve leash and tick 4
+        // shows the suspended path cutting it, without modeling a later bust.
+        periods: 5,
+        agents: emerged_gold_credit_ladder_agents(
+            EmergedGoldCreditLadderProfile::FractionalReserve,
+        ),
+        recipes: Vec::new(),
+        events: vec![
+            Event {
+                tick: Tick(0),
+                kind: EventKind::SetRegime(Regime::FractionalConvertible),
+            },
+            Event {
+                tick: Tick(0),
+                kind: EventKind::SetReserveRatio {
+                    bank: BankId(1),
+                    ratio: ReserveRatioBps(5_000),
+                },
+            },
+            Event {
+                tick: Tick(0),
+                kind: EventKind::SetBankCreditPolicy {
+                    bank: BankId(1),
+                    policy: standard_bank_credit_policy(Gold(1)),
+                },
+            },
+        ],
+        money: MarketMoneyConfig::Designated(DesignatedMoney { good: GOLD }),
+    }
+}
+
+fn emerged_gold_suspension_of_convertibility() -> MarketScenario {
+    let mut scenario = emerged_gold_reserve_leash_control();
+    scenario.name = scenario_info(ScenarioName::EmergedGoldSuspensionOfConvertibility).name;
+    scenario.scenario = ScenarioName::EmergedGoldSuspensionOfConvertibility;
+    scenario.events.extend([
+        Event {
+            tick: Tick(4),
+            kind: EventKind::SetRegime(Regime::SuspendedConvertibility),
+        },
+        Event {
+            tick: Tick(4),
+            kind: EventKind::SetBankConvertibility {
+                bank: BankId(1),
+                convertible: false,
+            },
+        },
+        Event {
+            tick: Tick(4),
+            kind: EventKind::SetBankCreditPolicy {
+                bank: BankId(1),
+                policy: standard_bank_credit_policy(Gold(3)),
+            },
+        },
+    ]);
+    scenario
 }
 
 fn emerged_gold_fiat_credit_expansion() -> MarketScenario {

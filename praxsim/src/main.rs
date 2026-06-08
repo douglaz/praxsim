@@ -540,8 +540,12 @@ fn help_text() -> String {
         "  prax metrics emerged-gold-fiat-displacement -f table",
         "  prax metrics emerged-gold-fractional-reserve -f table",
         "  prax metrics emerged-gold-fiat-credit-expansion -f table",
+        "  prax run emerged-gold-reserve-leash-control --bank-tape",
+        "  prax run emerged-gold-suspension-of-convertibility --bank-tape",
+        "  prax metrics emerged-gold-suspension-of-convertibility -f table",
         "  prax metrics fiat-credit-expansion -f table",
         "  prax sweep emerged-gold-fractional-reserve --vary bank-credit-per-tick=0,1,2 -f csv",
+        "  prax sweep emerged-gold-suspension-of-convertibility --vary bank-credit-per-tick=0,1,3 -f csv",
         "  prax sweep emerged-gold-fiat-credit-expansion --vary issuer-credit-per-tick=0,1,2,3 -f csv",
         "  prax sweep fiat-credit-expansion --vary issuer-credit-per-tick=0,1,2,3 -f csv",
         "",
@@ -1006,6 +1010,112 @@ mod tests {
     }
 
     #[test]
+    fn cli_lists_emerged_gold_m9_scenarios() {
+        let help = help_text();
+        let scenarios = scenarios_text();
+
+        assert!(help.contains("emerged-gold-reserve-leash-control"));
+        assert!(help.contains("emerged-gold-suspension-of-convertibility"));
+        assert!(scenarios.contains("emerged-gold-reserve-leash-control"));
+        assert!(scenarios.contains("reserve-ratio-constrained convertible bank"));
+        assert!(scenarios.contains("emerged-gold-suspension-of-convertibility"));
+        assert!(scenarios.contains("suspended redemption widens bank credit"));
+    }
+
+    #[test]
+    fn cli_emerged_gold_reserve_leash_control_commands_work() {
+        let csv = run_to_temp(
+            &["run", "emerged-gold-reserve-leash-control", "-f", "csv"],
+            "emerged-gold-reserve-leash-csv",
+        );
+        assert_eq!(csv.lines().next(), Some(M3_CSV_HEADER));
+
+        let bank = run_to_temp(
+            &["run", "emerged-gold-reserve-leash-control", "--bank-tape"],
+            "emerged-gold-reserve-leash-bank",
+        );
+        let lines = bank.lines().collect::<Vec<_>>();
+        assert_eq!(
+            lines.first().copied(),
+            Some("tick,bank,reserves,demand_deposits,time_deposits,loans_outstanding,fiduciary_issued,reserve_ratio_bps,convertible,policy_enabled,policy_max_new_fiduciary_per_tick")
+        );
+        assert!(lines.iter().skip(1).all(|line| {
+            let fields = line.split(',').collect::<Vec<_>>();
+            let reserves = fields[2].parse::<u64>().unwrap();
+            let deposits = fields[3].parse::<u64>().unwrap();
+            let ratio = fields[7].parse::<u64>().unwrap();
+            fields[8] == "true"
+                && reserves > 0
+                && ratio > 0
+                && deposits <= reserves * 10_000 / ratio
+        }));
+
+        let metrics = run_to_temp(
+            &[
+                "metrics",
+                "emerged-gold-reserve-leash-control",
+                "-f",
+                "table",
+            ],
+            "emerged-gold-reserve-leash-metrics",
+        );
+        assert!(metrics
+            .lines()
+            .next()
+            .is_some_and(|line| line.contains("regime") && line.contains("tms")));
+    }
+
+    #[test]
+    fn cli_emerged_gold_suspension_commands_work() {
+        let table = run_to_temp(
+            &[
+                "run",
+                "emerged-gold-suspension-of-convertibility",
+                "-f",
+                "table",
+            ],
+            "emerged-gold-suspension-table",
+        );
+        let tick4 = table
+            .lines()
+            .find(|line| line.split_whitespace().next() == Some("4"))
+            .expect("tick 4 table row")
+            .split_whitespace()
+            .collect::<Vec<_>>();
+        assert_eq!(tick4[1], "suspended");
+
+        let bank = run_to_temp(
+            &[
+                "run",
+                "emerged-gold-suspension-of-convertibility",
+                "--bank-tape",
+            ],
+            "emerged-gold-suspension-bank",
+        );
+        let tick4_bank = bank
+            .lines()
+            .find(|line| line.starts_with("4,1,"))
+            .expect("tick 4 bank row")
+            .split(',')
+            .collect::<Vec<_>>();
+        assert_eq!(tick4_bank[8], "false");
+
+        let metrics = run_to_temp(
+            &[
+                "metrics",
+                "emerged-gold-suspension-of-convertibility",
+                "-f",
+                "table",
+            ],
+            "emerged-gold-suspension-metrics",
+        );
+        assert!(metrics
+            .lines()
+            .skip(1)
+            .any(|line| line.contains("suspended")));
+    }
+
+    #[test]
     fn cli_emerged_gold_fiat_credit_commands_work() {
         let table = run_to_temp(
             &["run", "emerged-gold-fiat-credit-expansion", "-f", "table"],
@@ -1416,5 +1526,39 @@ mod tests {
 
         assert_eq!(first, 0);
         assert!(second > first);
+    }
+
+    #[test]
+    fn sweep_emerged_gold_suspension_bank_credit_capacity_changes_bank_credit_issued() {
+        let output = run_to_temp(
+            &[
+                "sweep",
+                "emerged-gold-suspension-of-convertibility",
+                "--vary",
+                "bank-credit-per-tick=0,1,3",
+                "-f",
+                "csv",
+            ],
+            "sweep-emerged-gold-suspension-bank-credit",
+        );
+        let lines = output.lines().collect::<Vec<_>>();
+        let headers = lines[0].split(',').collect::<Vec<_>>();
+        let total_credit = header_index(&headers, "total_bank_credit_issued");
+        let final_fiduciary = header_index(&headers, "final_fiduciary");
+        let first = lines[1].split(',').collect::<Vec<_>>();
+        let second = lines[2].split(',').collect::<Vec<_>>();
+        let third = lines[3].split(',').collect::<Vec<_>>();
+
+        assert_eq!(first[total_credit].parse::<u64>().unwrap(), 0);
+        assert_eq!(first[final_fiduciary].parse::<u64>().unwrap(), 0);
+        assert!(second[total_credit].parse::<u64>().unwrap() > 0);
+        assert!(
+            third[total_credit].parse::<u64>().unwrap()
+                > second[total_credit].parse::<u64>().unwrap()
+        );
+        assert!(
+            third[final_fiduciary].parse::<u64>().unwrap()
+                > second[final_fiduciary].parse::<u64>().unwrap()
+        );
     }
 }

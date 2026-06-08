@@ -26,6 +26,8 @@ fn money_ledgers_reconcile_every_tick() {
         ScenarioName::EmergedGoldFiatDisplacement,
         ScenarioName::EmergedGoldFractionalReserve,
         ScenarioName::EmergedGoldFiatCreditExpansion,
+        ScenarioName::EmergedGoldReserveLeashControl,
+        ScenarioName::EmergedGoldSuspensionOfConvertibility,
     ] {
         let scenario = builtin_market_scenario(name);
         let society = run_m3_with_shadow(scenario);
@@ -243,6 +245,42 @@ fn fractional_then_suspension_widens_gap() {
         .max()
         .unwrap_or(0);
     assert!(after_capacity > before_capacity);
+}
+
+#[test]
+fn emerged_gold_suspension_widens_gap_against_reserve_leash_control() {
+    let control_scenario = builtin_market_scenario(ScenarioName::EmergedGoldReserveLeashControl);
+    let suspension_scenario =
+        builtin_market_scenario(ScenarioName::EmergedGoldSuspensionOfConvertibility);
+    assert_eq!(control_scenario.seed, suspension_scenario.seed);
+    assert_eq!(control_scenario.periods, suspension_scenario.periods);
+
+    let control = run_m3_with_shadow(control_scenario);
+    let suspension = run_m3_with_shadow(suspension_scenario);
+
+    let control_pre_records = control
+        .m3_records
+        .iter()
+        .filter(|record| record.m2.tick < 4)
+        .collect::<Vec<_>>();
+    let suspension_pre_records = suspension
+        .m3_records
+        .iter()
+        .filter(|record| record.m2.tick < 4)
+        .collect::<Vec<_>>();
+    assert_eq!(control_pre_records, suspension_pre_records);
+
+    let control_final = control.m3_records.last().expect("control records");
+    let suspension_final = suspension.m3_records.last().expect("suspension records");
+    assert!(suspension_final.demand_claims > control_final.demand_claims);
+    assert!(suspension_final.fiduciary > control_final.fiduciary);
+
+    let control_post_peak = peak_shadow_gap(&control.m3_records, |tick| tick >= 4);
+    let suspension_post_peak = peak_shadow_gap(&suspension.m3_records, |tick| tick >= 4);
+    assert!(
+        suspension_post_peak > control_post_peak,
+        "emerged-gold suspension should widen the post-suspension gap"
+    );
 }
 
 #[test]

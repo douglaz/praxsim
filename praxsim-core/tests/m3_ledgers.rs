@@ -8,7 +8,7 @@ use praxsim_core::purpose::CreditSource;
 use praxsim_core::scenario::{builtin_market_scenario, Event, EventKind, ScenarioName};
 use praxsim_core::society::Society;
 
-const M3_SCENARIOS: [ScenarioName; 10] = [
+const M3_SCENARIOS: [ScenarioName; 12] = [
     ScenarioName::CommodityCreditNeutral,
     ScenarioName::FractionalReserve,
     ScenarioName::SuspensionOfConvertibility,
@@ -19,6 +19,8 @@ const M3_SCENARIOS: [ScenarioName; 10] = [
     ScenarioName::EmergedGoldFiatDisplacement,
     ScenarioName::EmergedGoldFractionalReserve,
     ScenarioName::EmergedGoldFiatCreditExpansion,
+    ScenarioName::EmergedGoldReserveLeashControl,
+    ScenarioName::EmergedGoldSuspensionOfConvertibility,
 ];
 
 #[test]
@@ -31,6 +33,10 @@ fn money_ledgers_reconcile_every_tick() {
             .fold(Gold::ZERO, |total, agent| total.saturating_add(agent.gold));
         let periods = scenario.periods;
         let mut society = Society::from_scenario(scenario);
+        let initial_bank_reserves = society.banks.iter().fold(Gold::ZERO, |total, bank| {
+            total.saturating_add(bank.reserves)
+        });
+        let commodity_base = initial_gold.saturating_add(initial_bank_reserves);
 
         for tick in 0..periods {
             society.step();
@@ -45,7 +51,7 @@ fn money_ledgers_reconcile_every_tick() {
             assert_eq!(record.regime, expected_regime_for_tick(name, tick));
             assert_eq!(
                 record.public_specie.saturating_add(record.bank_reserves),
-                initial_gold
+                commodity_base
             );
             if matches!(
                 name,
@@ -66,7 +72,7 @@ fn money_ledgers_reconcile_every_tick() {
                 assert_eq!(record.bank_reserves, Gold::ZERO);
                 assert_eq!(record.fiduciary, Gold::ZERO);
                 assert_eq!(record.time_deposits, Gold::ZERO);
-                assert_eq!(record.m2.total_gold, initial_gold);
+                assert_eq!(record.m2.total_gold, commodity_base);
                 continue;
             }
             assert_eq!(record.public_fiat, Gold::ZERO);
@@ -76,19 +82,21 @@ fn money_ledgers_reconcile_every_tick() {
                 ScenarioName::FractionalReserve
                     | ScenarioName::SuspensionOfConvertibility
                     | ScenarioName::EmergedGoldFractionalReserve
+                    | ScenarioName::EmergedGoldReserveLeashControl
+                    | ScenarioName::EmergedGoldSuspensionOfConvertibility
             ) {
                 assert_eq!(
                     record.tms,
                     record.public_specie.saturating_add(record.demand_claims)
                 );
-                assert_eq!(record.m2.total_gold, initial_gold);
+                assert_eq!(record.m2.total_gold, commodity_base);
                 assert!(record.fiduciary <= record.demand_claims);
             } else {
                 assert_eq!(record.demand_claims, Gold::ZERO);
                 assert_eq!(record.bank_reserves, Gold::ZERO);
                 assert_eq!(record.fiduciary, Gold::ZERO);
                 assert_eq!(record.tms, initial_gold);
-                assert_eq!(record.m2.total_gold, initial_gold);
+                assert_eq!(record.m2.total_gold, commodity_base);
             }
         }
     }
@@ -97,10 +105,14 @@ fn money_ledgers_reconcile_every_tick() {
 fn expected_regime_for_tick(name: ScenarioName, tick: u64) -> Regime {
     match name {
         ScenarioName::SuspensionOfConvertibility if tick >= 4 => Regime::SuspendedConvertibility,
-        ScenarioName::SuspensionOfConvertibility => Regime::FractionalConvertible,
-        ScenarioName::FractionalReserve | ScenarioName::EmergedGoldFractionalReserve => {
-            Regime::FractionalConvertible
+        ScenarioName::EmergedGoldSuspensionOfConvertibility if tick >= 4 => {
+            Regime::SuspendedConvertibility
         }
+        ScenarioName::SuspensionOfConvertibility => Regime::FractionalConvertible,
+        ScenarioName::EmergedGoldSuspensionOfConvertibility
+        | ScenarioName::FractionalReserve
+        | ScenarioName::EmergedGoldFractionalReserve
+        | ScenarioName::EmergedGoldReserveLeashControl => Regime::FractionalConvertible,
         ScenarioName::FiatCreditExpansion
         | ScenarioName::FiatFiscalCantillon
         | ScenarioName::CantillonIsolation
