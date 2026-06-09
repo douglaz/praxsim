@@ -1045,17 +1045,11 @@ impl Society {
                 continue;
             }
             if requested == Gold::ZERO {
-                if explicit {
-                    redemption_audit.push(RedemptionAuditRecord {
-                        tick,
-                        bank: bank_id,
-                        agent,
-                        requested,
-                        honored: Gold::ZERO,
-                        failed: Gold::ZERO,
-                        outcome: RedemptionOutcome::Honored,
-                    });
-                }
+                // A zero cap (max_per_agent == Some(Gold::ZERO)) on a holder that does
+                // have a claim is a no-op: nothing requested, no mutation, and not a
+                // failure. Per impl-12.md, audit rows are emitted only for nonzero
+                // requests or explicit failures, and Honored requires requested > 0 — so
+                // emit no row.
                 continue;
             }
 
@@ -5042,7 +5036,7 @@ mod tests {
     }
 
     #[test]
-    fn targeted_redemption_route_records_zero_cap_without_mutation() {
+    fn targeted_redemption_route_zero_cap_emits_no_row_without_mutation() {
         let mut society = partial_redemption_society();
         let bank_before = society.banks.clone();
         let money_before = society.money_system.clone();
@@ -5054,15 +5048,9 @@ mod tests {
             Some(Gold::ZERO),
         );
 
-        assert_eq!(society.redemption_audit.len(), 1);
-        assert_eq!(society.redemption_audit[0].agent, AgentId(1));
-        assert_eq!(society.redemption_audit[0].requested, Gold::ZERO);
-        assert_eq!(society.redemption_audit[0].honored, Gold::ZERO);
-        assert_eq!(society.redemption_audit[0].failed, Gold::ZERO);
-        assert_eq!(
-            society.redemption_audit[0].outcome,
-            RedemptionOutcome::Honored
-        );
+        // A zero cap requests nothing: it is neither a nonzero request nor a failure, so
+        // no audit row is emitted (Honored requires requested > 0) and nothing mutates.
+        assert!(society.redemption_audit.is_empty());
         assert_eq!(society.banks, bank_before);
         assert_eq!(society.money_system, money_before);
         assert_eq!(agent_gold_rows(&society.agents), agent_gold_before);
