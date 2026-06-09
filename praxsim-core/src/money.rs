@@ -142,34 +142,27 @@ pub enum PublicDebtTender {
     ParAll,
     SpecieOnly,
     FiatAndSpecie,
-}
-
-fn tender_media(par_all: bool, specie_only: bool) -> AcceptedMedia {
-    match (par_all, specie_only) {
-        (true, _) => AcceptedMedia {
-            fiat: true,
-            bank_claims: true,
-            specie: true,
-        },
-        (false, true) => AcceptedMedia {
-            fiat: false,
-            bank_claims: false,
-            specie: true,
-        },
-        (false, false) => AcceptedMedia {
-            fiat: true,
-            bank_claims: false,
-            specie: true,
-        },
-    }
+    BankClaimsAndSpecie,
 }
 
 impl PublicSpotTender {
     pub fn accepted_media(self) -> AcceptedMedia {
         match self {
-            Self::ParAll => tender_media(true, false),
-            Self::SpecieOnly => tender_media(false, true),
-            Self::FiatAndSpecie => tender_media(false, false),
+            Self::ParAll => AcceptedMedia {
+                fiat: true,
+                bank_claims: true,
+                specie: true,
+            },
+            Self::SpecieOnly => AcceptedMedia {
+                fiat: false,
+                bank_claims: false,
+                specie: true,
+            },
+            Self::FiatAndSpecie => AcceptedMedia {
+                fiat: true,
+                bank_claims: false,
+                specie: true,
+            },
         }
     }
 }
@@ -177,9 +170,26 @@ impl PublicSpotTender {
 impl PublicDebtTender {
     pub fn accepted_media(self) -> AcceptedMedia {
         match self {
-            Self::ParAll => tender_media(true, false),
-            Self::SpecieOnly => tender_media(false, true),
-            Self::FiatAndSpecie => tender_media(false, false),
+            Self::ParAll => AcceptedMedia {
+                fiat: true,
+                bank_claims: true,
+                specie: true,
+            },
+            Self::SpecieOnly => AcceptedMedia {
+                fiat: false,
+                bank_claims: false,
+                specie: true,
+            },
+            Self::FiatAndSpecie => AcceptedMedia {
+                fiat: true,
+                bank_claims: false,
+                specie: true,
+            },
+            Self::BankClaimsAndSpecie => AcceptedMedia {
+                fiat: false,
+                bank_claims: true,
+                specie: true,
+            },
         }
     }
 }
@@ -197,6 +207,7 @@ pub fn public_debt_tender_name(tender: PublicDebtTender) -> &'static str {
         PublicDebtTender::ParAll => "par-all",
         PublicDebtTender::SpecieOnly => "specie-only",
         PublicDebtTender::FiatAndSpecie => "fiat-and-specie",
+        PublicDebtTender::BankClaimsAndSpecie => "bank-claims-and-specie",
     }
 }
 

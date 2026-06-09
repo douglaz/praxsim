@@ -4554,7 +4554,9 @@ pub(crate) fn banks_for_scenario(scenario: crate::scenario::ScenarioName) -> Vec
         crate::scenario::ScenarioName::EmergedGoldReserveLeashControl
         | crate::scenario::ScenarioName::EmergedGoldSuspensionOfConvertibility
         | crate::scenario::ScenarioName::EmergedGoldRedemptionRun
-        | crate::scenario::ScenarioName::EmergedGoldSuspendedRedemption => {
+        | crate::scenario::ScenarioName::EmergedGoldSuspendedRedemption
+        | crate::scenario::ScenarioName::EmergedGoldBankClaimDebtRefusalControl
+        | crate::scenario::ScenarioName::EmergedGoldBankClaimDebtLegalTender => {
             vec![reserve_leashed_bank()]
         }
         _ => Vec::new(),

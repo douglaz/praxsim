@@ -568,6 +568,8 @@ fn help_text() -> String {
         "  prax run emerged-gold-fiat-legal-tender --money-tape",
         "  prax run emerged-gold-fiat-debt-refusal-control --debt-payment-tape",
         "  prax run emerged-gold-fiat-debt-legal-tender --debt-payment-tape",
+        "  prax run emerged-gold-bank-claim-debt-refusal-control --debt-payment-tape",
+        "  prax run emerged-gold-bank-claim-debt-legal-tender --debt-payment-tape",
         "  prax run emerged-gold-fractional-reserve --bank-tape",
         "  prax run emerged-gold-fiat-credit-expansion --money-tape",
         "  prax run sound-money-100pct --loan-tape",
@@ -840,6 +842,20 @@ mod tests {
     }
 
     #[test]
+    fn cli_lists_emerged_gold_m13_scenarios() {
+        let help = help_text();
+        let scenarios = scenarios_text();
+
+        assert!(help.contains("emerged-gold-bank-claim-debt-refusal-control"));
+        assert!(help.contains("emerged-gold-bank-claim-debt-legal-tender"));
+        assert!(help.contains("--debt-payment-tape"));
+        assert!(scenarios.contains("emerged-gold-bank-claim-debt-refusal-control"));
+        assert!(scenarios.contains("bank claim refused for commodity-debt discharge"));
+        assert!(scenarios.contains("emerged-gold-bank-claim-debt-legal-tender"));
+        assert!(scenarios.contains("bank claim discharges commodity debt at par"));
+    }
+
+    #[test]
     fn cli_rejects_barter_tape_for_m1_m2_m3() {
         for scenario in [
             "market-price-discovery",
@@ -875,6 +891,18 @@ mod tests {
 
     #[test]
     fn cli_rejects_payment_tape_for_non_m3() {
+        assert_eq!(
+            run_cli(args(&["run", "crusoe-survival", "--debt-payment-tape"])),
+            Err("M3 audit tapes are only available for M3 scenarios".to_string())
+        );
+        assert_eq!(
+            run_cli(args(&[
+                "run",
+                "market-price-discovery",
+                "--debt-payment-tape",
+            ])),
+            Err("M3 audit tapes are only available for M3 scenarios".to_string())
+        );
         assert_eq!(
             run_cli(args(&["run", "sound-money-100pct", "--payment-tape"])),
             Err("M3 audit tapes are only available for M3 scenarios".to_string())
@@ -1134,6 +1162,67 @@ mod tests {
             legal_lines[1],
             "0,1,7,1,4,4,0,4,0,0,fiat-and-specie,settled"
         );
+    }
+
+    #[test]
+    fn cli_emerged_gold_m13_debt_payment_tapes_work() {
+        let refusal = run_to_temp(
+            &[
+                "run",
+                "emerged-gold-bank-claim-debt-refusal-control",
+                "--debt-payment-tape",
+            ],
+            "emerged-gold-bank-claim-debt-refusal-payment",
+        );
+        let refusal_lines = refusal.lines().collect::<Vec<_>>();
+        assert_eq!(
+            refusal_lines.first().copied(),
+            Some("tick,debt,from,to,owed,paid,remaining,public_fiat,demand_claims,public_specie,tender,state")
+        );
+        assert!(refusal_lines.iter().any(|line| {
+            let cols = line.split(',').collect::<Vec<_>>();
+            cols.len() == 12
+                && cols[0] == "4"
+                && cols[2] == "121"
+                && cols[3] == "1"
+                && cols[4] == "1"
+                && cols[5] == "0"
+                && cols[6] == "1"
+                && cols[7] == "0"
+                && cols[8] == "0"
+                && cols[9] == "0"
+                && cols[10] == "specie-only"
+                && cols[11] == "defaulted"
+        }));
+
+        let legal = run_to_temp(
+            &[
+                "run",
+                "emerged-gold-bank-claim-debt-legal-tender",
+                "--debt-payment-tape",
+            ],
+            "emerged-gold-bank-claim-debt-legal-payment",
+        );
+        let legal_lines = legal.lines().collect::<Vec<_>>();
+        assert_eq!(
+            legal_lines.first().copied(),
+            Some("tick,debt,from,to,owed,paid,remaining,public_fiat,demand_claims,public_specie,tender,state")
+        );
+        assert!(legal_lines.iter().any(|line| {
+            let cols = line.split(',').collect::<Vec<_>>();
+            cols.len() == 12
+                && cols[0] == "4"
+                && cols[2] == "121"
+                && cols[3] == "1"
+                && cols[4] == "1"
+                && cols[5] == "1"
+                && cols[6] == "0"
+                && cols[7] == "0"
+                && cols[8] == "1"
+                && cols[9] == "0"
+                && cols[10] == "bank-claims-and-specie"
+                && cols[11] == "settled"
+        }));
     }
 
     #[test]

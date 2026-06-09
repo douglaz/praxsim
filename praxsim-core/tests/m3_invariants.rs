@@ -34,6 +34,8 @@ fn money_ledgers_reconcile_every_tick() {
         ScenarioName::EmergedGoldSuspensionOfConvertibility,
         ScenarioName::EmergedGoldRedemptionRun,
         ScenarioName::EmergedGoldSuspendedRedemption,
+        ScenarioName::EmergedGoldBankClaimDebtRefusalControl,
+        ScenarioName::EmergedGoldBankClaimDebtLegalTender,
     ] {
         let scenario = builtin_market_scenario(name);
         let society = run_m3_with_shadow(scenario);

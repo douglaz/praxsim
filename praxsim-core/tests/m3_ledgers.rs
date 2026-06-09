@@ -8,7 +8,7 @@ use praxsim_core::purpose::CreditSource;
 use praxsim_core::scenario::{builtin_market_scenario, Event, EventKind, ScenarioName};
 use praxsim_core::society::Society;
 
-const M3_SCENARIOS: [ScenarioName; 18] = [
+const M3_SCENARIOS: &[ScenarioName] = &[
     ScenarioName::CommodityCreditNeutral,
     ScenarioName::FractionalReserve,
     ScenarioName::SuspensionOfConvertibility,
@@ -27,11 +27,13 @@ const M3_SCENARIOS: [ScenarioName; 18] = [
     ScenarioName::EmergedGoldSuspensionOfConvertibility,
     ScenarioName::EmergedGoldRedemptionRun,
     ScenarioName::EmergedGoldSuspendedRedemption,
+    ScenarioName::EmergedGoldBankClaimDebtRefusalControl,
+    ScenarioName::EmergedGoldBankClaimDebtLegalTender,
 ];
 
 #[test]
 fn money_ledgers_reconcile_every_tick() {
-    for name in M3_SCENARIOS {
+    for &name in M3_SCENARIOS {
         let scenario = builtin_market_scenario(name);
         let initial_gold = scenario
             .agents
@@ -96,6 +98,8 @@ fn money_ledgers_reconcile_every_tick() {
                     | ScenarioName::EmergedGoldSuspensionOfConvertibility
                     | ScenarioName::EmergedGoldRedemptionRun
                     | ScenarioName::EmergedGoldSuspendedRedemption
+                    | ScenarioName::EmergedGoldBankClaimDebtRefusalControl
+                    | ScenarioName::EmergedGoldBankClaimDebtLegalTender
             ) {
                 assert_eq!(
                     record.tms,
@@ -123,9 +127,17 @@ fn expected_regime_for_tick(name: ScenarioName, tick: u64) -> Regime {
         ScenarioName::EmergedGoldSuspendedRedemption if tick >= 4 => {
             Regime::SuspendedConvertibility
         }
+        ScenarioName::EmergedGoldBankClaimDebtRefusalControl if tick >= 4 => {
+            Regime::SuspendedConvertibility
+        }
+        ScenarioName::EmergedGoldBankClaimDebtLegalTender if tick >= 4 => {
+            Regime::SuspendedConvertibility
+        }
         ScenarioName::SuspensionOfConvertibility => Regime::FractionalConvertible,
         ScenarioName::EmergedGoldSuspensionOfConvertibility
         | ScenarioName::EmergedGoldSuspendedRedemption
+        | ScenarioName::EmergedGoldBankClaimDebtRefusalControl
+        | ScenarioName::EmergedGoldBankClaimDebtLegalTender
         | ScenarioName::EmergedGoldRedemptionRun
         | ScenarioName::FractionalReserve
         | ScenarioName::EmergedGoldFractionalReserve
