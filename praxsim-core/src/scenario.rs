@@ -4,7 +4,7 @@ use crate::agent::{Agent, AgentId, Role, Want, WantKind};
 use crate::bank::BankPolicy;
 use crate::cantillon::CantillonRoute;
 use crate::expect::PriceBelief;
-use crate::good::{Gold, Horizon, Stock, CLOTH, FOOD, GOLD, NET, ORE, SALT, WOOD};
+use crate::good::{Gold, GoodId, Horizon, Stock, CLOTH, FOOD, GOLD, NET, ORE, SALT, WOOD};
 use crate::issuer::IssuerPolicy;
 use crate::ledger::{BankId, IssuerId};
 use crate::money::{
@@ -45,6 +45,8 @@ pub enum ScenarioName {
     EmergedGoldFiatDebtLegalTender,
     EmergedGoldBankClaimDebtRefusalControl,
     EmergedGoldBankClaimDebtLegalTender,
+    EmergedGoldBankClaimSpotRefusalControl,
+    EmergedGoldBankClaimSpotLegalTender,
     EmergedGoldFractionalReserve,
     EmergedGoldFiatCreditExpansion,
     EmergedGoldReserveLeashControl,
@@ -202,6 +204,16 @@ pub const BUILTIN_SCENARIOS: &[ScenarioInfo] = &[
         description: "emerged-gold suspended bank claim discharges commodity debt at par",
     },
     ScenarioInfo {
+        name: "emerged-gold-bank-claim-spot-refusal-control",
+        scenario: ScenarioName::EmergedGoldBankClaimSpotRefusalControl,
+        description: "emerged-gold suspended bank claim refused for spot purchase",
+    },
+    ScenarioInfo {
+        name: "emerged-gold-bank-claim-spot-legal-tender",
+        scenario: ScenarioName::EmergedGoldBankClaimSpotLegalTender,
+        description: "emerged-gold suspended bank claim buys a spot good at par",
+    },
+    ScenarioInfo {
         name: "emerged-gold-fractional-reserve",
         scenario: ScenarioName::EmergedGoldFractionalReserve,
         description: "emerged-gold bridge with convertible bank fiduciary credit",
@@ -310,6 +322,7 @@ pub enum EventKind {
         amount: Gold,
         route: CantillonRoute,
     },
+    ResetPublicSpotBook,
     SetPublicSpotTender(PublicSpotTender),
     SetPublicDebtTender(PublicDebtTender),
     SeedCommodityDebt {
@@ -319,6 +332,11 @@ pub enum EventKind {
         due: Gold,
         due_tick: Tick,
         purpose: DebtPurpose,
+    },
+    SeedStock {
+        agent: AgentId,
+        good: GoodId,
+        qty: u32,
     },
     SetIssuerPolicy {
         issuer: IssuerId,
@@ -335,6 +353,14 @@ impl ScenarioName {
             .iter()
             .find(|info| info.name == name)
             .map(|info| info.scenario)
+    }
+
+    pub fn agent_order_priority(self) -> &'static [AgentId] {
+        match self {
+            ScenarioName::EmergedGoldBankClaimSpotRefusalControl
+            | ScenarioName::EmergedGoldBankClaimSpotLegalTender => &[AgentId(400)],
+            _ => &[],
+        }
     }
 
     pub fn kind(self) -> ScenarioKind {
@@ -363,6 +389,8 @@ impl ScenarioName {
             | ScenarioName::EmergedGoldFiatDebtLegalTender
             | ScenarioName::EmergedGoldBankClaimDebtRefusalControl
             | ScenarioName::EmergedGoldBankClaimDebtLegalTender
+            | ScenarioName::EmergedGoldBankClaimSpotRefusalControl
+            | ScenarioName::EmergedGoldBankClaimSpotLegalTender
             | ScenarioName::EmergedGoldFractionalReserve
             | ScenarioName::EmergedGoldFiatCreditExpansion
             | ScenarioName::EmergedGoldReserveLeashControl
@@ -399,6 +427,8 @@ impl ScenarioName {
             | ScenarioName::EmergedGoldFiatDebtLegalTender
             | ScenarioName::EmergedGoldBankClaimDebtRefusalControl
             | ScenarioName::EmergedGoldBankClaimDebtLegalTender
+            | ScenarioName::EmergedGoldBankClaimSpotRefusalControl
+            | ScenarioName::EmergedGoldBankClaimSpotLegalTender
             | ScenarioName::EmergedGoldFractionalReserve
             | ScenarioName::EmergedGoldFiatCreditExpansion
             | ScenarioName::EmergedGoldReserveLeashControl
@@ -442,7 +472,9 @@ impl ScenarioName {
             | ScenarioName::EmergedGoldRedemptionRun
             | ScenarioName::EmergedGoldSuspendedRedemption
             | ScenarioName::EmergedGoldBankClaimDebtRefusalControl
-            | ScenarioName::EmergedGoldBankClaimDebtLegalTender => {
+            | ScenarioName::EmergedGoldBankClaimDebtLegalTender
+            | ScenarioName::EmergedGoldBankClaimSpotRefusalControl
+            | ScenarioName::EmergedGoldBankClaimSpotLegalTender => {
                 ScenarioProjectLines::BorrowToBuild
             }
             ScenarioName::FiatCreditExpansion | ScenarioName::EmergedGoldFiatCreditExpansion => {
@@ -491,6 +523,8 @@ pub fn builtin_scenario(name: ScenarioName) -> Scenario {
         | ScenarioName::EmergedGoldFiatDebtLegalTender
         | ScenarioName::EmergedGoldBankClaimDebtRefusalControl
         | ScenarioName::EmergedGoldBankClaimDebtLegalTender
+        | ScenarioName::EmergedGoldBankClaimSpotRefusalControl
+        | ScenarioName::EmergedGoldBankClaimSpotLegalTender
         | ScenarioName::EmergedGoldFractionalReserve
         | ScenarioName::EmergedGoldFiatCreditExpansion
         | ScenarioName::EmergedGoldReserveLeashControl
@@ -529,6 +563,12 @@ pub fn builtin_market_scenario(name: ScenarioName) -> MarketScenario {
         }
         ScenarioName::EmergedGoldBankClaimDebtLegalTender => {
             emerged_gold_bank_claim_debt_legal_tender()
+        }
+        ScenarioName::EmergedGoldBankClaimSpotRefusalControl => {
+            emerged_gold_bank_claim_spot_refusal_control()
+        }
+        ScenarioName::EmergedGoldBankClaimSpotLegalTender => {
+            emerged_gold_bank_claim_spot_legal_tender()
         }
         ScenarioName::EmergedGoldFractionalReserve => emerged_gold_fractional_reserve(),
         ScenarioName::EmergedGoldFiatCreditExpansion => emerged_gold_fiat_credit_expansion(),
@@ -1572,6 +1612,73 @@ fn emerged_gold_bank_claim_debt_legal_tender() -> MarketScenario {
     emerged_gold_bank_claim_debt_with_tender(
         ScenarioName::EmergedGoldBankClaimDebtLegalTender,
         PublicDebtTender::BankClaimsAndSpecie,
+    )
+}
+
+fn emerged_gold_bank_claim_spot_with_tender(
+    scenario_name: ScenarioName,
+    spot_tender: PublicSpotTender,
+) -> MarketScenario {
+    let mut scenario = emerged_gold_suspended_redemption();
+    scenario.name = scenario_info(scenario_name).name;
+    scenario.scenario = scenario_name;
+    if let Some(agent) = scenario
+        .agents
+        .iter_mut()
+        .find(|agent| agent.id == AgentId(121))
+    {
+        agent.scale = scale(&[
+            (WantKind::Good(FOOD), Horizon::Next, 1),
+            (WantKind::Good(GOLD), Horizon::Now, 1),
+            (WantKind::Leisure, Horizon::Now, 1),
+        ]);
+        agent.expect[usize::from(FOOD.0)] = PriceBelief::new(Gold::ZERO, Gold(1));
+    }
+    scenario.agents.push(m2_agent(
+        400,
+        Gold::ZERO,
+        stock(0, 0, 0),
+        scale(&[(WantKind::Good(GOLD), Horizon::Later(4), 1)]),
+        0,
+        vec![Role::Trader],
+        Gold(1),
+    ));
+    scenario.events.extend([
+        Event {
+            tick: Tick(0),
+            kind: EventKind::SetPublicSpotTender(PublicSpotTender::SpecieOnly),
+        },
+        Event {
+            tick: Tick(4),
+            kind: EventKind::ResetPublicSpotBook,
+        },
+        Event {
+            tick: Tick(4),
+            kind: EventKind::SetPublicSpotTender(spot_tender),
+        },
+        Event {
+            tick: Tick(4),
+            kind: EventKind::SeedStock {
+                agent: AgentId(400),
+                good: FOOD,
+                qty: 1,
+            },
+        },
+    ]);
+    scenario
+}
+
+fn emerged_gold_bank_claim_spot_refusal_control() -> MarketScenario {
+    emerged_gold_bank_claim_spot_with_tender(
+        ScenarioName::EmergedGoldBankClaimSpotRefusalControl,
+        PublicSpotTender::SpecieOnly,
+    )
+}
+
+fn emerged_gold_bank_claim_spot_legal_tender() -> MarketScenario {
+    emerged_gold_bank_claim_spot_with_tender(
+        ScenarioName::EmergedGoldBankClaimSpotLegalTender,
+        PublicSpotTender::BankClaimsAndSpecie,
     )
 }
 

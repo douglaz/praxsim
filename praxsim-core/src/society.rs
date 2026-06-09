@@ -293,7 +293,7 @@ impl Society {
         let legacy_runner_enabled =
             !v2_enabled && !uses_emergent_money && (!m3_enabled || money_system.is_some());
         let reservations = Reservations::new(&agents, max_good_id);
-        let agent_order = agent_order_for(&agents);
+        let agent_order = agent_order_for(scenario.scenario.agent_order_priority(), &agents);
         let agent_index = agent_index_for(&agents);
         Ok(Self {
             tick: Tick(0),
@@ -950,6 +950,8 @@ impl Society {
             }
             EventKind::SetPublicSpotTender(policy) => {
                 self.public_spot_tender = policy;
+                // Events apply before this tick's matching pass, so live quotes
+                // must be rechecked under the new accepted-media policy now.
                 self.cancel_changed_live_quotes();
             }
             EventKind::SetPublicDebtTender(policy) => {
@@ -964,6 +966,9 @@ impl Society {
                 purpose,
             } => {
                 self.apply_seed_commodity_debt(lender, borrower, principal, due, due_tick, purpose);
+            }
+            EventKind::SeedStock { agent, good, qty } => {
+                self.apply_seed_stock(agent, good, qty);
             }
             EventKind::SetReserveRatio { bank, ratio } => {
                 if let Some(entry) = self.banks.iter_mut().find(|entry| entry.id == bank) {
@@ -997,6 +1002,9 @@ impl Society {
                 amount,
                 route,
             } => self.apply_fiat_print(issuer, amount, &route),
+            EventKind::ResetPublicSpotBook => {
+                self.cancel_all_live_quotes();
+            }
             EventKind::SetIssuerPolicy { issuer, policy } => {
                 if let Some(entry) = self.issuers.iter_mut().find(|entry| entry.id == issuer) {
                     entry.policy = policy;
@@ -1038,6 +1046,15 @@ impl Society {
             .next_debt_id
             .checked_add(1)
             .expect("seeded debt id overflow");
+    }
+
+    fn apply_seed_stock(&mut self, agent: AgentId, good: GoodId, qty: u32) {
+        if qty == 0 || self.money.is_money_good(good) {
+            return;
+        }
+        if let Some(entry) = self.agents.iter_mut().find(|entry| entry.id == agent) {
+            entry.stock.add(good, qty);
+        }
     }
 
     fn apply_redemption_event(
@@ -2189,6 +2206,12 @@ impl Society {
                     &mut self.reservations,
                 );
             }
+        }
+    }
+
+    fn cancel_all_live_quotes(&mut self) {
+        while !self.live_quotes.is_empty() {
+            self.cancel_existing(Some(0));
         }
     }
 
@@ -4509,10 +4532,17 @@ fn run_m3_with_shadow_impl(scenario: MarketScenario, capture_metrics: bool) -> S
     society
 }
 
-fn agent_order_for(agents: &[Agent]) -> Vec<usize> {
+fn agent_order_for(priority: &[AgentId], agents: &[Agent]) -> Vec<usize> {
     let mut indices = (0..agents.len()).collect::<Vec<_>>();
-    indices.sort_by_key(|index| agents[*index].id);
+    indices.sort_by_key(|index| {
+        let id = agents[*index].id;
+        (agent_order_priority(priority, id).unwrap_or(usize::MAX), id)
+    });
     indices
+}
+
+fn agent_order_priority(priority: &[AgentId], agent: AgentId) -> Option<usize> {
+    priority.iter().position(|candidate| *candidate == agent)
 }
 
 fn validate_v2_events_supported(
@@ -4556,7 +4586,9 @@ pub(crate) fn banks_for_scenario(scenario: crate::scenario::ScenarioName) -> Vec
         | crate::scenario::ScenarioName::EmergedGoldRedemptionRun
         | crate::scenario::ScenarioName::EmergedGoldSuspendedRedemption
         | crate::scenario::ScenarioName::EmergedGoldBankClaimDebtRefusalControl
-        | crate::scenario::ScenarioName::EmergedGoldBankClaimDebtLegalTender => {
+        | crate::scenario::ScenarioName::EmergedGoldBankClaimDebtLegalTender
+        | crate::scenario::ScenarioName::EmergedGoldBankClaimSpotRefusalControl
+        | crate::scenario::ScenarioName::EmergedGoldBankClaimSpotLegalTender => {
             vec![reserve_leashed_bank()]
         }
         _ => Vec::new(),
@@ -6743,6 +6775,78 @@ mod tests {
         assert!(society.live_quotes.is_empty());
         assert_eq!(society.books[0].live_order_counts().0, 0);
         assert_eq!(society.reservations.reserved_gold(AgentId(1)), Gold::ZERO);
+    }
+
+    #[test]
+    fn tender_policy_change_preserves_unaffected_ask() {
+        let mut seller = redemption_agent(1, Gold::ZERO);
+        seller.stock.add(FOOD, 1);
+        seller.scale = vec![Want {
+            kind: WantKind::Good(GOLD),
+            horizon: crate::good::Horizon::Next,
+            qty: 1,
+            satisfied: false,
+        }];
+        let mut society = test_m3_society(seller, GOLD, Vec::new());
+        society.public_spot_tender = PublicSpotTender::FiatAndSpecie;
+
+        let mut filled = Vec::new();
+        society.ensure_order(
+            QuotePlan {
+                agent_index: 0,
+                side: OrderSide::Ask,
+                good: FOOD,
+                reservation: Gold(1),
+                limit: Gold(1),
+                existing: None,
+            },
+            &mut filled,
+        );
+
+        assert!(filled.is_empty());
+        assert_eq!(society.live_quotes.len(), 1);
+        assert_eq!(society.books[0].live_order_counts().1, 1);
+
+        society.apply_event_kind(EventKind::SetPublicSpotTender(PublicSpotTender::SpecieOnly));
+
+        assert_eq!(society.public_spot_tender, PublicSpotTender::SpecieOnly);
+        assert_eq!(society.live_quotes.len(), 1);
+        assert_eq!(society.books[0].live_order_counts().1, 1);
+    }
+
+    #[test]
+    fn reset_public_spot_book_clears_unaffected_ask() {
+        let mut seller = redemption_agent(1, Gold::ZERO);
+        seller.stock.add(FOOD, 1);
+        seller.scale = vec![Want {
+            kind: WantKind::Good(GOLD),
+            horizon: crate::good::Horizon::Next,
+            qty: 1,
+            satisfied: false,
+        }];
+        let mut society = test_m3_society(seller, GOLD, Vec::new());
+
+        let mut filled = Vec::new();
+        society.ensure_order(
+            QuotePlan {
+                agent_index: 0,
+                side: OrderSide::Ask,
+                good: FOOD,
+                reservation: Gold(1),
+                limit: Gold(1),
+                existing: None,
+            },
+            &mut filled,
+        );
+
+        assert!(filled.is_empty());
+        assert_eq!(society.live_quotes.len(), 1);
+
+        society.apply_event_kind(EventKind::ResetPublicSpotBook);
+
+        assert!(society.live_quotes.is_empty());
+        assert_eq!(society.books[0].live_order_counts().1, 0);
+        assert_eq!(society.reservations.reserved_stock(AgentId(1), FOOD), 0);
     }
 
     #[test]

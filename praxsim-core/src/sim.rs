@@ -160,9 +160,11 @@ impl World {
             | EventKind::StopBankCredit { .. }
             | EventKind::RedeemDemandClaims { .. }
             | EventKind::SetRegime(_)
+            | EventKind::ResetPublicSpotBook
             | EventKind::SetPublicSpotTender(_)
             | EventKind::SetPublicDebtTender(_)
             | EventKind::SeedCommodityDebt { .. }
+            | EventKind::SeedStock { .. }
             | EventKind::FiatPrint { .. }
             | EventKind::SetIssuerPolicy { .. }
             | EventKind::StopIssuerCredit { .. } => {}

@@ -62,6 +62,9 @@ directory's `plan.md`; this repository is the executable kernel.
 - M13 adds explicit suspended bank-claim commodity-debt discharge tender: after
   redemption is suspended and refused, one unredeemable bank claim either cannot
   or can discharge a public commodity debt depending on the debt-tender rule.
+- M14 adds explicit suspended bank-claim spot tender: after redemption is
+  suspended and refused, one unredeemable bank claim either cannot or can buy a
+  public spot good depending on the spot-tender rule.
 
 ## V2 scenario
 
@@ -116,6 +119,8 @@ counts, capital consumption, Cantillon deltas, and the shadow rate gap.
 | `emerged-gold-fiat-debt-legal-tender` | Emerged-gold fiat debt with fiat-and-specie legal-tender discharge. | `cargo run -p praxsim -- run emerged-gold-fiat-debt-legal-tender --debt-payment-tape` |
 | `emerged-gold-bank-claim-debt-refusal-control` | Suspended bank claim refused for public commodity-debt discharge. | `cargo run -p praxsim -- run emerged-gold-bank-claim-debt-refusal-control --debt-payment-tape` |
 | `emerged-gold-bank-claim-debt-legal-tender` | Suspended bank claim discharges public commodity debt at par. | `cargo run -p praxsim -- run emerged-gold-bank-claim-debt-legal-tender --debt-payment-tape` |
+| `emerged-gold-bank-claim-spot-refusal-control` | Suspended bank claim refused for public spot purchase. | `cargo run -p praxsim -- run emerged-gold-bank-claim-spot-refusal-control --payment-tape` |
+| `emerged-gold-bank-claim-spot-legal-tender` | Suspended bank claim buys a public spot good at par. | `cargo run -p praxsim -- run emerged-gold-bank-claim-spot-legal-tender --payment-tape` |
 | `emerged-gold-fractional-reserve` | Emerged-gold bridge with convertible bank fiduciary credit. | `cargo run -p praxsim -- run emerged-gold-fractional-reserve -f table` |
 | `emerged-gold-fiat-credit-expansion` | Emerged-gold bridge with fiat credit boom, stop, bust, and capital consumption. | `cargo run -p praxsim -- run emerged-gold-fiat-credit-expansion -f table` |
 | `emerged-gold-reserve-leash-control` | Emerged-gold bridge with a reserve-ratio-constrained convertible bank. | `cargo run -p praxsim -- run emerged-gold-reserve-leash-control -f table` |
@@ -222,6 +227,35 @@ cargo run -p praxsim -- run emerged-gold-bank-claim-debt-refusal-control --debt-
 cargo run -p praxsim -- run emerged-gold-bank-claim-debt-legal-tender --redemption-tape
 cargo run -p praxsim -- run emerged-gold-bank-claim-debt-legal-tender --debt-payment-tape
 cargo run -p praxsim -- run emerged-gold-bank-claim-debt-legal-tender --money-tape
+```
+
+### Emerged-gold bank-claim spot tender
+
+The bank-claim spot-tender pair also starts from
+`emerged-gold-suspended-redemption`. At tick 4 the bank first enters suspended
+convertibility, is marked non-convertible, stops credit, and refuses all four
+demand-claim redemption requests. Then both scenarios create one public spot
+opportunity: agent 400 receives one FOOD unit as a fixture, and agent 121 wants
+that FOOD while holding an unredeemable demand claim and no public fiat or
+specie.
+
+`emerged-gold-bank-claim-spot-refusal-control` keeps public spot exchange at
+`specie-only`, so agent 121 cannot spend the refused bank claim on the seeded
+FOOD unit. `emerged-gold-bank-claim-spot-legal-tender` sets public spot exchange
+to `bank-claims-and-specie`, so that same unredeemable claim buys the same FOOD
+unit at par. The claim transfers from agent 121 to agent 400; aggregate demand
+claims, bank reserves, public fiat, TMS, and the commodity base do not change.
+
+M14 is limited to spot-good bank-claim tender after suspended redemption. It is
+not public debt discharge, bank or issuer repayment, labor wages, redemption, or
+a combined bank-and-fiat crisis.
+
+```bash
+cargo run -p praxsim -- run emerged-gold-bank-claim-spot-refusal-control --redemption-tape
+cargo run -p praxsim -- run emerged-gold-bank-claim-spot-refusal-control --payment-tape
+cargo run -p praxsim -- run emerged-gold-bank-claim-spot-legal-tender --redemption-tape
+cargo run -p praxsim -- run emerged-gold-bank-claim-spot-legal-tender --payment-tape
+cargo run -p praxsim -- run emerged-gold-bank-claim-spot-legal-tender --money-tape
 ```
 
 ### Emerged-gold credit ladder
@@ -369,6 +403,11 @@ cargo run -p praxsim -- run emerged-gold-bank-claim-debt-refusal-control --debt-
 cargo run -p praxsim -- run emerged-gold-bank-claim-debt-legal-tender --redemption-tape
 cargo run -p praxsim -- run emerged-gold-bank-claim-debt-legal-tender --debt-payment-tape
 cargo run -p praxsim -- run emerged-gold-bank-claim-debt-legal-tender --money-tape
+cargo run -p praxsim -- run emerged-gold-bank-claim-spot-refusal-control --redemption-tape
+cargo run -p praxsim -- run emerged-gold-bank-claim-spot-refusal-control --payment-tape
+cargo run -p praxsim -- run emerged-gold-bank-claim-spot-legal-tender --redemption-tape
+cargo run -p praxsim -- run emerged-gold-bank-claim-spot-legal-tender --payment-tape
+cargo run -p praxsim -- run emerged-gold-bank-claim-spot-legal-tender --money-tape
 cargo run -p praxsim -- run menger-salt-money -f table
 cargo run -p praxsim -- run menger-salt-money -f csv
 cargo run -p praxsim -- run menger-salt-money --barter-tape

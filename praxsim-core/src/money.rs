@@ -127,6 +127,7 @@ pub enum PublicSpotTender {
     ParAll,
     SpecieOnly,
     FiatAndSpecie,
+    BankClaimsAndSpecie,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,6 +162,11 @@ impl PublicSpotTender {
             Self::FiatAndSpecie => AcceptedMedia {
                 fiat: true,
                 bank_claims: false,
+                specie: true,
+            },
+            Self::BankClaimsAndSpecie => AcceptedMedia {
+                fiat: false,
+                bank_claims: true,
                 specie: true,
             },
         }
@@ -199,6 +205,7 @@ pub fn public_spot_tender_name(tender: PublicSpotTender) -> &'static str {
         PublicSpotTender::ParAll => "par-all",
         PublicSpotTender::SpecieOnly => "specie-only",
         PublicSpotTender::FiatAndSpecie => "fiat-and-specie",
+        PublicSpotTender::BankClaimsAndSpecie => "bank-claims-and-specie",
     }
 }
 
@@ -213,7 +220,9 @@ pub fn public_debt_tender_name(tender: PublicDebtTender) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{PublicDebtTender, PublicSpotTender};
+    use super::{
+        public_debt_tender_name, public_spot_tender_name, PublicDebtTender, PublicSpotTender,
+    };
 
     #[test]
     fn debt_and_spot_tender_media_names_match_by_policy() {
@@ -224,9 +233,23 @@ mod tests {
                 PublicSpotTender::FiatAndSpecie,
                 PublicDebtTender::FiatAndSpecie,
             ),
+            (
+                PublicSpotTender::BankClaimsAndSpecie,
+                PublicDebtTender::BankClaimsAndSpecie,
+            ),
         ] {
             assert_eq!(spot.accepted_media(), debt.accepted_media());
+            assert_eq!(public_spot_tender_name(spot), public_debt_tender_name(debt));
         }
+    }
+
+    #[test]
+    fn spot_bank_claims_and_specie_accepts_claims_and_specie_not_fiat() {
+        let media = PublicSpotTender::BankClaimsAndSpecie.accepted_media();
+
+        assert!(!media.fiat);
+        assert!(media.bank_claims);
+        assert!(media.specie);
     }
 }
 

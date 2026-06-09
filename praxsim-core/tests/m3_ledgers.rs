@@ -29,6 +29,8 @@ const M3_SCENARIOS: &[ScenarioName] = &[
     ScenarioName::EmergedGoldSuspendedRedemption,
     ScenarioName::EmergedGoldBankClaimDebtRefusalControl,
     ScenarioName::EmergedGoldBankClaimDebtLegalTender,
+    ScenarioName::EmergedGoldBankClaimSpotRefusalControl,
+    ScenarioName::EmergedGoldBankClaimSpotLegalTender,
 ];
 
 #[test]
@@ -100,6 +102,8 @@ fn money_ledgers_reconcile_every_tick() {
                     | ScenarioName::EmergedGoldSuspendedRedemption
                     | ScenarioName::EmergedGoldBankClaimDebtRefusalControl
                     | ScenarioName::EmergedGoldBankClaimDebtLegalTender
+                    | ScenarioName::EmergedGoldBankClaimSpotRefusalControl
+                    | ScenarioName::EmergedGoldBankClaimSpotLegalTender
             ) {
                 assert_eq!(
                     record.tms,
@@ -133,11 +137,19 @@ fn expected_regime_for_tick(name: ScenarioName, tick: u64) -> Regime {
         ScenarioName::EmergedGoldBankClaimDebtLegalTender if tick >= 4 => {
             Regime::SuspendedConvertibility
         }
+        ScenarioName::EmergedGoldBankClaimSpotRefusalControl if tick >= 4 => {
+            Regime::SuspendedConvertibility
+        }
+        ScenarioName::EmergedGoldBankClaimSpotLegalTender if tick >= 4 => {
+            Regime::SuspendedConvertibility
+        }
         ScenarioName::SuspensionOfConvertibility => Regime::FractionalConvertible,
         ScenarioName::EmergedGoldSuspensionOfConvertibility
         | ScenarioName::EmergedGoldSuspendedRedemption
         | ScenarioName::EmergedGoldBankClaimDebtRefusalControl
         | ScenarioName::EmergedGoldBankClaimDebtLegalTender
+        | ScenarioName::EmergedGoldBankClaimSpotRefusalControl
+        | ScenarioName::EmergedGoldBankClaimSpotLegalTender
         | ScenarioName::EmergedGoldRedemptionRun
         | ScenarioName::FractionalReserve
         | ScenarioName::EmergedGoldFractionalReserve

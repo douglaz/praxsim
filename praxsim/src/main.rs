@@ -570,6 +570,8 @@ fn help_text() -> String {
         "  prax run emerged-gold-fiat-debt-legal-tender --debt-payment-tape",
         "  prax run emerged-gold-bank-claim-debt-refusal-control --debt-payment-tape",
         "  prax run emerged-gold-bank-claim-debt-legal-tender --debt-payment-tape",
+        "  prax run emerged-gold-bank-claim-spot-refusal-control --payment-tape",
+        "  prax run emerged-gold-bank-claim-spot-legal-tender --payment-tape",
         "  prax run emerged-gold-fractional-reserve --bank-tape",
         "  prax run emerged-gold-fiat-credit-expansion --money-tape",
         "  prax run sound-money-100pct --loan-tape",
@@ -856,6 +858,74 @@ mod tests {
     }
 
     #[test]
+    fn cli_lists_emerged_gold_m14_scenarios() {
+        let help = help_text();
+        let scenarios = scenarios_text();
+
+        assert!(help.contains("emerged-gold-bank-claim-spot-refusal-control"));
+        assert!(help.contains("emerged-gold-bank-claim-spot-legal-tender"));
+        assert!(help.contains("--payment-tape"));
+        assert!(scenarios.contains("emerged-gold-bank-claim-spot-refusal-control"));
+        assert!(scenarios.contains("bank claim refused for spot purchase"));
+        assert!(scenarios.contains("emerged-gold-bank-claim-spot-legal-tender"));
+        assert!(scenarios.contains("bank claim buys a spot good at par"));
+    }
+
+    #[test]
+    fn cli_emerged_gold_m14_payment_tapes_work() {
+        let refusal = run_to_temp(
+            &[
+                "run",
+                "emerged-gold-bank-claim-spot-refusal-control",
+                "--payment-tape",
+            ],
+            "emerged-gold-bank-claim-spot-refusal-payment",
+        );
+        let refusal_lines = refusal.lines().collect::<Vec<_>>();
+        assert_eq!(
+            refusal_lines.first().copied(),
+            Some("tick,kind,from,to,amount,public_fiat,demand_claims,public_specie,tender")
+        );
+        assert_eq!(sum_csv_column(&refusal_lines, 6), 0);
+        assert!(!refusal_lines.iter().any(|line| {
+            let cols = line.split(',').collect::<Vec<_>>();
+            cols.len() == 9
+                && cols[0] == "4"
+                && cols[1] == "spot"
+                && cols[2] == "121"
+                && cols[3] == "400"
+                && cols[4] == "1"
+        }));
+
+        let legal = run_to_temp(
+            &[
+                "run",
+                "emerged-gold-bank-claim-spot-legal-tender",
+                "--payment-tape",
+            ],
+            "emerged-gold-bank-claim-spot-legal-payment",
+        );
+        let legal_lines = legal.lines().collect::<Vec<_>>();
+        assert_eq!(
+            legal_lines.first().copied(),
+            Some("tick,kind,from,to,amount,public_fiat,demand_claims,public_specie,tender")
+        );
+        assert!(legal_lines.iter().any(|line| {
+            let cols = line.split(',').collect::<Vec<_>>();
+            cols.len() == 9
+                && cols[0] == "4"
+                && cols[1] == "spot"
+                && cols[2] == "121"
+                && cols[3] == "400"
+                && cols[4] == "1"
+                && cols[5] == "0"
+                && cols[6] == "1"
+                && cols[7] == "0"
+                && cols[8] == "bank-claims-and-specie"
+        }));
+    }
+
+    #[test]
     fn cli_rejects_barter_tape_for_m1_m2_m3() {
         for scenario in [
             "market-price-discovery",
@@ -892,7 +962,15 @@ mod tests {
     #[test]
     fn cli_rejects_payment_tape_for_non_m3() {
         assert_eq!(
+            run_cli(args(&["run", "crusoe-survival", "--payment-tape"])),
+            Err("M3 audit tapes are only available for M3 scenarios".to_string())
+        );
+        assert_eq!(
             run_cli(args(&["run", "crusoe-survival", "--debt-payment-tape"])),
+            Err("M3 audit tapes are only available for M3 scenarios".to_string())
+        );
+        assert_eq!(
+            run_cli(args(&["run", "market-price-discovery", "--payment-tape"])),
             Err("M3 audit tapes are only available for M3 scenarios".to_string())
         );
         assert_eq!(
@@ -910,6 +988,23 @@ mod tests {
         assert_eq!(
             run_cli(args(&["run", "sound-money-100pct", "--debt-payment-tape"])),
             Err("M3 audit tapes are only available for M3 scenarios".to_string())
+        );
+        assert_eq!(
+            run_cli(args(&["run", "menger-salt-money", "--payment-tape"])),
+            Err("M3 audit tapes are not available for V2 scenarios".to_string())
+        );
+    }
+
+    #[test]
+    fn cli_rejects_multiple_m3_tapes() {
+        assert_eq!(
+            run_cli(args(&[
+                "run",
+                "emerged-gold-bank-claim-spot-legal-tender",
+                "--payment-tape",
+                "--redemption-tape",
+            ])),
+            Err("only one tape may be selected".to_string())
         );
     }
 
