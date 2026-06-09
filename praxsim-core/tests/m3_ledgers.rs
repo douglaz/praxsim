@@ -8,7 +8,7 @@ use praxsim_core::purpose::CreditSource;
 use praxsim_core::scenario::{builtin_market_scenario, Event, EventKind, ScenarioName};
 use praxsim_core::society::Society;
 
-const M3_SCENARIOS: [ScenarioName; 14] = [
+const M3_SCENARIOS: [ScenarioName; 16] = [
     ScenarioName::CommodityCreditNeutral,
     ScenarioName::FractionalReserve,
     ScenarioName::SuspensionOfConvertibility,
@@ -17,6 +17,8 @@ const M3_SCENARIOS: [ScenarioName; 14] = [
     ScenarioName::CantillonIsolation,
     ScenarioName::EmergedGoldSoundControl,
     ScenarioName::EmergedGoldFiatDisplacement,
+    ScenarioName::EmergedGoldFiatRefusalControl,
+    ScenarioName::EmergedGoldFiatLegalTender,
     ScenarioName::EmergedGoldFractionalReserve,
     ScenarioName::EmergedGoldFiatCreditExpansion,
     ScenarioName::EmergedGoldReserveLeashControl,
@@ -61,6 +63,8 @@ fn money_ledgers_reconcile_every_tick() {
                     | ScenarioName::FiatFiscalCantillon
                     | ScenarioName::CantillonIsolation
                     | ScenarioName::EmergedGoldFiatDisplacement
+                    | ScenarioName::EmergedGoldFiatRefusalControl
+                    | ScenarioName::EmergedGoldFiatLegalTender
                     | ScenarioName::EmergedGoldFiatCreditExpansion
             ) {
                 assert_eq!(
@@ -126,6 +130,8 @@ fn expected_regime_for_tick(name: ScenarioName, tick: u64) -> Regime {
         | ScenarioName::FiatFiscalCantillon
         | ScenarioName::CantillonIsolation
         | ScenarioName::EmergedGoldFiatDisplacement
+        | ScenarioName::EmergedGoldFiatRefusalControl
+        | ScenarioName::EmergedGoldFiatLegalTender
         | ScenarioName::EmergedGoldFiatCreditExpansion => Regime::Fiat,
         ScenarioName::CommodityCreditNeutral | ScenarioName::EmergedGoldSoundControl => {
             Regime::SoundGold

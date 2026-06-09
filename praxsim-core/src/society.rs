@@ -23,18 +23,18 @@ use crate::factor::{
 use crate::good::{Gold, GoodId, Stock, FOOD, NET, WOOD};
 use crate::issuer::{Issuer, IssuerPolicy};
 use crate::ledger::{BankId, MoneySystem};
-use crate::market::{Order, OrderBook, OrderSide, Reservations, Trade};
+use crate::market::{ExecutedTrade, Order, OrderBook, OrderSide, Reservations, Trade};
 use crate::menger::SaleabilitySnapshot;
 use crate::metrics::{
     cumulative_project_profit, proxy_trades_from_schedules, structure_length_ticks_x100,
     weighted_loan_bps, MetricObservationAccumulator, MetricObservationInput,
 };
-use crate::money::{MarketMoneyConfig, MarketMoneyState, MoneyRegime, Regime};
+use crate::money::{MarketMoneyConfig, MarketMoneyState, MoneyRegime, PublicSpotTender, Regime};
 use crate::project::{Recipe, RecipeId, Tick};
 use crate::purpose::{CreditLender, CreditSource, DebtPurpose, LoanPurpose, ProjectPlanId};
 use crate::record::{
     BankAuditRecord, M2Record, M3Record, MarketRecord, MetricObservation, MoneyAuditRecord,
-    RedemptionAuditRecord, RedemptionOutcome, V2Phase, V2Record,
+    PaymentAuditRecord, PaymentKind, RedemptionAuditRecord, RedemptionOutcome, V2Phase, V2Record,
 };
 use crate::rng::Rng;
 use crate::scenario::{
@@ -181,6 +181,7 @@ pub struct Society {
     pub money_audit: Vec<MoneyAuditRecord>,
     pub bank_audit: Vec<BankAuditRecord>,
     pub redemption_audit: Vec<RedemptionAuditRecord>,
+    pub payment_audit: Vec<PaymentAuditRecord>,
     pub barter_trades: Vec<BarterTrade>,
     pub saleability_snapshots: Vec<SaleabilitySnapshot>,
     pub v2_records: Vec<V2Record>,
@@ -213,6 +214,7 @@ pub struct Society {
     pub loan_book: LoanOrderBook,
     pub labor_book: LaborBook,
     pub money_system: Option<MoneySystem>,
+    pub public_spot_tender: PublicSpotTender,
     tick_credit_retired: Gold,
     tick_bank_credit_issued: Gold,
     tick_fiat_credit_issued: Gold,
@@ -302,6 +304,7 @@ impl Society {
             money_audit: Vec::new(),
             bank_audit: Vec::new(),
             redemption_audit: Vec::new(),
+            payment_audit: Vec::new(),
             barter_trades: Vec::new(),
             saleability_snapshots: Vec::new(),
             v2_records: Vec::new(),
@@ -333,6 +336,7 @@ impl Society {
             loan_book: LoanOrderBook::new(),
             labor_book: LaborBook::new(),
             money_system,
+            public_spot_tender: PublicSpotTender::ParAll,
             tick_credit_retired: Gold::ZERO,
             tick_bank_credit_issued: Gold::ZERO,
             tick_fiat_credit_issued: Gold::ZERO,
@@ -934,6 +938,10 @@ impl Society {
             }
             EventKind::SetRegime(regime) => {
                 self.regime = regime;
+            }
+            EventKind::SetPublicSpotTender(policy) => {
+                self.public_spot_tender = policy;
+                self.cancel_changed_live_quotes();
             }
             EventKind::SetReserveRatio { bank, ratio } => {
                 if let Some(entry) = self.banks.iter_mut().find(|entry| entry.id == bank) {
@@ -1815,6 +1823,7 @@ impl Society {
         let belief = belief_for(&self.agents[agent_index], good);
         let mut limit = belief.shade_bid(reservation);
         limit = limit.min(agent.gold);
+        limit = limit.min(self.free_spot_tender_after_all_reserves_for_quote(agent.id, existing));
         if limit == Gold::ZERO {
             self.cancel_existing(existing);
             return;
@@ -1890,7 +1899,7 @@ impl Society {
             let Some(amount) = order.limit.mul_qty(order.qty) else {
                 return;
             };
-            if self.free_gold_after_all_reserves(order.agent) < amount {
+            if self.free_spot_tender_after_all_reserves(order.agent) < amount {
                 return;
             }
         }
@@ -1911,7 +1920,8 @@ impl Society {
             .iter()
             .position(|book| book.good == plan.good)
             .expect("market good has a book");
-        let trades = if self.m3_enabled {
+        let executions = if self.m3_enabled {
+            let tender = self.public_spot_tender;
             let money_system = self
                 .money_system
                 .as_mut()
@@ -1922,17 +1932,39 @@ impl Society {
                 &mut self.agents,
                 &mut self.reservations,
                 money_system,
+                tender.accepted_media(),
             )
         } else {
-            self.books[book_index].add_order(
-                order,
-                self.tick.0,
-                &mut self.agents,
-                &mut self.reservations,
-            )
+            self.books[book_index]
+                .add_order(order, self.tick.0, &mut self.agents, &mut self.reservations)
+                .into_iter()
+                .map(|trade| ExecutedTrade {
+                    trade,
+                    payment: None,
+                })
+                .collect()
         };
         let mut affected_agents = Vec::new();
-        for trade in trades {
+        for execution in executions {
+            let trade = execution.trade;
+            if let Some(payment) = execution.payment {
+                let amount = payment.total();
+                let demand_claims = payment
+                    .claims
+                    .iter()
+                    .fold(Gold::ZERO, |total, (_, claim)| total.saturating_add(*claim));
+                self.payment_audit.push(PaymentAuditRecord {
+                    tick: trade.tick,
+                    kind: PaymentKind::Spot,
+                    from: trade.buyer,
+                    to: trade.seller,
+                    amount,
+                    public_fiat: payment.fiat,
+                    demand_claims,
+                    public_specie: payment.specie,
+                    tender: self.public_spot_tender,
+                });
+            }
             affected_agents.push(trade.buyer);
             affected_agents.push(trade.seller);
             filled.push(FillKey {
@@ -2075,7 +2107,12 @@ impl Society {
                 else {
                     return true;
                 };
-                let limit = belief.shade_bid(reservation).min(agent.gold);
+                let limit = belief.shade_bid(reservation).min(agent.gold).min(
+                    self.free_spot_tender_after_all_reserves_for_quote(
+                        quote.agent,
+                        Some(quote_index),
+                    ),
+                );
                 quote.reservation != reservation || quote.limit != limit || limit == Gold::ZERO
             }
             OrderSide::Ask => {
@@ -4111,6 +4148,49 @@ impl Society {
         self.agents[index]
             .gold
             .saturating_sub(self.reserved_gold_all(agent))
+    }
+
+    fn free_spot_tender_after_all_reserves(&self, agent: AgentId) -> Gold {
+        if !self.m3_enabled {
+            return self.free_gold_after_all_reserves(agent);
+        }
+        let Some(money_system) = &self.money_system else {
+            return Gold::ZERO;
+        };
+        money_system
+            .accepted_spendable_total(agent, self.public_spot_tender.accepted_media())
+            .saturating_sub(self.reserved_gold_all(agent))
+    }
+
+    fn free_spot_tender_after_all_reserves_for_quote(
+        &self,
+        agent: AgentId,
+        existing: Option<usize>,
+    ) -> Gold {
+        let mut existing_bid_reservation = Gold::ZERO;
+        if let Some(index) = existing {
+            let quote = self.live_quotes[index];
+            if quote.side == OrderSide::Bid {
+                if let Some(amount) = quote.limit.mul_qty(quote.qty) {
+                    existing_bid_reservation = amount;
+                }
+            }
+        }
+        let reserved = self
+            .reserved_gold_all(agent)
+            .saturating_sub(existing_bid_reservation);
+        if !self.m3_enabled {
+            let Some(index) = self.agent_index_for(agent) else {
+                return Gold::ZERO;
+            };
+            return self.agents[index].gold.saturating_sub(reserved);
+        }
+        let Some(money_system) = &self.money_system else {
+            return Gold::ZERO;
+        };
+        money_system
+            .accepted_spendable_total(agent, self.public_spot_tender.accepted_media())
+            .saturating_sub(reserved)
     }
 
     fn reserved_project_gold(&self, owner: AgentId) -> Gold {
@@ -6520,6 +6600,162 @@ mod tests {
         bank_society.run(1);
         assert!(bank_society.money_audit.is_empty());
         assert_eq!(bank_society.bank_audit.len(), bank_society.banks.len());
+    }
+
+    #[test]
+    fn set_public_spot_tender_event_updates_policy_without_money_mutation() {
+        let mut society = Society::from_scenario(builtin_market_scenario(
+            ScenarioName::CommodityCreditNeutral,
+        ));
+        let before = society.money_system.clone();
+
+        society.apply_event_kind(EventKind::SetPublicSpotTender(PublicSpotTender::SpecieOnly));
+
+        assert_eq!(society.public_spot_tender, PublicSpotTender::SpecieOnly);
+        assert_eq!(society.money_system, before);
+    }
+
+    #[test]
+    fn m3_spot_bid_cap_uses_accepted_media() {
+        let buyer = redemption_agent(1, Gold::ZERO);
+        let mut society = test_m3_society(buyer, GOLD, Vec::new());
+        society
+            .money_system
+            .as_mut()
+            .unwrap()
+            .credit_fiat(AgentId(1), Gold(1))
+            .unwrap();
+        society
+            .money_system
+            .as_ref()
+            .unwrap()
+            .reconcile_agent_cache(&mut society.agents);
+        society.public_spot_tender = PublicSpotTender::SpecieOnly;
+
+        let mut filled = Vec::new();
+        society.ensure_order(
+            QuotePlan {
+                agent_index: 0,
+                side: OrderSide::Bid,
+                good: FOOD,
+                reservation: Gold(1),
+                limit: Gold(1),
+                existing: None,
+            },
+            &mut filled,
+        );
+
+        assert!(filled.is_empty());
+        assert!(society.live_quotes.is_empty());
+        assert_eq!(society.books[0].live_order_counts().0, 0);
+    }
+
+    #[test]
+    fn tender_policy_change_cancels_fiat_backed_bid_reserve() {
+        let buyer = redemption_agent(1, Gold::ZERO);
+        let mut society = test_m3_society(buyer, GOLD, Vec::new());
+        society
+            .money_system
+            .as_mut()
+            .unwrap()
+            .credit_fiat(AgentId(1), Gold(1))
+            .unwrap();
+        society
+            .money_system
+            .as_ref()
+            .unwrap()
+            .reconcile_agent_cache(&mut society.agents);
+        society.public_spot_tender = PublicSpotTender::FiatAndSpecie;
+
+        let mut filled = Vec::new();
+        society.ensure_order(
+            QuotePlan {
+                agent_index: 0,
+                side: OrderSide::Bid,
+                good: FOOD,
+                reservation: Gold(1),
+                limit: Gold(1),
+                existing: None,
+            },
+            &mut filled,
+        );
+
+        assert!(filled.is_empty());
+        assert_eq!(society.live_quotes.len(), 1);
+        assert_eq!(society.books[0].live_order_counts().0, 1);
+        assert_eq!(society.reservations.reserved_gold(AgentId(1)), Gold(1));
+
+        society.apply_event_kind(EventKind::SetPublicSpotTender(PublicSpotTender::SpecieOnly));
+
+        assert_eq!(society.public_spot_tender, PublicSpotTender::SpecieOnly);
+        assert!(society.live_quotes.is_empty());
+        assert_eq!(society.books[0].live_order_counts().0, 0);
+        assert_eq!(society.reservations.reserved_gold(AgentId(1)), Gold::ZERO);
+    }
+
+    #[test]
+    fn m3_spot_trade_records_payment_composition() {
+        let buyer = redemption_agent(1, Gold(1));
+        let mut seller = redemption_agent(2, Gold::ZERO);
+        seller.stock.add(FOOD, 1);
+        let mut society = Society::from_scenario(MarketScenario {
+            name: "payment-audit-test",
+            scenario: ScenarioName::CommodityCreditNeutral,
+            seed: 1,
+            periods: 1,
+            agents: vec![buyer, seller],
+            recipes: Vec::new(),
+            events: Vec::new(),
+            money: MarketMoneyConfig::Designated(DesignatedMoney { good: GOLD }),
+        });
+        society
+            .money_system
+            .as_mut()
+            .unwrap()
+            .credit_fiat(AgentId(1), Gold(1))
+            .unwrap();
+        society
+            .money_system
+            .as_ref()
+            .unwrap()
+            .reconcile_agent_cache(&mut society.agents);
+        society.public_spot_tender = PublicSpotTender::FiatAndSpecie;
+
+        let seller_index = society.agent_index_for(AgentId(2)).unwrap();
+        let buyer_index = society.agent_index_for(AgentId(1)).unwrap();
+        let mut filled = Vec::new();
+        society.ensure_order(
+            QuotePlan {
+                agent_index: seller_index,
+                side: OrderSide::Ask,
+                good: FOOD,
+                reservation: Gold(1),
+                limit: Gold(1),
+                existing: None,
+            },
+            &mut filled,
+        );
+        society.ensure_order(
+            QuotePlan {
+                agent_index: buyer_index,
+                side: OrderSide::Bid,
+                good: FOOD,
+                reservation: Gold(1),
+                limit: Gold(1),
+                existing: None,
+            },
+            &mut filled,
+        );
+
+        assert_eq!(society.payment_audit.len(), 1);
+        let row = &society.payment_audit[0];
+        assert_eq!(row.from, AgentId(1));
+        assert_eq!(row.to, AgentId(2));
+        assert_eq!(row.amount, Gold(1));
+        assert_eq!(row.public_fiat, Gold(1));
+        assert_eq!(row.demand_claims, Gold::ZERO);
+        assert_eq!(row.public_specie, Gold::ZERO);
+        assert_eq!(row.tender, PublicSpotTender::FiatAndSpecie);
     }
 
     #[test]

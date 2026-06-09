@@ -5,9 +5,11 @@ use crate::factor::LaborTrade;
 use crate::good::{good_name, Gold, GoodId};
 use crate::market::Trade;
 use crate::menger::SaleabilitySnapshot;
+use crate::money::public_spot_tender_name;
 use crate::record::{
-    BankAuditRecord, M2Record, M3Record, M4Record, MarketRecord, MoneyAuditRecord, Record,
-    RedemptionAuditRecord, RedemptionOutcome, V2Phase, V2Record,
+    BankAuditRecord, M2Record, M3Record, M4Record, MarketRecord, MoneyAuditRecord,
+    PaymentAuditRecord, PaymentKind, Record, RedemptionAuditRecord, RedemptionOutcome, V2Phase,
+    V2Record,
 };
 use crate::sweep::{SweepKey, SweepRecord};
 use crate::timemarket::LoanTrade;
@@ -208,6 +210,32 @@ pub fn render_money_tape(records: &[MoneyAuditRecord]) -> String {
         ));
     }
     out
+}
+
+pub fn render_payment_tape(records: &[PaymentAuditRecord]) -> String {
+    let mut out = String::new();
+    out.push_str("tick,kind,from,to,amount,public_fiat,demand_claims,public_specie,tender\n");
+    for record in records {
+        out.push_str(&format!(
+            "{},{},{},{},{},{},{},{},{}\n",
+            record.tick,
+            payment_kind_name(record.kind),
+            record.from.0,
+            record.to.0,
+            record.amount.0,
+            record.public_fiat.0,
+            record.demand_claims.0,
+            record.public_specie.0,
+            public_spot_tender_name(record.tender)
+        ));
+    }
+    out
+}
+
+fn payment_kind_name(kind: PaymentKind) -> &'static str {
+    match kind {
+        PaymentKind::Spot => "spot",
+    }
 }
 
 pub fn render_bank_tape(records: &[BankAuditRecord]) -> String {

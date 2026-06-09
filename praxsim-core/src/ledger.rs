@@ -3,6 +3,7 @@
 use crate::agent::{Agent, AgentId};
 use crate::bank::Bank;
 use crate::good::Gold;
+use crate::money::{AcceptedMedia, PublicSpotTender};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct BankId(pub u32);
@@ -38,6 +39,25 @@ impl AgentMoneyBalance {
         self.public_specie
             .saturating_add(self.public_fiat)
             .saturating_add(self.demand_claims_total())
+    }
+
+    pub fn accepted_spendable_total(&self, media: AcceptedMedia) -> Gold {
+        let fiat = if media.fiat {
+            self.public_fiat
+        } else {
+            Gold::ZERO
+        };
+        let claims = if media.bank_claims {
+            self.demand_claims_total()
+        } else {
+            Gold::ZERO
+        };
+        let specie = if media.specie {
+            self.public_specie
+        } else {
+            Gold::ZERO
+        };
+        fiat.saturating_add(claims).saturating_add(specie)
     }
 }
 
@@ -527,7 +547,37 @@ impl MoneySystem {
         to: AgentId,
         amount: Gold,
     ) -> Result<MoneyComposition, MoneyError> {
-        let composition = self.debit_plan(from, amount)?;
+        self.transfer_spendable_with_media(
+            from,
+            to,
+            amount,
+            PublicSpotTender::ParAll.accepted_media(),
+        )
+    }
+
+    pub fn accepted_spendable_total(&self, agent: AgentId, media: AcceptedMedia) -> Gold {
+        self.balance(agent)
+            .map(|balance| balance.accepted_spendable_total(media))
+            .unwrap_or(Gold::ZERO)
+    }
+
+    pub fn payment_composition_with_media(
+        &self,
+        from: AgentId,
+        amount: Gold,
+        media: AcceptedMedia,
+    ) -> Result<MoneyComposition, MoneyError> {
+        self.debit_plan_with_media(from, amount, media)
+    }
+
+    pub fn transfer_spendable_with_media(
+        &mut self,
+        from: AgentId,
+        to: AgentId,
+        amount: Gold,
+        media: AcceptedMedia,
+    ) -> Result<MoneyComposition, MoneyError> {
+        let composition = self.payment_composition_with_media(from, amount, media)?;
         if from == to {
             return Ok(composition);
         }
@@ -931,37 +981,52 @@ impl MoneySystem {
     }
 
     fn debit_plan(&self, agent: AgentId, amount: Gold) -> Result<MoneyComposition, MoneyError> {
+        self.debit_plan_with_media(agent, amount, PublicSpotTender::ParAll.accepted_media())
+    }
+
+    fn debit_plan_with_media(
+        &self,
+        agent: AgentId,
+        amount: Gold,
+        media: AcceptedMedia,
+    ) -> Result<MoneyComposition, MoneyError> {
         let balance = self
             .balance(agent)
             .ok_or(MoneyError::AgentNotFound(agent))?;
         let mut remaining = amount;
         let mut composition = MoneyComposition::default();
 
-        let fiat = balance.public_fiat.min(remaining);
-        composition.fiat = fiat;
-        remaining = remaining.saturating_sub(fiat);
+        if media.fiat {
+            let fiat = balance.public_fiat.min(remaining);
+            composition.fiat = fiat;
+            remaining = remaining.saturating_sub(fiat);
+        }
 
-        for (bank, held) in &balance.demand_claims {
-            if remaining == Gold::ZERO {
-                break;
-            }
-            let claim = (*held).min(remaining);
-            if claim > Gold::ZERO {
-                composition.claims.push((*bank, claim));
-                remaining = remaining.saturating_sub(claim);
+        if media.bank_claims {
+            for (bank, held) in &balance.demand_claims {
+                if remaining == Gold::ZERO {
+                    break;
+                }
+                let claim = (*held).min(remaining);
+                if claim > Gold::ZERO {
+                    composition.claims.push((*bank, claim));
+                    remaining = remaining.saturating_sub(claim);
+                }
             }
         }
 
-        let specie = balance.public_specie.min(remaining);
-        composition.specie = specie;
-        remaining = remaining.saturating_sub(specie);
+        if media.specie {
+            let specie = balance.public_specie.min(remaining);
+            composition.specie = specie;
+            remaining = remaining.saturating_sub(specie);
+        }
         if remaining == Gold::ZERO {
             Ok(composition)
         } else {
             Err(MoneyError::InsufficientFunds {
                 agent,
                 requested: amount,
-                available: balance.spendable_total(),
+                available: balance.accepted_spendable_total(media),
             })
         }
     }
@@ -1216,7 +1281,7 @@ mod tests {
     use crate::agent::{Agent, AgentId, Role};
     use crate::bank::{Bank, BankPolicy};
     use crate::good::{Gold, Stock};
-    use crate::money::ReserveRatioBps;
+    use crate::money::{PublicSpotTender, ReserveRatioBps};
 
     fn agent(id: u32, gold: Gold) -> Agent {
         Agent {
@@ -1269,6 +1334,124 @@ mod tests {
         assert_eq!(receiver.public_fiat, Gold(2));
         assert_eq!(receiver.demand_claims, vec![(BankId(1), Gold(3))]);
         assert_eq!(receiver.public_specie, Gold(4));
+    }
+
+    #[test]
+    fn specie_only_payment_ignores_fiat_and_claims() {
+        let mut system = MoneySystem::from_agents(&[agent(1, Gold(1)), agent(2, Gold::ZERO)]);
+        system.credit_fiat(AgentId(1), Gold(2)).unwrap();
+        system
+            .issue_demand_claim(BankId(1), AgentId(1), Gold(3), Gold::ZERO)
+            .unwrap();
+
+        let composition = system
+            .transfer_spendable_with_media(
+                AgentId(1),
+                AgentId(2),
+                Gold(1),
+                PublicSpotTender::SpecieOnly.accepted_media(),
+            )
+            .unwrap();
+
+        assert_eq!(composition.fiat, Gold::ZERO);
+        assert!(composition.claims.is_empty());
+        assert_eq!(composition.specie, Gold(1));
+        let sender = system.balance_snapshot(AgentId(1)).unwrap();
+        assert_eq!(sender.public_fiat, Gold(2));
+        assert_eq!(sender.demand_claims, vec![(BankId(1), Gold(3))]);
+        assert_eq!(sender.public_specie, Gold::ZERO);
+    }
+
+    #[test]
+    fn specie_only_payment_rejects_fiat_only_balance_without_mutation() {
+        let mut system = MoneySystem::from_agents(&[agent(1, Gold::ZERO), agent(2, Gold::ZERO)]);
+        system.credit_fiat(AgentId(1), Gold(2)).unwrap();
+        let before = system.clone();
+
+        assert_eq!(
+            system.transfer_spendable_with_media(
+                AgentId(1),
+                AgentId(2),
+                Gold(1),
+                PublicSpotTender::SpecieOnly.accepted_media(),
+            ),
+            Err(MoneyError::InsufficientFunds {
+                agent: AgentId(1),
+                requested: Gold(1),
+                available: Gold::ZERO,
+            })
+        );
+        assert_eq!(system, before);
+    }
+
+    #[test]
+    fn fiat_and_specie_payment_spends_fiat_before_specie() {
+        let mut system = MoneySystem::from_agents(&[agent(1, Gold(2)), agent(2, Gold::ZERO)]);
+        system.credit_fiat(AgentId(1), Gold(2)).unwrap();
+
+        let composition = system
+            .transfer_spendable_with_media(
+                AgentId(1),
+                AgentId(2),
+                Gold(1),
+                PublicSpotTender::FiatAndSpecie.accepted_media(),
+            )
+            .unwrap();
+
+        assert_eq!(composition.fiat, Gold(1));
+        assert!(composition.claims.is_empty());
+        assert_eq!(composition.specie, Gold::ZERO);
+        assert_eq!(
+            system.balance_snapshot(AgentId(1)).unwrap().public_specie,
+            Gold(2)
+        );
+    }
+
+    #[test]
+    fn fiat_and_specie_payment_ignores_bank_claims() {
+        let mut system = MoneySystem::from_agents(&[agent(1, Gold(1)), agent(2, Gold::ZERO)]);
+        system
+            .issue_demand_claim(BankId(1), AgentId(1), Gold(3), Gold::ZERO)
+            .unwrap();
+
+        let composition = system
+            .transfer_spendable_with_media(
+                AgentId(1),
+                AgentId(2),
+                Gold(1),
+                PublicSpotTender::FiatAndSpecie.accepted_media(),
+            )
+            .unwrap();
+
+        assert_eq!(composition.fiat, Gold::ZERO);
+        assert!(composition.claims.is_empty());
+        assert_eq!(composition.specie, Gold(1));
+        assert_eq!(
+            system.balance_snapshot(AgentId(1)).unwrap().demand_claims,
+            vec![(BankId(1), Gold(3))]
+        );
+    }
+
+    #[test]
+    fn par_all_payment_preserves_existing_order() {
+        let mut system = MoneySystem::from_agents(&[agent(1, Gold(5)), agent(2, Gold::ZERO)]);
+        system.credit_fiat(AgentId(1), Gold(2)).unwrap();
+        system
+            .issue_demand_claim(BankId(1), AgentId(1), Gold(3), Gold::ZERO)
+            .unwrap();
+
+        let composition = system
+            .transfer_spendable_with_media(
+                AgentId(1),
+                AgentId(2),
+                Gold(9),
+                PublicSpotTender::ParAll.accepted_media(),
+            )
+            .unwrap();
+
+        assert_eq!(composition.fiat, Gold(2));
+        assert_eq!(composition.claims, vec![(BankId(1), Gold(3))]);
+        assert_eq!(composition.specie, Gold(4));
     }
 
     #[test]

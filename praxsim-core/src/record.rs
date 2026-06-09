@@ -3,8 +3,7 @@
 use crate::agent::{AgentId, Role};
 use crate::good::{Gold, GoodId};
 use crate::ledger::BankId;
-use crate::money::Regime;
-use crate::money::ReserveRatioBps;
+use crate::money::{PublicSpotTender, Regime, ReserveRatioBps};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum V2Phase {
@@ -243,6 +242,24 @@ pub struct MoneyAuditRecord {
     pub public_fiat: Gold,
     pub demand_claims: Gold,
     pub spendable_money: Gold,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaymentKind {
+    Spot,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaymentAuditRecord {
+    pub tick: u64,
+    pub kind: PaymentKind,
+    pub from: AgentId,
+    pub to: AgentId,
+    pub amount: Gold,
+    pub public_fiat: Gold,
+    pub demand_claims: Gold,
+    pub public_specie: Gold,
+    pub tender: PublicSpotTender,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

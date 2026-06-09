@@ -7,7 +7,9 @@ use crate::expect::PriceBelief;
 use crate::good::{Gold, Horizon, Stock, CLOTH, FOOD, GOLD, NET, ORE, SALT, WOOD};
 use crate::issuer::IssuerPolicy;
 use crate::ledger::{BankId, IssuerId};
-use crate::money::{DesignatedMoney, MarketMoneyConfig, MengerianConfig, Regime, ReserveRatioBps};
+use crate::money::{
+    DesignatedMoney, MarketMoneyConfig, MengerianConfig, PublicSpotTender, Regime, ReserveRatioBps,
+};
 use crate::project::{
     build_net_template, builtin_project_templates, builtin_recipes, Project, ProjectId,
     ProjectState, ProjectTemplate, Recipe, RecipeId, Tick,
@@ -35,6 +37,8 @@ pub enum ScenarioName {
     CantillonIsolation,
     EmergedGoldSoundControl,
     EmergedGoldFiatDisplacement,
+    EmergedGoldFiatRefusalControl,
+    EmergedGoldFiatLegalTender,
     EmergedGoldFractionalReserve,
     EmergedGoldFiatCreditExpansion,
     EmergedGoldReserveLeashControl,
@@ -162,6 +166,16 @@ pub const BUILTIN_SCENARIOS: &[ScenarioInfo] = &[
         description: "tick-0 fiat fiscal issue spent before retained emerged-gold specie",
     },
     ScenarioInfo {
+        name: "emerged-gold-fiat-refusal-control",
+        scenario: ScenarioName::EmergedGoldFiatRefusalControl,
+        description: "emerged-gold fiat issue with specie-only spot acceptance",
+    },
+    ScenarioInfo {
+        name: "emerged-gold-fiat-legal-tender",
+        scenario: ScenarioName::EmergedGoldFiatLegalTender,
+        description: "emerged-gold fiat issue with fiat legal-tender spot acceptance",
+    },
+    ScenarioInfo {
         name: "emerged-gold-fractional-reserve",
         scenario: ScenarioName::EmergedGoldFractionalReserve,
         description: "emerged-gold bridge with convertible bank fiduciary credit",
@@ -241,7 +255,7 @@ pub enum RedemptionRoute {
     AllClaimHolders,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EventKind {
     DisableRecipe(RecipeId),
     SetRegime(Regime),
@@ -270,6 +284,7 @@ pub enum EventKind {
         amount: Gold,
         route: CantillonRoute,
     },
+    SetPublicSpotTender(PublicSpotTender),
     SetIssuerPolicy {
         issuer: IssuerId,
         policy: IssuerPolicy,
@@ -307,6 +322,8 @@ impl ScenarioName {
             | ScenarioName::CantillonIsolation
             | ScenarioName::EmergedGoldSoundControl
             | ScenarioName::EmergedGoldFiatDisplacement
+            | ScenarioName::EmergedGoldFiatRefusalControl
+            | ScenarioName::EmergedGoldFiatLegalTender
             | ScenarioName::EmergedGoldFractionalReserve
             | ScenarioName::EmergedGoldFiatCreditExpansion
             | ScenarioName::EmergedGoldReserveLeashControl
@@ -337,6 +354,8 @@ impl ScenarioName {
             | ScenarioName::CommodityCreditNeutral
             | ScenarioName::EmergedGoldSoundControl
             | ScenarioName::EmergedGoldFiatDisplacement
+            | ScenarioName::EmergedGoldFiatRefusalControl
+            | ScenarioName::EmergedGoldFiatLegalTender
             | ScenarioName::EmergedGoldFractionalReserve
             | ScenarioName::EmergedGoldFiatCreditExpansion
             | ScenarioName::EmergedGoldReserveLeashControl
@@ -355,15 +374,18 @@ impl ScenarioName {
                 | ScenarioName::FiatFiscalCantillon
                 | ScenarioName::CantillonIsolation
                 | ScenarioName::EmergedGoldFiatDisplacement
+                | ScenarioName::EmergedGoldFiatRefusalControl
+                | ScenarioName::EmergedGoldFiatLegalTender
                 | ScenarioName::EmergedGoldFiatCreditExpansion
         )
     }
 
     pub(crate) fn project_lines(self) -> ScenarioProjectLines {
         match self {
-            ScenarioName::EmergedGoldSoundControl | ScenarioName::EmergedGoldFiatDisplacement => {
-                ScenarioProjectLines::None
-            }
+            ScenarioName::EmergedGoldSoundControl
+            | ScenarioName::EmergedGoldFiatDisplacement
+            | ScenarioName::EmergedGoldFiatRefusalControl
+            | ScenarioName::EmergedGoldFiatLegalTender => ScenarioProjectLines::None,
             ScenarioName::BorrowToBuild
             | ScenarioName::FractionalReserve
             | ScenarioName::SuspensionOfConvertibility
@@ -412,6 +434,8 @@ pub fn builtin_scenario(name: ScenarioName) -> Scenario {
         | ScenarioName::CantillonIsolation
         | ScenarioName::EmergedGoldSoundControl
         | ScenarioName::EmergedGoldFiatDisplacement
+        | ScenarioName::EmergedGoldFiatRefusalControl
+        | ScenarioName::EmergedGoldFiatLegalTender
         | ScenarioName::EmergedGoldFractionalReserve
         | ScenarioName::EmergedGoldFiatCreditExpansion
         | ScenarioName::EmergedGoldReserveLeashControl
@@ -441,6 +465,8 @@ pub fn builtin_market_scenario(name: ScenarioName) -> MarketScenario {
         ScenarioName::CantillonIsolation => cantillon_isolation(),
         ScenarioName::EmergedGoldSoundControl => emerged_gold_sound_control(),
         ScenarioName::EmergedGoldFiatDisplacement => emerged_gold_fiat_displacement(),
+        ScenarioName::EmergedGoldFiatRefusalControl => emerged_gold_fiat_refusal_control(),
+        ScenarioName::EmergedGoldFiatLegalTender => emerged_gold_fiat_legal_tender(),
         ScenarioName::EmergedGoldFractionalReserve => emerged_gold_fractional_reserve(),
         ScenarioName::EmergedGoldFiatCreditExpansion => emerged_gold_fiat_credit_expansion(),
         ScenarioName::EmergedGoldReserveLeashControl => emerged_gold_reserve_leash_control(),
@@ -1222,6 +1248,34 @@ fn emerged_gold_fiat_displacement() -> MarketScenario {
         },
     ];
     scenario
+}
+
+fn emerged_gold_fiat_with_tender(
+    scenario_name: ScenarioName,
+    tender: PublicSpotTender,
+) -> MarketScenario {
+    let mut scenario = emerged_gold_fiat_displacement();
+    scenario.name = scenario_info(scenario_name).name;
+    scenario.scenario = scenario_name;
+    scenario.events.push(Event {
+        tick: Tick(0),
+        kind: EventKind::SetPublicSpotTender(tender),
+    });
+    scenario
+}
+
+fn emerged_gold_fiat_refusal_control() -> MarketScenario {
+    emerged_gold_fiat_with_tender(
+        ScenarioName::EmergedGoldFiatRefusalControl,
+        PublicSpotTender::SpecieOnly,
+    )
+}
+
+fn emerged_gold_fiat_legal_tender() -> MarketScenario {
+    emerged_gold_fiat_with_tender(
+        ScenarioName::EmergedGoldFiatLegalTender,
+        PublicSpotTender::FiatAndSpecie,
+    )
 }
 
 fn emerged_gold_fractional_reserve() -> MarketScenario {

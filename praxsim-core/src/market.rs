@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::agent::{Agent, AgentId};
 use crate::good::{Gold, GoodId, Stock};
-use crate::ledger::MoneySystem;
+use crate::ledger::{MoneyComposition, MoneySystem};
+use crate::money::AcceptedMedia;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OrderSide {
@@ -32,6 +33,12 @@ pub struct Trade {
     pub seller: AgentId,
     pub price: Gold,
     pub qty: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecutedTrade {
+    pub trade: Trade,
+    pub payment: Option<MoneyComposition>,
 }
 
 pub struct OrderBook {
@@ -195,6 +202,9 @@ impl OrderBook {
         reservations: &mut Reservations,
     ) -> Vec<Trade> {
         self.add_order_inner(order, tick, agents, reservations, None)
+            .into_iter()
+            .map(|execution| execution.trade)
+            .collect()
     }
 
     pub fn add_order_m3(
@@ -204,8 +214,15 @@ impl OrderBook {
         agents: &mut [Agent],
         reservations: &mut Reservations,
         money_system: &mut MoneySystem,
-    ) -> Vec<Trade> {
-        self.add_order_inner(order, tick, agents, reservations, Some(money_system))
+        accepted_media: AcceptedMedia,
+    ) -> Vec<ExecutedTrade> {
+        self.add_order_inner(
+            order,
+            tick,
+            agents,
+            reservations,
+            Some((money_system, accepted_media)),
+        )
     }
 
     fn add_order_inner(
@@ -214,19 +231,23 @@ impl OrderBook {
         tick: u64,
         agents: &mut [Agent],
         reservations: &mut Reservations,
-        money_system: Option<&mut MoneySystem>,
-    ) -> Vec<Trade> {
+        money_system: Option<(&mut MoneySystem, AcceptedMedia)>,
+    ) -> Vec<ExecutedTrade> {
         if order.good != self.good || order.qty == 0 || order.expires_tick <= tick {
             reservations.release_order(&order);
             return Vec::new();
         }
+        let money_settlement = money_system.map(|(system, accepted_media)| MoneySettlement {
+            system,
+            accepted_media,
+        });
         let mut execution = MarketExecution {
             agents,
             reservations,
-            money_system,
+            money_settlement,
         };
 
-        let trades = match order.side {
+        let executions = match order.side {
             OrderSide::Bid => self.match_bid(&mut order, tick, &mut execution),
             OrderSide::Ask => self.match_ask(&mut order, tick, &mut execution),
         };
@@ -234,8 +255,9 @@ impl OrderBook {
         if order.qty > 0 {
             self.insert(order);
         }
-        self.tape.extend(trades.iter().cloned());
-        trades
+        self.tape
+            .extend(executions.iter().map(|execution| execution.trade.clone()));
+        executions
     }
 
     pub fn purge_expired(&mut self, tick: u64, reservations: &mut Reservations) -> u32 {
@@ -321,7 +343,7 @@ impl OrderBook {
         order: &mut Order,
         tick: u64,
         execution: &mut MarketExecution<'_>,
-    ) -> Vec<Trade> {
+    ) -> Vec<ExecutedTrade> {
         let mut trades = Vec::new();
         let mut skipped_resting = BTreeSet::new();
         while order.qty > 0 {
@@ -354,14 +376,14 @@ impl OrderBook {
                 price,
                 qty,
             };
-            if apply_trade(&trade, execution, order, &resting) {
+            if let Some(payment) = apply_trade(&trade, execution, order, &resting) {
                 order.qty -= qty;
                 let mut remainder = resting;
                 remainder.qty -= qty;
                 if remainder.qty > 0 {
                     self.insert(remainder);
                 }
-                trades.push(trade);
+                trades.push(ExecutedTrade { trade, payment });
             } else {
                 skipped_resting.insert(resting.seq);
                 self.insert(resting);
@@ -375,7 +397,7 @@ impl OrderBook {
         order: &mut Order,
         tick: u64,
         execution: &mut MarketExecution<'_>,
-    ) -> Vec<Trade> {
+    ) -> Vec<ExecutedTrade> {
         let mut trades = Vec::new();
         let mut skipped_resting = BTreeSet::new();
         while order.qty > 0 {
@@ -408,14 +430,14 @@ impl OrderBook {
                 price,
                 qty,
             };
-            if apply_trade(&trade, execution, &resting, order) {
+            if let Some(payment) = apply_trade(&trade, execution, &resting, order) {
                 order.qty -= qty;
                 let mut remainder = resting;
                 remainder.qty -= qty;
                 if remainder.qty > 0 {
                     self.insert(remainder);
                 }
-                trades.push(trade);
+                trades.push(ExecutedTrade { trade, payment });
             } else {
                 skipped_resting.insert(resting.seq);
                 self.insert(resting);
@@ -440,7 +462,12 @@ impl OrderBook {
 struct MarketExecution<'a> {
     agents: &'a mut [Agent],
     reservations: &'a mut Reservations,
-    money_system: Option<&'a mut MoneySystem>,
+    money_settlement: Option<MoneySettlement<'a>>,
+}
+
+struct MoneySettlement<'a> {
+    system: &'a mut MoneySystem,
+    accepted_media: AcceptedMedia,
 }
 
 fn apply_trade(
@@ -448,29 +475,21 @@ fn apply_trade(
     execution: &mut MarketExecution<'_>,
     bid_order: &Order,
     ask_order: &Order,
-) -> bool {
+) -> Option<Option<MoneyComposition>> {
     if trade.buyer == trade.seller {
-        return false;
+        return None;
     }
-    let Some(payment) = trade.price.mul_qty(trade.qty) else {
-        return false;
-    };
-    let Some(buyer_pos) = execution
+    let payment = trade.price.mul_qty(trade.qty)?;
+    let buyer_pos = execution
         .agents
         .iter()
-        .position(|agent| agent.id == trade.buyer)
-    else {
-        return false;
-    };
-    let Some(seller_pos) = execution
+        .position(|agent| agent.id == trade.buyer)?;
+    let seller_pos = execution
         .agents
         .iter()
-        .position(|agent| agent.id == trade.seller)
-    else {
-        return false;
-    };
+        .position(|agent| agent.id == trade.seller)?;
     if buyer_pos == seller_pos {
-        return false;
+        return None;
     }
 
     if execution.agents[buyer_pos].gold < payment
@@ -478,44 +497,55 @@ fn apply_trade(
             .stock
             .can_remove(trade.good, trade.qty)
     {
-        return false;
+        return None;
     }
-    if execution.agents[buyer_pos]
+    execution.agents[buyer_pos]
         .stock
         .get(trade.good)
         .checked_add(trade.qty)
-        .is_none()
-    {
-        return false;
-    }
+        .map(|_| ())?;
 
-    if let Some(money_system) = execution.money_system.as_deref_mut() {
-        if money_system
-            .transfer_spendable(trade.buyer, trade.seller, payment)
-            .is_err()
+    let payment_composition = if let Some(settlement) = execution.money_settlement.as_mut() {
+        if settlement
+            .system
+            .accepted_spendable_total(trade.buyer, settlement.accepted_media)
+            < payment
         {
-            return false;
+            return None;
         }
-        money_system.reconcile_agent_cache_at(execution.agents, buyer_pos);
-        money_system.reconcile_agent_cache_at(execution.agents, seller_pos);
+        let composition = settlement
+            .system
+            .transfer_spendable_with_media(
+                trade.buyer,
+                trade.seller,
+                payment,
+                settlement.accepted_media,
+            )
+            .ok()?;
+        settlement
+            .system
+            .reconcile_agent_cache_at(execution.agents, buyer_pos);
+        settlement
+            .system
+            .reconcile_agent_cache_at(execution.agents, seller_pos);
+        Some(composition)
     } else {
         let new_buyer_gold = execution.agents[buyer_pos]
             .gold
             .checked_sub(payment)
             .expect("payment was checked");
-        let Some(new_seller_gold) = execution.agents[seller_pos].gold.checked_add(payment) else {
-            return false;
-        };
+        let new_seller_gold = execution.agents[seller_pos].gold.checked_add(payment)?;
         execution.agents[buyer_pos].gold = new_buyer_gold;
         execution.agents[seller_pos].gold = new_seller_gold;
-    }
+        None
+    };
 
     execution.reservations.release_filled(bid_order, trade.qty);
     execution.reservations.release_filled(ask_order, trade.qty);
     let (buyer, seller) = two_agents_mut(execution.agents, buyer_pos, seller_pos);
     seller.stock.remove(trade.good, trade.qty);
     buyer.stock.add(trade.good, trade.qty);
-    true
+    Some(payment_composition)
 }
 
 fn two_agents_mut(agents: &mut [Agent], a: usize, b: usize) -> (&mut Agent, &mut Agent) {

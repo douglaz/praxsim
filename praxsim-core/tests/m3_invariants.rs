@@ -24,6 +24,8 @@ fn money_ledgers_reconcile_every_tick() {
         ScenarioName::CantillonIsolation,
         ScenarioName::EmergedGoldSoundControl,
         ScenarioName::EmergedGoldFiatDisplacement,
+        ScenarioName::EmergedGoldFiatRefusalControl,
+        ScenarioName::EmergedGoldFiatLegalTender,
         ScenarioName::EmergedGoldFractionalReserve,
         ScenarioName::EmergedGoldFiatCreditExpansion,
         ScenarioName::EmergedGoldReserveLeashControl,

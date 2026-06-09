@@ -121,6 +121,51 @@ pub enum Regime {
     Fiat,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PublicSpotTender {
+    #[default]
+    ParAll,
+    SpecieOnly,
+    FiatAndSpecie,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AcceptedMedia {
+    pub fiat: bool,
+    pub bank_claims: bool,
+    pub specie: bool,
+}
+
+impl PublicSpotTender {
+    pub fn accepted_media(self) -> AcceptedMedia {
+        match self {
+            Self::ParAll => AcceptedMedia {
+                fiat: true,
+                bank_claims: true,
+                specie: true,
+            },
+            Self::SpecieOnly => AcceptedMedia {
+                fiat: false,
+                bank_claims: false,
+                specie: true,
+            },
+            Self::FiatAndSpecie => AcceptedMedia {
+                fiat: true,
+                bank_claims: false,
+                specie: true,
+            },
+        }
+    }
+}
+
+pub fn public_spot_tender_name(tender: PublicSpotTender) -> &'static str {
+    match tender {
+        PublicSpotTender::ParAll => "par-all",
+        PublicSpotTender::SpecieOnly => "specie-only",
+        PublicSpotTender::FiatAndSpecie => "fiat-and-specie",
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReserveRatioBps(pub u16);
 

@@ -52,6 +52,9 @@ directory's `plan.md`; this repository is the executable kernel.
 - M10 adds demand-claim redemption and deterministic bank-run queues: claim
   holders request specie, convertible banks honor requests until reserves are
   exhausted, and suspended redemption refuses conversion without fiat.
+- M11 adds explicit public spot tender acceptance: a specie-only refusal control
+  and a fiat-and-specie legal-tender scenario share the same emerged-gold fiat
+  print, then the payment tape shows which medium settled spot trades.
 
 ## V2 scenario
 
@@ -100,6 +103,8 @@ counts, capital consumption, Cantillon deltas, and the shadow rate gap.
 | `cantillon-isolation` | Narrow first-receiver fiat injection and realized wealth redistribution. | `cargo run -p praxsim -- run cantillon-isolation -f table` |
 | `emerged-gold-sound-control` | M3 sound-gold ledger bridge from the M6 emerged-gold endowment. | `cargo run -p praxsim -- run emerged-gold-sound-control -f table` |
 | `emerged-gold-fiat-displacement` | Tick-0 fiscal fiat routed to first receivers and spent before emerged-gold specie. | `cargo run -p praxsim -- run emerged-gold-fiat-displacement -f table` |
+| `emerged-gold-fiat-refusal-control` | Emerged-gold fiat issue with specie-only spot acceptance. | `cargo run -p praxsim -- run emerged-gold-fiat-refusal-control --payment-tape` |
+| `emerged-gold-fiat-legal-tender` | Emerged-gold fiat issue with fiat legal-tender spot acceptance. | `cargo run -p praxsim -- run emerged-gold-fiat-legal-tender --payment-tape` |
 | `emerged-gold-fractional-reserve` | Emerged-gold bridge with convertible bank fiduciary credit. | `cargo run -p praxsim -- run emerged-gold-fractional-reserve -f table` |
 | `emerged-gold-fiat-credit-expansion` | Emerged-gold bridge with fiat credit boom, stop, bust, and capital consumption. | `cargo run -p praxsim -- run emerged-gold-fiat-credit-expansion -f table` |
 | `emerged-gold-reserve-leash-control` | Emerged-gold bridge with a reserve-ratio-constrained convertible bank. | `cargo run -p praxsim -- run emerged-gold-reserve-leash-control -f table` |
@@ -129,6 +134,27 @@ cargo run -p praxsim -- run emerged-gold-fiat-displacement -f table
 cargo run -p praxsim -- run emerged-gold-fiat-displacement --money-tape
 cargo run -p praxsim -- run emerged-gold-fiat-displacement --spot-tape
 cargo run -p praxsim -- metrics emerged-gold-fiat-displacement -f table
+```
+
+### Emerged-gold tender acceptance
+
+The tender-acceptance pair starts from the same emerged-gold bridge and the same
+tick-0 fiscal fiat issue as `emerged-gold-fiat-displacement`: 8 fiat units go to
+agents 7 and 8 while the bridge keeps 16 public-specie units. The refusal
+control then sets public spot exchange to `specie-only`, so fiat remains in
+balances and TMS but does not settle spot trades. The legal-tender scenario sets
+public spot exchange to `fiat-and-specie`, so fiat is accepted at par for spot
+settlement and is spent before specie.
+
+This proves a forced spot-acceptance rule in the spot-good market only. It does
+not model debt-discharge legal tender, bank-claim legal tender, tax
+receivability, endogenous seller psychology, bank closure, capital controls, or
+price controls.
+
+```bash
+cargo run -p praxsim -- run emerged-gold-fiat-refusal-control --payment-tape
+cargo run -p praxsim -- run emerged-gold-fiat-legal-tender --payment-tape
+cargo run -p praxsim -- run emerged-gold-fiat-legal-tender --money-tape
 ```
 
 ### Emerged-gold credit ladder
