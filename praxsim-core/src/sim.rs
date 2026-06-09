@@ -161,6 +161,8 @@ impl World {
             | EventKind::RedeemDemandClaims { .. }
             | EventKind::SetRegime(_)
             | EventKind::SetPublicSpotTender(_)
+            | EventKind::SetPublicDebtTender(_)
+            | EventKind::SeedCommodityDebt { .. }
             | EventKind::FiatPrint { .. }
             | EventKind::SetIssuerPolicy { .. }
             | EventKind::StopIssuerCredit { .. } => {}

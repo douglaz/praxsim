@@ -55,6 +55,10 @@ directory's `plan.md`; this repository is the executable kernel.
 - M11 adds explicit public spot tender acceptance: a specie-only refusal control
   and a fiat-and-specie legal-tender scenario share the same emerged-gold fiat
   print, then the payment tape shows which medium settled spot trades.
+- M12 adds explicit public commodity-debt discharge tender: a specie-only
+  refusal control and a fiat-and-specie legal-tender scenario share the same
+  emerged-gold fiat print and seeded commodity debt, then the debt-payment tape
+  shows which medium discharged the debt.
 
 ## V2 scenario
 
@@ -105,6 +109,8 @@ counts, capital consumption, Cantillon deltas, and the shadow rate gap.
 | `emerged-gold-fiat-displacement` | Tick-0 fiscal fiat routed to first receivers and spent before emerged-gold specie. | `cargo run -p praxsim -- run emerged-gold-fiat-displacement -f table` |
 | `emerged-gold-fiat-refusal-control` | Emerged-gold fiat issue with specie-only spot acceptance. | `cargo run -p praxsim -- run emerged-gold-fiat-refusal-control --payment-tape` |
 | `emerged-gold-fiat-legal-tender` | Emerged-gold fiat issue with fiat legal-tender spot acceptance. | `cargo run -p praxsim -- run emerged-gold-fiat-legal-tender --payment-tape` |
+| `emerged-gold-fiat-debt-refusal-control` | Emerged-gold fiat debt with specie-only discharge. | `cargo run -p praxsim -- run emerged-gold-fiat-debt-refusal-control --debt-payment-tape` |
+| `emerged-gold-fiat-debt-legal-tender` | Emerged-gold fiat debt with fiat-and-specie legal-tender discharge. | `cargo run -p praxsim -- run emerged-gold-fiat-debt-legal-tender --debt-payment-tape` |
 | `emerged-gold-fractional-reserve` | Emerged-gold bridge with convertible bank fiduciary credit. | `cargo run -p praxsim -- run emerged-gold-fractional-reserve -f table` |
 | `emerged-gold-fiat-credit-expansion` | Emerged-gold bridge with fiat credit boom, stop, bust, and capital consumption. | `cargo run -p praxsim -- run emerged-gold-fiat-credit-expansion -f table` |
 | `emerged-gold-reserve-leash-control` | Emerged-gold bridge with a reserve-ratio-constrained convertible bank. | `cargo run -p praxsim -- run emerged-gold-reserve-leash-control -f table` |
@@ -155,6 +161,32 @@ price controls.
 cargo run -p praxsim -- run emerged-gold-fiat-refusal-control --payment-tape
 cargo run -p praxsim -- run emerged-gold-fiat-legal-tender --payment-tape
 cargo run -p praxsim -- run emerged-gold-fiat-legal-tender --money-tape
+```
+
+### Emerged-gold debt-discharge tender
+
+The debt-discharge pair starts from the same emerged-gold bridge and tick-0
+fiscal fiat issue as the M11 spot-tender pair. Both then keep public spot
+exchange at `specie-only` and seed one existing commodity debt: agent 7 owes
+agent 1 four gold units, due at tick 0. The debt seed is only a scenario
+fixture; it creates a debt contract and does not transfer money, reserve future
+money, or create a loan trade.
+
+`emerged-gold-fiat-debt-refusal-control` sets public commodity-debt discharge to
+`specie-only`, so the seeded debt is paid with four public-specie units.
+`emerged-gold-fiat-debt-legal-tender` sets public commodity-debt discharge to
+`fiat-and-specie`, so the same debtor pays the same debt with four fiat units
+before specie. Aggregate public fiat remains eight units in both cases; only the
+composition of the debt payment changes.
+
+M12 is limited to legal tender for public agent-to-agent commodity debt
+discharge. It is not bank-claim tender, bank or issuer repayment, labor wages,
+tax receivability, spot acceptance, or a combined crisis scenario.
+
+```bash
+cargo run -p praxsim -- run emerged-gold-fiat-debt-refusal-control --debt-payment-tape
+cargo run -p praxsim -- run emerged-gold-fiat-debt-legal-tender --debt-payment-tape
+cargo run -p praxsim -- run emerged-gold-fiat-debt-legal-tender --spot-tape
 ```
 
 ### Emerged-gold credit ladder

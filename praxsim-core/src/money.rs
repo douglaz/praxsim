@@ -136,24 +136,50 @@ pub struct AcceptedMedia {
     pub specie: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PublicDebtTender {
+    #[default]
+    ParAll,
+    SpecieOnly,
+    FiatAndSpecie,
+}
+
+fn tender_media(par_all: bool, specie_only: bool) -> AcceptedMedia {
+    match (par_all, specie_only) {
+        (true, _) => AcceptedMedia {
+            fiat: true,
+            bank_claims: true,
+            specie: true,
+        },
+        (false, true) => AcceptedMedia {
+            fiat: false,
+            bank_claims: false,
+            specie: true,
+        },
+        (false, false) => AcceptedMedia {
+            fiat: true,
+            bank_claims: false,
+            specie: true,
+        },
+    }
+}
+
 impl PublicSpotTender {
     pub fn accepted_media(self) -> AcceptedMedia {
         match self {
-            Self::ParAll => AcceptedMedia {
-                fiat: true,
-                bank_claims: true,
-                specie: true,
-            },
-            Self::SpecieOnly => AcceptedMedia {
-                fiat: false,
-                bank_claims: false,
-                specie: true,
-            },
-            Self::FiatAndSpecie => AcceptedMedia {
-                fiat: true,
-                bank_claims: false,
-                specie: true,
-            },
+            Self::ParAll => tender_media(true, false),
+            Self::SpecieOnly => tender_media(false, true),
+            Self::FiatAndSpecie => tender_media(false, false),
+        }
+    }
+}
+
+impl PublicDebtTender {
+    pub fn accepted_media(self) -> AcceptedMedia {
+        match self {
+            Self::ParAll => tender_media(true, false),
+            Self::SpecieOnly => tender_media(false, true),
+            Self::FiatAndSpecie => tender_media(false, false),
         }
     }
 }
@@ -163,6 +189,33 @@ pub fn public_spot_tender_name(tender: PublicSpotTender) -> &'static str {
         PublicSpotTender::ParAll => "par-all",
         PublicSpotTender::SpecieOnly => "specie-only",
         PublicSpotTender::FiatAndSpecie => "fiat-and-specie",
+    }
+}
+
+pub fn public_debt_tender_name(tender: PublicDebtTender) -> &'static str {
+    match tender {
+        PublicDebtTender::ParAll => "par-all",
+        PublicDebtTender::SpecieOnly => "specie-only",
+        PublicDebtTender::FiatAndSpecie => "fiat-and-specie",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PublicDebtTender, PublicSpotTender};
+
+    #[test]
+    fn debt_and_spot_tender_media_names_match_by_policy() {
+        for (spot, debt) in [
+            (PublicSpotTender::ParAll, PublicDebtTender::ParAll),
+            (PublicSpotTender::SpecieOnly, PublicDebtTender::SpecieOnly),
+            (
+                PublicSpotTender::FiatAndSpecie,
+                PublicDebtTender::FiatAndSpecie,
+            ),
+        ] {
+            assert_eq!(spot.accepted_media(), debt.accepted_media());
+        }
     }
 }
 

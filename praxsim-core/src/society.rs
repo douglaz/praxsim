@@ -29,12 +29,15 @@ use crate::metrics::{
     cumulative_project_profit, proxy_trades_from_schedules, structure_length_ticks_x100,
     weighted_loan_bps, MetricObservationAccumulator, MetricObservationInput,
 };
-use crate::money::{MarketMoneyConfig, MarketMoneyState, MoneyRegime, PublicSpotTender, Regime};
+use crate::money::{
+    MarketMoneyConfig, MarketMoneyState, MoneyRegime, PublicDebtTender, PublicSpotTender, Regime,
+};
 use crate::project::{Recipe, RecipeId, Tick};
 use crate::purpose::{CreditLender, CreditSource, DebtPurpose, LoanPurpose, ProjectPlanId};
 use crate::record::{
-    BankAuditRecord, M2Record, M3Record, MarketRecord, MetricObservation, MoneyAuditRecord,
-    PaymentAuditRecord, PaymentKind, RedemptionAuditRecord, RedemptionOutcome, V2Phase, V2Record,
+    BankAuditRecord, DebtPaymentAuditRecord, M2Record, M3Record, MarketRecord, MetricObservation,
+    MoneyAuditRecord, PaymentAuditRecord, PaymentKind, RedemptionAuditRecord, RedemptionOutcome,
+    V2Phase, V2Record,
 };
 use crate::rng::Rng;
 use crate::scenario::{
@@ -48,8 +51,8 @@ use crate::sim::{
     execute_direct_recipe_for_agent_for_money, DirectRecipeAction,
 };
 use crate::timemarket::{
-    settle_due_debts, settle_due_debts_m3, DebtContract, DebtId, DebtState, LoanM3Context,
-    LoanOrder, LoanOrderBook, LoanReservations, LoanSide, LoanTrade,
+    settle_due_debts, settle_due_debts_m3, DebtContract, DebtId, DebtSettlementM3Context,
+    DebtState, LoanM3Context, LoanOrder, LoanOrderBook, LoanReservations, LoanSide, LoanTrade,
 };
 
 const ORDER_TTL: u64 = 3;
@@ -182,6 +185,7 @@ pub struct Society {
     pub bank_audit: Vec<BankAuditRecord>,
     pub redemption_audit: Vec<RedemptionAuditRecord>,
     pub payment_audit: Vec<PaymentAuditRecord>,
+    pub debt_payment_audit: Vec<DebtPaymentAuditRecord>,
     pub barter_trades: Vec<BarterTrade>,
     pub saleability_snapshots: Vec<SaleabilitySnapshot>,
     pub v2_records: Vec<V2Record>,
@@ -215,6 +219,7 @@ pub struct Society {
     pub labor_book: LaborBook,
     pub money_system: Option<MoneySystem>,
     pub public_spot_tender: PublicSpotTender,
+    pub public_debt_tender: PublicDebtTender,
     tick_credit_retired: Gold,
     tick_bank_credit_issued: Gold,
     tick_fiat_credit_issued: Gold,
@@ -305,6 +310,7 @@ impl Society {
             bank_audit: Vec::new(),
             redemption_audit: Vec::new(),
             payment_audit: Vec::new(),
+            debt_payment_audit: Vec::new(),
             barter_trades: Vec::new(),
             saleability_snapshots: Vec::new(),
             v2_records: Vec::new(),
@@ -337,6 +343,7 @@ impl Society {
             labor_book: LaborBook::new(),
             money_system,
             public_spot_tender: PublicSpotTender::ParAll,
+            public_debt_tender: PublicDebtTender::ParAll,
             tick_credit_retired: Gold::ZERO,
             tick_bank_credit_issued: Gold::ZERO,
             tick_fiat_credit_issued: Gold::ZERO,
@@ -679,14 +686,16 @@ impl Society {
                 .money_system
                 .as_mut()
                 .expect("M3 society has a money system");
-            settle_due_debts_m3(
-                &mut self.agents,
-                &mut self.debts,
-                self.tick,
+            settle_due_debts_m3(DebtSettlementM3Context {
+                agents: &mut self.agents,
+                debts: &mut self.debts,
+                tick: self.tick,
                 money_system,
-                &mut self.banks,
-                &mut self.issuers,
-            )
+                banks: &mut self.banks,
+                issuers: &mut self.issuers,
+                public_debt_tender: self.public_debt_tender,
+                debt_payment_audit: &mut self.debt_payment_audit,
+            })
         };
         self.tick_credit_retired = settlement.credit_retired;
         self.expire_project_funding_plans();
@@ -943,6 +952,19 @@ impl Society {
                 self.public_spot_tender = policy;
                 self.cancel_changed_live_quotes();
             }
+            EventKind::SetPublicDebtTender(policy) => {
+                self.public_debt_tender = policy;
+            }
+            EventKind::SeedCommodityDebt {
+                lender,
+                borrower,
+                principal,
+                due,
+                due_tick,
+                purpose,
+            } => {
+                self.apply_seed_commodity_debt(lender, borrower, principal, due, due_tick, purpose);
+            }
             EventKind::SetReserveRatio { bank, ratio } => {
                 if let Some(entry) = self.banks.iter_mut().find(|entry| entry.id == bank) {
                     entry.reserve_ratio_bps = ratio;
@@ -988,6 +1010,34 @@ impl Society {
                     .cancel_lender(CreditLender::Issuer(issuer), &mut self.loan_reservations);
             }
         }
+    }
+
+    fn apply_seed_commodity_debt(
+        &mut self,
+        lender: AgentId,
+        borrower: AgentId,
+        principal: Gold,
+        due: Gold,
+        due_tick: Tick,
+        purpose: DebtPurpose,
+    ) {
+        self.debts.push(DebtContract {
+            id: DebtId(self.next_debt_id),
+            lender: CreditLender::Agent(lender),
+            borrower,
+            opened_tick: self.tick,
+            due_tick,
+            principal,
+            due,
+            paid: Gold::ZERO,
+            state: DebtState::Open,
+            purpose,
+            funding: CreditSource::Commodity,
+        });
+        self.next_debt_id = self
+            .next_debt_id
+            .checked_add(1)
+            .expect("seeded debt id overflow");
     }
 
     fn apply_redemption_event(

@@ -8,12 +8,14 @@ use crate::good::{Gold, Horizon, Stock, CLOTH, FOOD, GOLD, NET, ORE, SALT, WOOD}
 use crate::issuer::IssuerPolicy;
 use crate::ledger::{BankId, IssuerId};
 use crate::money::{
-    DesignatedMoney, MarketMoneyConfig, MengerianConfig, PublicSpotTender, Regime, ReserveRatioBps,
+    DesignatedMoney, MarketMoneyConfig, MengerianConfig, PublicDebtTender, PublicSpotTender,
+    Regime, ReserveRatioBps,
 };
 use crate::project::{
     build_net_template, builtin_project_templates, builtin_recipes, Project, ProjectId,
     ProjectState, ProjectTemplate, Recipe, RecipeId, Tick,
 };
+use crate::purpose::DebtPurpose;
 
 const EMERGED_GOLD_FIRST_RECEIVERS: [AgentId; 2] = [AgentId(7), AgentId(8)];
 
@@ -39,6 +41,8 @@ pub enum ScenarioName {
     EmergedGoldFiatDisplacement,
     EmergedGoldFiatRefusalControl,
     EmergedGoldFiatLegalTender,
+    EmergedGoldFiatDebtRefusalControl,
+    EmergedGoldFiatDebtLegalTender,
     EmergedGoldFractionalReserve,
     EmergedGoldFiatCreditExpansion,
     EmergedGoldReserveLeashControl,
@@ -176,6 +180,16 @@ pub const BUILTIN_SCENARIOS: &[ScenarioInfo] = &[
         description: "emerged-gold fiat issue with fiat legal-tender spot acceptance",
     },
     ScenarioInfo {
+        name: "emerged-gold-fiat-debt-refusal-control",
+        scenario: ScenarioName::EmergedGoldFiatDebtRefusalControl,
+        description: "emerged-gold fiat debt with specie-only discharge",
+    },
+    ScenarioInfo {
+        name: "emerged-gold-fiat-debt-legal-tender",
+        scenario: ScenarioName::EmergedGoldFiatDebtLegalTender,
+        description: "emerged-gold fiat debt with fiat-and-specie legal-tender discharge",
+    },
+    ScenarioInfo {
         name: "emerged-gold-fractional-reserve",
         scenario: ScenarioName::EmergedGoldFractionalReserve,
         description: "emerged-gold bridge with convertible bank fiduciary credit",
@@ -285,6 +299,15 @@ pub enum EventKind {
         route: CantillonRoute,
     },
     SetPublicSpotTender(PublicSpotTender),
+    SetPublicDebtTender(PublicDebtTender),
+    SeedCommodityDebt {
+        lender: AgentId,
+        borrower: AgentId,
+        principal: Gold,
+        due: Gold,
+        due_tick: Tick,
+        purpose: DebtPurpose,
+    },
     SetIssuerPolicy {
         issuer: IssuerId,
         policy: IssuerPolicy,
@@ -324,6 +347,8 @@ impl ScenarioName {
             | ScenarioName::EmergedGoldFiatDisplacement
             | ScenarioName::EmergedGoldFiatRefusalControl
             | ScenarioName::EmergedGoldFiatLegalTender
+            | ScenarioName::EmergedGoldFiatDebtRefusalControl
+            | ScenarioName::EmergedGoldFiatDebtLegalTender
             | ScenarioName::EmergedGoldFractionalReserve
             | ScenarioName::EmergedGoldFiatCreditExpansion
             | ScenarioName::EmergedGoldReserveLeashControl
@@ -356,6 +381,8 @@ impl ScenarioName {
             | ScenarioName::EmergedGoldFiatDisplacement
             | ScenarioName::EmergedGoldFiatRefusalControl
             | ScenarioName::EmergedGoldFiatLegalTender
+            | ScenarioName::EmergedGoldFiatDebtRefusalControl
+            | ScenarioName::EmergedGoldFiatDebtLegalTender
             | ScenarioName::EmergedGoldFractionalReserve
             | ScenarioName::EmergedGoldFiatCreditExpansion
             | ScenarioName::EmergedGoldReserveLeashControl
@@ -376,6 +403,8 @@ impl ScenarioName {
                 | ScenarioName::EmergedGoldFiatDisplacement
                 | ScenarioName::EmergedGoldFiatRefusalControl
                 | ScenarioName::EmergedGoldFiatLegalTender
+                | ScenarioName::EmergedGoldFiatDebtRefusalControl
+                | ScenarioName::EmergedGoldFiatDebtLegalTender
                 | ScenarioName::EmergedGoldFiatCreditExpansion
         )
     }
@@ -385,7 +414,9 @@ impl ScenarioName {
             ScenarioName::EmergedGoldSoundControl
             | ScenarioName::EmergedGoldFiatDisplacement
             | ScenarioName::EmergedGoldFiatRefusalControl
-            | ScenarioName::EmergedGoldFiatLegalTender => ScenarioProjectLines::None,
+            | ScenarioName::EmergedGoldFiatLegalTender
+            | ScenarioName::EmergedGoldFiatDebtRefusalControl
+            | ScenarioName::EmergedGoldFiatDebtLegalTender => ScenarioProjectLines::None,
             ScenarioName::BorrowToBuild
             | ScenarioName::FractionalReserve
             | ScenarioName::SuspensionOfConvertibility
@@ -436,6 +467,8 @@ pub fn builtin_scenario(name: ScenarioName) -> Scenario {
         | ScenarioName::EmergedGoldFiatDisplacement
         | ScenarioName::EmergedGoldFiatRefusalControl
         | ScenarioName::EmergedGoldFiatLegalTender
+        | ScenarioName::EmergedGoldFiatDebtRefusalControl
+        | ScenarioName::EmergedGoldFiatDebtLegalTender
         | ScenarioName::EmergedGoldFractionalReserve
         | ScenarioName::EmergedGoldFiatCreditExpansion
         | ScenarioName::EmergedGoldReserveLeashControl
@@ -467,6 +500,8 @@ pub fn builtin_market_scenario(name: ScenarioName) -> MarketScenario {
         ScenarioName::EmergedGoldFiatDisplacement => emerged_gold_fiat_displacement(),
         ScenarioName::EmergedGoldFiatRefusalControl => emerged_gold_fiat_refusal_control(),
         ScenarioName::EmergedGoldFiatLegalTender => emerged_gold_fiat_legal_tender(),
+        ScenarioName::EmergedGoldFiatDebtRefusalControl => emerged_gold_fiat_debt_refusal_control(),
+        ScenarioName::EmergedGoldFiatDebtLegalTender => emerged_gold_fiat_debt_legal_tender(),
         ScenarioName::EmergedGoldFractionalReserve => emerged_gold_fractional_reserve(),
         ScenarioName::EmergedGoldFiatCreditExpansion => emerged_gold_fiat_credit_expansion(),
         ScenarioName::EmergedGoldReserveLeashControl => emerged_gold_reserve_leash_control(),
@@ -1275,6 +1310,51 @@ fn emerged_gold_fiat_legal_tender() -> MarketScenario {
     emerged_gold_fiat_with_tender(
         ScenarioName::EmergedGoldFiatLegalTender,
         PublicSpotTender::FiatAndSpecie,
+    )
+}
+
+fn emerged_gold_fiat_debt_with_tender(
+    scenario_name: ScenarioName,
+    debt_tender: PublicDebtTender,
+) -> MarketScenario {
+    let mut scenario = emerged_gold_fiat_displacement();
+    scenario.name = scenario_info(scenario_name).name;
+    scenario.scenario = scenario_name;
+    scenario.events.extend([
+        Event {
+            tick: Tick(0),
+            kind: EventKind::SetPublicSpotTender(PublicSpotTender::SpecieOnly),
+        },
+        Event {
+            tick: Tick(0),
+            kind: EventKind::SetPublicDebtTender(debt_tender),
+        },
+        Event {
+            tick: Tick(0),
+            kind: EventKind::SeedCommodityDebt {
+                lender: AgentId(1),
+                borrower: AgentId(7),
+                principal: Gold(4),
+                due: Gold(4),
+                due_tick: Tick(0),
+                purpose: DebtPurpose::Consumption,
+            },
+        },
+    ]);
+    scenario
+}
+
+fn emerged_gold_fiat_debt_refusal_control() -> MarketScenario {
+    emerged_gold_fiat_debt_with_tender(
+        ScenarioName::EmergedGoldFiatDebtRefusalControl,
+        PublicDebtTender::SpecieOnly,
+    )
+}
+
+fn emerged_gold_fiat_debt_legal_tender() -> MarketScenario {
+    emerged_gold_fiat_debt_with_tender(
+        ScenarioName::EmergedGoldFiatDebtLegalTender,
+        PublicDebtTender::FiatAndSpecie,
     )
 }
 

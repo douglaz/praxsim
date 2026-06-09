@@ -5,11 +5,11 @@ use crate::factor::LaborTrade;
 use crate::good::{good_name, Gold, GoodId};
 use crate::market::Trade;
 use crate::menger::SaleabilitySnapshot;
-use crate::money::public_spot_tender_name;
+use crate::money::{public_debt_tender_name, public_spot_tender_name};
 use crate::record::{
-    BankAuditRecord, M2Record, M3Record, M4Record, MarketRecord, MoneyAuditRecord,
-    PaymentAuditRecord, PaymentKind, Record, RedemptionAuditRecord, RedemptionOutcome, V2Phase,
-    V2Record,
+    BankAuditRecord, DebtPaymentAuditRecord, DebtPaymentState, M2Record, M3Record, M4Record,
+    MarketRecord, MoneyAuditRecord, PaymentAuditRecord, PaymentKind, Record, RedemptionAuditRecord,
+    RedemptionOutcome, V2Phase, V2Record,
 };
 use crate::sweep::{SweepKey, SweepRecord};
 use crate::timemarket::LoanTrade;
@@ -232,9 +232,39 @@ pub fn render_payment_tape(records: &[PaymentAuditRecord]) -> String {
     out
 }
 
+pub fn render_debt_payment_tape(records: &[DebtPaymentAuditRecord]) -> String {
+    let mut out = String::new();
+    out.push_str("tick,debt,from,to,owed,paid,remaining,public_fiat,demand_claims,public_specie,tender,state\n");
+    for record in records {
+        out.push_str(&format!(
+            "{},{},{},{},{},{},{},{},{},{},{},{}\n",
+            record.tick,
+            record.debt,
+            record.from.0,
+            record.to.0,
+            record.owed.0,
+            record.paid.0,
+            record.remaining.0,
+            record.public_fiat.0,
+            record.demand_claims.0,
+            record.public_specie.0,
+            public_debt_tender_name(record.tender),
+            debt_payment_state_name(record.state)
+        ));
+    }
+    out
+}
+
 fn payment_kind_name(kind: PaymentKind) -> &'static str {
     match kind {
         PaymentKind::Spot => "spot",
+    }
+}
+
+fn debt_payment_state_name(state: DebtPaymentState) -> &'static str {
+    match state {
+        DebtPaymentState::Settled => "settled",
+        DebtPaymentState::Defaulted => "defaulted",
     }
 }
 

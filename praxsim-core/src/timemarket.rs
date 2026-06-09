@@ -8,9 +8,10 @@ use crate::bank::Bank;
 use crate::good::Gold;
 use crate::issuer::Issuer;
 use crate::ledger::{BankId, IssuerId, MoneyComposition, MoneySystem};
-use crate::money::Regime;
+use crate::money::{PublicDebtTender, Regime};
 use crate::project::Tick;
 use crate::purpose::{CreditLender, CreditSource, DebtPurpose, LoanPurpose, M2ProjectId};
+use crate::record::{DebtPaymentAuditRecord, DebtPaymentState};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DebtId(pub u64);
@@ -88,6 +89,17 @@ pub struct DebtSettlementSummary {
     pub paid: Gold,
     pub unpaid: Gold,
     pub credit_retired: Gold,
+}
+
+pub struct DebtSettlementM3Context<'a> {
+    pub agents: &'a mut [Agent],
+    pub debts: &'a mut [DebtContract],
+    pub tick: Tick,
+    pub money_system: &'a mut MoneySystem,
+    pub banks: &'a mut [Bank],
+    pub issuers: &'a mut [Issuer],
+    pub public_debt_tender: PublicDebtTender,
+    pub debt_payment_audit: &'a mut Vec<DebtPaymentAuditRecord>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1281,14 +1293,17 @@ pub fn settle_due_debts(
     summary
 }
 
-pub fn settle_due_debts_m3(
-    agents: &mut [Agent],
-    debts: &mut [DebtContract],
-    tick: Tick,
-    money_system: &mut MoneySystem,
-    banks: &mut [Bank],
-    issuers: &mut [Issuer],
-) -> DebtSettlementSummary {
+pub fn settle_due_debts_m3(context: DebtSettlementM3Context<'_>) -> DebtSettlementSummary {
+    let DebtSettlementM3Context {
+        agents,
+        debts,
+        tick,
+        money_system,
+        banks,
+        issuers,
+        public_debt_tender,
+        debt_payment_audit,
+    } = context;
     let mut summary = DebtSettlementSummary::default();
     for debt in debts.iter_mut() {
         if debt.state != DebtState::Open || debt.due_tick > tick {
@@ -1302,9 +1317,15 @@ pub fn settle_due_debts_m3(
         }
 
         match debt.funding {
-            CreditSource::Commodity => {
-                settle_commodity_debt_m3(debt, owed, money_system, &mut summary)
-            }
+            CreditSource::Commodity => settle_commodity_debt_m3(
+                debt,
+                owed,
+                tick,
+                money_system,
+                public_debt_tender,
+                debt_payment_audit,
+                &mut summary,
+            ),
             CreditSource::BankFiduciary(bank_id) => {
                 settle_bank_debt_m3(debt, owed, money_system, banks, bank_id, &mut summary)
             }
@@ -1325,7 +1346,10 @@ pub fn settle_due_debts_m3(
 fn settle_commodity_debt_m3(
     debt: &mut DebtContract,
     owed: Gold,
+    tick: Tick,
     money_system: &mut MoneySystem,
+    public_debt_tender: PublicDebtTender,
+    debt_payment_audit: &mut Vec<DebtPaymentAuditRecord>,
     summary: &mut DebtSettlementSummary,
 ) {
     let CreditLender::Agent(lender) = debt.lender else {
@@ -1334,16 +1358,45 @@ fn settle_commodity_debt_m3(
         summary.unpaid = summary.unpaid.saturating_add(owed);
         return;
     };
-    let payment = money_system.spendable_total(debt.borrower).min(owed);
-    if payment > Gold::ZERO
-        && money_system
-            .transfer_spendable(debt.borrower, lender, payment)
-            .is_ok()
-    {
-        debt.paid = debt.paid.saturating_add(payment);
-        summary.paid = summary.paid.saturating_add(payment);
+    let accepted = public_debt_tender.accepted_media();
+    let payment = money_system
+        .accepted_spendable_total(debt.borrower, accepted)
+        .min(owed);
+    let mut composition = MoneyComposition::default();
+    if payment > Gold::ZERO {
+        if let Ok(transferred) =
+            money_system.transfer_spendable_with_media(debt.borrower, lender, payment, accepted)
+        {
+            composition = transferred;
+            debt.paid = debt.paid.saturating_add(payment);
+            summary.paid = summary.paid.saturating_add(payment);
+        }
     }
     finish_settlement(debt, summary);
+    debt_payment_audit.push(DebtPaymentAuditRecord {
+        tick: tick.0,
+        debt: debt.id.0,
+        from: debt.borrower,
+        to: lender,
+        owed,
+        paid: composition.total(),
+        remaining: debt.remaining_due(),
+        public_fiat: composition.fiat,
+        demand_claims: composition
+            .claims
+            .iter()
+            .fold(Gold::ZERO, |total, (_, claim)| total.saturating_add(*claim)),
+        public_specie: composition.specie,
+        tender: public_debt_tender,
+        state: debt_payment_state(debt.state),
+    });
+}
+
+fn debt_payment_state(state: DebtState) -> DebtPaymentState {
+    match state {
+        DebtState::Settled => DebtPaymentState::Settled,
+        DebtState::Open | DebtState::Defaulted => DebtPaymentState::Defaulted,
+    }
 }
 
 fn settle_bank_debt_m3(
@@ -1600,19 +1653,40 @@ fn agent_position(index: &[(AgentId, usize)], agent: AgentId) -> Option<usize> {
 mod tests {
     use super::{
         apply_bank_fiduciary_loan, apply_issuer_fiat_credit_loan, settle_due_debts,
-        settle_due_debts_m3, BankCreditApplication, DebtContract, DebtId, DebtState,
-        IssuerCreditApplication, LoanM3Context, LoanOrder, LoanOrderBook, LoanReservations,
-        LoanSide,
+        BankCreditApplication, DebtContract, DebtId, DebtSettlementM3Context,
+        DebtSettlementSummary, DebtState, IssuerCreditApplication, LoanM3Context, LoanOrder,
+        LoanOrderBook, LoanReservations, LoanSide,
     };
     use crate::agent::{Agent, AgentId, Role, Want, WantKind};
     use crate::bank::{Bank, BankPolicy};
     use crate::good::{Gold, Horizon, Stock, GOLD};
     use crate::issuer::{Issuer, IssuerPolicy};
     use crate::ledger::{BankId, IssuerId, MoneySystem};
-    use crate::money::{Regime, ReserveRatioBps};
+    use crate::money::{PublicDebtTender, Regime, ReserveRatioBps};
     use crate::project::Tick;
     use crate::purpose::{CreditLender, CreditSource, DebtPurpose, LoanPurpose};
     use crate::report::render_loan_tape;
+
+    fn settle_due_debts_m3(
+        agents: &mut [Agent],
+        debts: &mut [DebtContract],
+        tick: Tick,
+        money_system: &mut MoneySystem,
+        banks: &mut [Bank],
+        issuers: &mut [Issuer],
+    ) -> DebtSettlementSummary {
+        let mut debt_payment_audit = Vec::new();
+        super::settle_due_debts_m3(DebtSettlementM3Context {
+            agents,
+            debts,
+            tick,
+            money_system,
+            banks,
+            issuers,
+            public_debt_tender: PublicDebtTender::ParAll,
+            debt_payment_audit: &mut debt_payment_audit,
+        })
+    }
 
     fn agent(id: u32, gold: Gold) -> Agent {
         Agent {
