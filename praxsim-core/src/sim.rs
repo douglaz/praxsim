@@ -163,6 +163,8 @@ impl World {
             | EventKind::ResetPublicSpotBook
             | EventKind::SetPublicSpotTender(_)
             | EventKind::SetPublicDebtTender(_)
+            | EventKind::SetBankRepaymentTender(_)
+            | EventKind::SetDebtDueTick { .. }
             | EventKind::SeedCommodityDebt { .. }
             | EventKind::SeedStock { .. }
             | EventKind::FiatPrint { .. }

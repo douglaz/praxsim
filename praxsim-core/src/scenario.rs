@@ -8,14 +8,15 @@ use crate::good::{Gold, GoodId, Horizon, Stock, CLOTH, FOOD, GOLD, NET, ORE, SAL
 use crate::issuer::IssuerPolicy;
 use crate::ledger::{BankId, IssuerId};
 use crate::money::{
-    DesignatedMoney, MarketMoneyConfig, MengerianConfig, PublicDebtTender, PublicSpotTender,
-    Regime, ReserveRatioBps,
+    BankRepaymentTender, DesignatedMoney, MarketMoneyConfig, MengerianConfig, PublicDebtTender,
+    PublicSpotTender, Regime, ReserveRatioBps,
 };
 use crate::project::{
     build_net_template, builtin_project_templates, builtin_recipes, Project, ProjectId,
     ProjectState, ProjectTemplate, Recipe, RecipeId, Tick,
 };
 use crate::purpose::DebtPurpose;
+use crate::timemarket::DebtId;
 
 const EMERGED_GOLD_FIRST_RECEIVERS: [AgentId; 2] = [AgentId(7), AgentId(8)];
 
@@ -47,6 +48,8 @@ pub enum ScenarioName {
     EmergedGoldBankClaimDebtLegalTender,
     EmergedGoldBankClaimSpotRefusalControl,
     EmergedGoldBankClaimSpotLegalTender,
+    EmergedGoldBankLoanRepaymentRefusalControl,
+    EmergedGoldBankLoanRepaymentClaimTender,
     EmergedGoldFractionalReserve,
     EmergedGoldFiatCreditExpansion,
     EmergedGoldReserveLeashControl,
@@ -214,6 +217,16 @@ pub const BUILTIN_SCENARIOS: &[ScenarioInfo] = &[
         description: "emerged-gold suspended bank claim buys a spot good at par",
     },
     ScenarioInfo {
+        name: "emerged-gold-bank-loan-repayment-refusal-control",
+        scenario: ScenarioName::EmergedGoldBankLoanRepaymentRefusalControl,
+        description: "emerged-gold suspended bank loan repayment refuses the unredeemable claim",
+    },
+    ScenarioInfo {
+        name: "emerged-gold-bank-loan-repayment-claim-tender",
+        scenario: ScenarioName::EmergedGoldBankLoanRepaymentClaimTender,
+        description: "emerged-gold suspended bank accepts its own claim in loan repayment",
+    },
+    ScenarioInfo {
         name: "emerged-gold-fractional-reserve",
         scenario: ScenarioName::EmergedGoldFractionalReserve,
         description: "emerged-gold bridge with convertible bank fiduciary credit",
@@ -325,6 +338,11 @@ pub enum EventKind {
     ResetPublicSpotBook,
     SetPublicSpotTender(PublicSpotTender),
     SetPublicDebtTender(PublicDebtTender),
+    SetBankRepaymentTender(BankRepaymentTender),
+    SetDebtDueTick {
+        debt: DebtId,
+        due_tick: Tick,
+    },
     SeedCommodityDebt {
         lender: AgentId,
         borrower: AgentId,
@@ -391,6 +409,8 @@ impl ScenarioName {
             | ScenarioName::EmergedGoldBankClaimDebtLegalTender
             | ScenarioName::EmergedGoldBankClaimSpotRefusalControl
             | ScenarioName::EmergedGoldBankClaimSpotLegalTender
+            | ScenarioName::EmergedGoldBankLoanRepaymentRefusalControl
+            | ScenarioName::EmergedGoldBankLoanRepaymentClaimTender
             | ScenarioName::EmergedGoldFractionalReserve
             | ScenarioName::EmergedGoldFiatCreditExpansion
             | ScenarioName::EmergedGoldReserveLeashControl
@@ -429,6 +449,8 @@ impl ScenarioName {
             | ScenarioName::EmergedGoldBankClaimDebtLegalTender
             | ScenarioName::EmergedGoldBankClaimSpotRefusalControl
             | ScenarioName::EmergedGoldBankClaimSpotLegalTender
+            | ScenarioName::EmergedGoldBankLoanRepaymentRefusalControl
+            | ScenarioName::EmergedGoldBankLoanRepaymentClaimTender
             | ScenarioName::EmergedGoldFractionalReserve
             | ScenarioName::EmergedGoldFiatCreditExpansion
             | ScenarioName::EmergedGoldReserveLeashControl
@@ -474,7 +496,9 @@ impl ScenarioName {
             | ScenarioName::EmergedGoldBankClaimDebtRefusalControl
             | ScenarioName::EmergedGoldBankClaimDebtLegalTender
             | ScenarioName::EmergedGoldBankClaimSpotRefusalControl
-            | ScenarioName::EmergedGoldBankClaimSpotLegalTender => {
+            | ScenarioName::EmergedGoldBankClaimSpotLegalTender
+            | ScenarioName::EmergedGoldBankLoanRepaymentRefusalControl
+            | ScenarioName::EmergedGoldBankLoanRepaymentClaimTender => {
                 ScenarioProjectLines::BorrowToBuild
             }
             ScenarioName::FiatCreditExpansion | ScenarioName::EmergedGoldFiatCreditExpansion => {
@@ -525,6 +549,8 @@ pub fn builtin_scenario(name: ScenarioName) -> Scenario {
         | ScenarioName::EmergedGoldBankClaimDebtLegalTender
         | ScenarioName::EmergedGoldBankClaimSpotRefusalControl
         | ScenarioName::EmergedGoldBankClaimSpotLegalTender
+        | ScenarioName::EmergedGoldBankLoanRepaymentRefusalControl
+        | ScenarioName::EmergedGoldBankLoanRepaymentClaimTender
         | ScenarioName::EmergedGoldFractionalReserve
         | ScenarioName::EmergedGoldFiatCreditExpansion
         | ScenarioName::EmergedGoldReserveLeashControl
@@ -569,6 +595,12 @@ pub fn builtin_market_scenario(name: ScenarioName) -> MarketScenario {
         }
         ScenarioName::EmergedGoldBankClaimSpotLegalTender => {
             emerged_gold_bank_claim_spot_legal_tender()
+        }
+        ScenarioName::EmergedGoldBankLoanRepaymentRefusalControl => {
+            emerged_gold_bank_loan_repayment_refusal_control()
+        }
+        ScenarioName::EmergedGoldBankLoanRepaymentClaimTender => {
+            emerged_gold_bank_loan_repayment_claim_tender()
         }
         ScenarioName::EmergedGoldFractionalReserve => emerged_gold_fractional_reserve(),
         ScenarioName::EmergedGoldFiatCreditExpansion => emerged_gold_fiat_credit_expansion(),
@@ -1679,6 +1711,43 @@ fn emerged_gold_bank_claim_spot_legal_tender() -> MarketScenario {
     emerged_gold_bank_claim_spot_with_tender(
         ScenarioName::EmergedGoldBankClaimSpotLegalTender,
         PublicSpotTender::BankClaimsAndSpecie,
+    )
+}
+
+fn emerged_gold_bank_loan_repayment_with_tender(
+    scenario_name: ScenarioName,
+    bank_repayment_tender: BankRepaymentTender,
+) -> MarketScenario {
+    let mut scenario = emerged_gold_suspended_redemption();
+    scenario.name = scenario_info(scenario_name).name;
+    scenario.scenario = scenario_name;
+    scenario.events.extend([
+        Event {
+            tick: Tick(4),
+            kind: EventKind::SetBankRepaymentTender(bank_repayment_tender),
+        },
+        Event {
+            tick: Tick(4),
+            kind: EventKind::SetDebtDueTick {
+                debt: DebtId(4),
+                due_tick: Tick(4),
+            },
+        },
+    ]);
+    scenario
+}
+
+fn emerged_gold_bank_loan_repayment_refusal_control() -> MarketScenario {
+    emerged_gold_bank_loan_repayment_with_tender(
+        ScenarioName::EmergedGoldBankLoanRepaymentRefusalControl,
+        BankRepaymentTender::SpecieOnly,
+    )
+}
+
+fn emerged_gold_bank_loan_repayment_claim_tender() -> MarketScenario {
+    emerged_gold_bank_loan_repayment_with_tender(
+        ScenarioName::EmergedGoldBankLoanRepaymentClaimTender,
+        BankRepaymentTender::BankClaimsAndSpecie,
     )
 }
 

@@ -3,7 +3,7 @@ use praxsim_core::bank::Bank;
 use praxsim_core::good::{Gold, GoodId, Horizon, Stock, GOLD};
 use praxsim_core::issuer::Issuer;
 use praxsim_core::ledger::{BankId, MoneySystem};
-use praxsim_core::money::{PublicDebtTender, PublicSpotTender};
+use praxsim_core::money::{BankRepaymentTender, PublicDebtTender, PublicSpotTender};
 use praxsim_core::project::Tick;
 use praxsim_core::purpose::{CreditLender, CreditSource, DebtPurpose};
 use praxsim_core::record::{
@@ -58,6 +58,7 @@ fn bank_claims_and_specie_debt_tender_uses_claims_before_specie_and_never_fiat()
     let mut banks: Vec<Bank> = Vec::new();
     let mut issuers: Vec<Issuer> = Vec::new();
     let mut debt_payment_audit = Vec::new();
+    let mut bank_repayment_audit = Vec::new();
 
     let summary = settle_due_debts_m3(DebtSettlementM3Context {
         agents: &mut agents,
@@ -67,7 +68,9 @@ fn bank_claims_and_specie_debt_tender_uses_claims_before_specie_and_never_fiat()
         banks: &mut banks,
         issuers: &mut issuers,
         public_debt_tender: PublicDebtTender::BankClaimsAndSpecie,
+        bank_repayment_tender: BankRepaymentTender::ParAll,
         debt_payment_audit: &mut debt_payment_audit,
+        bank_repayment_audit: &mut bank_repayment_audit,
     });
 
     assert_eq!(summary.settled, 1);

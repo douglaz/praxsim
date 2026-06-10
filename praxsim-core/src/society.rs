@@ -30,14 +30,15 @@ use crate::metrics::{
     weighted_loan_bps, MetricObservationAccumulator, MetricObservationInput,
 };
 use crate::money::{
-    MarketMoneyConfig, MarketMoneyState, MoneyRegime, PublicDebtTender, PublicSpotTender, Regime,
+    BankRepaymentTender, MarketMoneyConfig, MarketMoneyState, MoneyRegime, PublicDebtTender,
+    PublicSpotTender, Regime,
 };
 use crate::project::{Recipe, RecipeId, Tick};
 use crate::purpose::{CreditLender, CreditSource, DebtPurpose, LoanPurpose, ProjectPlanId};
 use crate::record::{
-    BankAuditRecord, DebtPaymentAuditRecord, M2Record, M3Record, MarketRecord, MetricObservation,
-    MoneyAuditRecord, PaymentAuditRecord, PaymentKind, RedemptionAuditRecord, RedemptionOutcome,
-    V2Phase, V2Record,
+    BankAuditRecord, BankRepaymentAuditRecord, DebtPaymentAuditRecord, M2Record, M3Record,
+    MarketRecord, MetricObservation, MoneyAuditRecord, PaymentAuditRecord, PaymentKind,
+    RedemptionAuditRecord, RedemptionOutcome, V2Phase, V2Record,
 };
 use crate::rng::Rng;
 use crate::scenario::{
@@ -83,6 +84,20 @@ struct QuotePlan {
     reservation: Gold,
     limit: Gold,
     existing: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProjectDebtPaymentSnapshot {
+    debt_payment: usize,
+    bank_repayment: usize,
+    paid_before: Vec<(DebtId, Gold)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProjectPlanDebtPaymentEffect {
+    plan: ProjectPlanId,
+    specie_paid: Gold,
+    clear_reserved_gold: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -186,6 +201,7 @@ pub struct Society {
     pub redemption_audit: Vec<RedemptionAuditRecord>,
     pub payment_audit: Vec<PaymentAuditRecord>,
     pub debt_payment_audit: Vec<DebtPaymentAuditRecord>,
+    pub bank_repayment_audit: Vec<BankRepaymentAuditRecord>,
     pub barter_trades: Vec<BarterTrade>,
     pub saleability_snapshots: Vec<SaleabilitySnapshot>,
     pub v2_records: Vec<V2Record>,
@@ -220,6 +236,7 @@ pub struct Society {
     pub money_system: Option<MoneySystem>,
     pub public_spot_tender: PublicSpotTender,
     pub public_debt_tender: PublicDebtTender,
+    pub bank_repayment_tender: BankRepaymentTender,
     tick_credit_retired: Gold,
     tick_bank_credit_issued: Gold,
     tick_fiat_credit_issued: Gold,
@@ -311,6 +328,7 @@ impl Society {
             redemption_audit: Vec::new(),
             payment_audit: Vec::new(),
             debt_payment_audit: Vec::new(),
+            bank_repayment_audit: Vec::new(),
             barter_trades: Vec::new(),
             saleability_snapshots: Vec::new(),
             v2_records: Vec::new(),
@@ -344,6 +362,7 @@ impl Society {
             money_system,
             public_spot_tender: PublicSpotTender::ParAll,
             public_debt_tender: PublicDebtTender::ParAll,
+            bank_repayment_tender: BankRepaymentTender::ParAll,
             tick_credit_retired: Gold::ZERO,
             tick_bank_credit_issued: Gold::ZERO,
             tick_fiat_credit_issued: Gold::ZERO,
@@ -681,6 +700,7 @@ impl Society {
         self.tick_fiat_loan_trades = 0;
         self.loan_reservations.reset_tick_lender_capacity();
         self.apply_events();
+        let project_debt_payment_snapshot = self.project_debt_payment_snapshot();
         let settlement = {
             let money_system = self
                 .money_system
@@ -694,9 +714,14 @@ impl Society {
                 banks: &mut self.banks,
                 issuers: &mut self.issuers,
                 public_debt_tender: self.public_debt_tender,
+                bank_repayment_tender: self.bank_repayment_tender,
                 debt_payment_audit: &mut self.debt_payment_audit,
+                bank_repayment_audit: &mut self.bank_repayment_audit,
             })
         };
+        if let Some(snapshot) = &project_debt_payment_snapshot {
+            self.release_project_funding_reserves_for_debt_payments(snapshot);
+        }
         self.tick_credit_retired = settlement.credit_retired;
         self.expire_project_funding_plans();
         let expired_orders = self.purge_expired_orders();
@@ -792,7 +817,11 @@ impl Society {
         self.tick_labor_used.clear();
         self.tick_self_funded_project_starts.clear();
         self.apply_events();
+        let project_debt_payment_snapshot = self.project_debt_payment_snapshot();
         let _settlement = settle_due_debts(&mut self.agents, &mut self.debts, self.tick);
+        if let Some(snapshot) = &project_debt_payment_snapshot {
+            self.release_project_funding_reserves_for_debt_payments(snapshot);
+        }
         self.expire_project_funding_plans();
         let expired_orders = self.purge_expired_orders();
         let _expired_labor = self
@@ -956,6 +985,14 @@ impl Society {
             }
             EventKind::SetPublicDebtTender(policy) => {
                 self.public_debt_tender = policy;
+            }
+            EventKind::SetBankRepaymentTender(policy) => {
+                self.bank_repayment_tender = policy;
+            }
+            EventKind::SetDebtDueTick { debt, due_tick } => {
+                if let Some(entry) = self.debts.iter_mut().find(|entry| entry.id == debt) {
+                    entry.due_tick = due_tick;
+                }
             }
             EventKind::SeedCommodityDebt {
                 lender,
@@ -2639,6 +2676,9 @@ impl Society {
 
     fn start_funded_project_plan(&mut self, agent_index: usize) -> bool {
         let owner = self.agents[agent_index].id;
+        if self.owner_defaulted_project_funding_debt_this_tick(owner) {
+            return false;
+        }
         if self.owner_has_project(owner) {
             return false;
         }
@@ -2875,6 +2915,11 @@ impl Society {
         schedules: &[(AgentId, AgioSchedule)],
     ) {
         let owner = self.agents[agent_index].id;
+        if self.owner_defaulted_project_funding_debt_this_tick(owner) {
+            self.labor_book
+                .cancel(owner, FactorSide::Hire, &mut self.labor_reservations);
+            return;
+        }
         let Some(schedule) = schedules
             .iter()
             .find(|(agent, _)| *agent == owner)
@@ -4315,12 +4360,223 @@ impl Society {
         })
     }
 
+    fn owner_defaulted_project_funding_debt_this_tick(&self, owner: AgentId) -> bool {
+        self.debts.iter().any(|debt| {
+            debt.borrower == owner
+                && debt.due_tick == self.tick
+                && debt.state == DebtState::Defaulted
+                && matches!(debt.purpose, DebtPurpose::ProjectFunding { .. })
+        })
+    }
+
     fn expire_project_funding_plans(&mut self) {
         for plan in &mut self.project_funding_plans {
             if plan.started_project.is_none() && plan.expires_tick <= self.tick {
                 plan.reserved_gold = Gold::ZERO;
             }
         }
+    }
+
+    fn project_debt_payment_snapshot(&self) -> Option<ProjectDebtPaymentSnapshot> {
+        let mut paid_before = self
+            .debts
+            .iter()
+            .filter(|debt| debt.state == DebtState::Open && debt.due_tick <= self.tick)
+            .map(|debt| (debt.id, debt.paid))
+            .collect::<Vec<_>>();
+        let has_due_project_debt = self.debts.iter().any(|debt| {
+            debt.state == DebtState::Open
+                && debt.due_tick <= self.tick
+                && matches!(debt.purpose, DebtPurpose::ProjectFunding { .. })
+        });
+        let has_reserved_project_gold = self
+            .project_funding_plans
+            .iter()
+            .any(|plan| plan.reserved_gold > Gold::ZERO);
+        if !has_due_project_debt && !(has_reserved_project_gold && !paid_before.is_empty()) {
+            return None;
+        }
+        paid_before.sort_by_key(|(debt, _)| *debt);
+        Some(ProjectDebtPaymentSnapshot {
+            debt_payment: self.debt_payment_audit.len(),
+            bank_repayment: self.bank_repayment_audit.len(),
+            paid_before,
+        })
+    }
+
+    fn release_project_funding_reserves_for_debt_payments(
+        &mut self,
+        snapshot: &ProjectDebtPaymentSnapshot,
+    ) {
+        let mut specie_paid_by_debt = Vec::new();
+        let mut audited_debts = Vec::new();
+        let mut affected_owners = Vec::new();
+        let open_project_debt_plans = self.open_project_funding_debt_plans();
+        let mut plan_effects = Vec::new();
+        for record in self.debt_payment_audit.iter().skip(snapshot.debt_payment) {
+            audited_debts.push(DebtId(record.debt));
+            if record.paid > Gold::ZERO {
+                affected_owners.push(record.from);
+            }
+            if record.public_specie > Gold::ZERO {
+                specie_paid_by_debt.push((DebtId(record.debt), record.public_specie));
+            }
+        }
+        for record in self
+            .bank_repayment_audit
+            .iter()
+            .skip(snapshot.bank_repayment)
+        {
+            audited_debts.push(DebtId(record.debt));
+            if record.paid > Gold::ZERO {
+                affected_owners.push(record.borrower);
+            }
+            if record.public_specie > Gold::ZERO {
+                specie_paid_by_debt.push((DebtId(record.debt), record.public_specie));
+            }
+        }
+        for debt in &self.debts {
+            let Some(before) = snapshot
+                .paid_before
+                .binary_search_by_key(&debt.id, |(entry, _)| *entry)
+                .ok()
+                .map(|index| snapshot.paid_before[index].1)
+            else {
+                continue;
+            };
+            if debt.paid > before {
+                affected_owners.push(debt.borrower);
+            }
+        }
+        audited_debts.sort();
+        audited_debts.dedup();
+        specie_paid_by_debt.sort_by_key(|(debt, _)| *debt);
+        let mut summed_specie_paid_by_debt: Vec<(DebtId, Gold)> = Vec::new();
+        for (debt, paid) in specie_paid_by_debt {
+            if let Some((entry, total)) = summed_specie_paid_by_debt.last_mut() {
+                if *entry == debt {
+                    *total = total.saturating_add(paid);
+                    continue;
+                }
+            }
+            summed_specie_paid_by_debt.push((debt, paid));
+        }
+
+        for debt in &self.debts {
+            let DebtPurpose::ProjectFunding { plan, .. } = debt.purpose else {
+                continue;
+            };
+            let Some(before) = snapshot
+                .paid_before
+                .binary_search_by_key(&debt.id, |(entry, _)| *entry)
+                .ok()
+                .map(|index| snapshot.paid_before[index].1)
+            else {
+                continue;
+            };
+            let paid_delta = debt.paid.saturating_sub(before);
+            let audited_specie_paid = summed_specie_paid_by_debt
+                .binary_search_by_key(&debt.id, |(entry, _)| *entry)
+                .ok()
+                .map(|index| summed_specie_paid_by_debt[index].1)
+                .unwrap_or(Gold::ZERO);
+            let has_audit_record = audited_debts.binary_search(&debt.id).is_ok();
+            let specie_paid = if self.money_system.is_none() && !has_audit_record {
+                paid_delta
+            } else {
+                audited_specie_paid
+            };
+            let obligation_finished = debt.state != DebtState::Open;
+            let clear_reserved_gold =
+                obligation_finished && open_project_debt_plans.binary_search(&plan).is_err();
+            if paid_delta == Gold::ZERO && specie_paid == Gold::ZERO && !clear_reserved_gold {
+                continue;
+            }
+            affected_owners.push(debt.borrower);
+            plan_effects.push(ProjectPlanDebtPaymentEffect {
+                plan,
+                specie_paid,
+                clear_reserved_gold,
+            });
+        }
+        let plan_effects = merged_project_plan_debt_payment_effects(plan_effects);
+        self.apply_project_plan_debt_payment_effects(&plan_effects);
+        affected_owners.sort();
+        affected_owners.dedup();
+        self.clamp_project_funding_reserves_to_owner_balances(&affected_owners);
+    }
+
+    fn open_project_funding_debt_plans(&self) -> Vec<ProjectPlanId> {
+        let mut plans = self
+            .debts
+            .iter()
+            .filter(|debt| debt.state == DebtState::Open)
+            .filter_map(|debt| debt.purpose.project_plan())
+            .collect::<Vec<_>>();
+        plans.sort();
+        plans.dedup();
+        plans
+    }
+
+    fn apply_project_plan_debt_payment_effects(
+        &mut self,
+        effects: &[ProjectPlanDebtPaymentEffect],
+    ) {
+        for plan in &mut self.project_funding_plans {
+            let Ok(effect_index) = effects.binary_search_by_key(&plan.id, |effect| effect.plan)
+            else {
+                continue;
+            };
+            let effect = effects[effect_index];
+            if effect.clear_reserved_gold {
+                plan.reserved_gold = Gold::ZERO;
+            } else {
+                plan.reserved_gold = plan.reserved_gold.saturating_sub(effect.specie_paid);
+            }
+        }
+    }
+
+    fn clamp_project_funding_reserves_to_owner_balances(&mut self, owners: &[AgentId]) {
+        if owners.is_empty() {
+            return;
+        }
+        let mut owner_remaining_gold = owners
+            .iter()
+            .map(|owner| {
+                let gold = self
+                    .agent_index_for(*owner)
+                    .and_then(|index| self.agents.get(index))
+                    .map(|agent| agent.gold)
+                    .unwrap_or(Gold::ZERO);
+                (*owner, gold)
+            })
+            .collect::<Vec<_>>();
+        for plan in &mut self.project_funding_plans {
+            if owners.binary_search(&plan.owner).is_err() {
+                continue;
+            }
+            let index = owner_remaining_gold
+                .binary_search_by_key(&plan.owner, |(agent, _)| *agent)
+                .expect("owner was indexed before reserve clamp");
+            let remaining = &mut owner_remaining_gold[index].1;
+            if plan.reserved_gold > *remaining {
+                plan.reserved_gold = *remaining;
+            }
+            *remaining = remaining.saturating_sub(plan.reserved_gold);
+        }
+    }
+
+    #[cfg(test)]
+    fn clamp_all_project_funding_reserves_to_owner_balances(&mut self) {
+        let mut owners = self
+            .project_funding_plans
+            .iter()
+            .filter(|plan| plan.reserved_gold > Gold::ZERO)
+            .map(|plan| plan.owner)
+            .collect::<Vec<_>>();
+        owners.sort();
+        owners.dedup();
+        self.clamp_project_funding_reserves_to_owner_balances(&owners);
     }
 
     fn attribute_project_sale(&mut self, trade: &Trade) {
@@ -4428,6 +4684,32 @@ impl Society {
     }
 
     fn project_funding_invariants_hold(&self) -> bool {
+        let mut plan_ids = self
+            .project_funding_plans
+            .iter()
+            .map(|plan| plan.id)
+            .collect::<Vec<_>>();
+        plan_ids.sort();
+        let duplicate_plan_ids = plan_ids.windows(2).any(|window| window[0] == window[1]);
+        if duplicate_plan_ids {
+            return false;
+        }
+        let mut plan_project_links = self
+            .project_funding_plans
+            .iter()
+            .filter_map(|plan| {
+                plan.started_project
+                    .map(|project| (plan.id, project, plan.owner, plan.line))
+            })
+            .collect::<Vec<_>>();
+        plan_project_links.sort();
+        let mut project_links = self
+            .m2_projects
+            .iter()
+            .map(|project| (project.id, project.owner, project.line))
+            .collect::<Vec<_>>();
+        project_links.sort();
+
         for plan in &self.project_funding_plans {
             let Some(owner_index) = self.agent_index_for(plan.owner) else {
                 return false;
@@ -4436,14 +4718,27 @@ impl Society {
                 return false;
             }
             if let Some(project_id) = plan.started_project {
-                let linked = self.m2_projects.iter().any(|project| {
-                    project.id == project_id
-                        && project.owner == plan.owner
-                        && project.line == plan.line
-                });
-                if !linked {
+                if project_links
+                    .binary_search(&(project_id, plan.owner, plan.line))
+                    .is_err()
+                {
                     return false;
                 }
+            }
+        }
+        let mut owners = self
+            .project_funding_plans
+            .iter()
+            .map(|plan| plan.owner)
+            .collect::<Vec<_>>();
+        owners.sort();
+        owners.dedup();
+        for owner in owners {
+            let Some(owner_index) = self.agent_index_for(owner) else {
+                return false;
+            };
+            if self.reserved_project_gold(owner) > self.agents[owner_index].gold {
+                return false;
             }
         }
         for debt in &self.debts {
@@ -4452,39 +4747,37 @@ impl Society {
             };
             let plan = *plan;
             let project = *project;
-            if !self
-                .project_funding_plans
-                .iter()
-                .any(|entry| entry.id == plan)
-            {
+            if plan_ids.binary_search(&plan).is_err() {
                 return false;
             }
             if let Some(project_id) = project {
-                let valid_project = self
-                    .project_funding_plans
-                    .iter()
-                    .any(|entry| entry.id == plan && entry.started_project == Some(project_id))
-                    && self.m2_projects.iter().any(|entry| entry.id == project_id);
-                if !valid_project {
+                let valid_plan_project = plan_project_links
+                    .binary_search_by_key(
+                        &(plan, project_id),
+                        |(entry_plan, entry_project, _, _)| (*entry_plan, *entry_project),
+                    )
+                    .is_ok();
+                let valid_project = project_links
+                    .binary_search_by_key(&project_id, |(entry_project, _, _)| *entry_project)
+                    .is_ok();
+                if !valid_plan_project || !valid_project {
                     return false;
                 }
             }
         }
         for trade in &self.loan_trades {
             if let Some(plan) = trade.purpose.project_plan() {
-                if !self
-                    .project_funding_plans
-                    .iter()
-                    .any(|entry| entry.id == plan)
-                {
+                if plan_ids.binary_search(&plan).is_err() {
                     return false;
                 }
                 if let Some(project_id) = trade.project {
-                    let linked = self
-                        .project_funding_plans
-                        .iter()
-                        .any(|entry| entry.id == plan && entry.started_project == Some(project_id));
-                    if !linked {
+                    if plan_project_links
+                        .binary_search_by_key(
+                            &(plan, project_id),
+                            |(entry_plan, entry_project, _, _)| (*entry_plan, *entry_project),
+                        )
+                        .is_err()
+                    {
                         return false;
                     }
                 }
@@ -4492,6 +4785,24 @@ impl Society {
         }
         true
     }
+}
+
+fn merged_project_plan_debt_payment_effects(
+    mut effects: Vec<ProjectPlanDebtPaymentEffect>,
+) -> Vec<ProjectPlanDebtPaymentEffect> {
+    effects.sort_by_key(|effect| effect.plan);
+    let mut merged = Vec::<ProjectPlanDebtPaymentEffect>::new();
+    for effect in effects {
+        if let Some(previous) = merged.last_mut() {
+            if previous.plan == effect.plan {
+                previous.specie_paid = previous.specie_paid.saturating_add(effect.specie_paid);
+                previous.clear_reserved_gold |= effect.clear_reserved_gold;
+                continue;
+            }
+        }
+        merged.push(effect);
+    }
+    merged
 }
 
 /// Run a scenario, attach the credit-disabled shadow series for M3 records, and
@@ -4588,7 +4899,9 @@ pub(crate) fn banks_for_scenario(scenario: crate::scenario::ScenarioName) -> Vec
         | crate::scenario::ScenarioName::EmergedGoldBankClaimDebtRefusalControl
         | crate::scenario::ScenarioName::EmergedGoldBankClaimDebtLegalTender
         | crate::scenario::ScenarioName::EmergedGoldBankClaimSpotRefusalControl
-        | crate::scenario::ScenarioName::EmergedGoldBankClaimSpotLegalTender => {
+        | crate::scenario::ScenarioName::EmergedGoldBankClaimSpotLegalTender
+        | crate::scenario::ScenarioName::EmergedGoldBankLoanRepaymentRefusalControl
+        | crate::scenario::ScenarioName::EmergedGoldBankLoanRepaymentClaimTender => {
             vec![reserve_leashed_bank()]
         }
         _ => Vec::new(),
@@ -6399,6 +6712,390 @@ mod tests {
             society.free_gold_for_project_plan(AgentId(1), ProjectPlanId(1)),
             Gold(3)
         );
+    }
+
+    #[test]
+    fn non_debt_gold_spend_clamps_stale_project_reserve() {
+        let mut agent = test_capitalist(Stock::new(3));
+        agent.gold = Gold(3);
+        let mut society = test_society(agent);
+        society
+            .project_funding_plans
+            .push(funding_plan(1, AgentId(1), ProjectLineId(1), Gold(3)));
+
+        society.agents[0].gold = Gold(1);
+        assert!(!society.project_funding_invariants_hold());
+
+        society.clamp_all_project_funding_reserves_to_owner_balances();
+
+        assert_eq!(society.project_funding_plans[0].reserved_gold, Gold(1));
+        assert!(society.project_funding_invariants_hold());
+    }
+
+    #[test]
+    fn non_debt_gold_spend_clamps_aggregate_project_reserves() {
+        let mut agent = test_capitalist(Stock::new(3));
+        agent.gold = Gold(6);
+        let mut society = test_society(agent);
+        society
+            .project_funding_plans
+            .push(funding_plan(1, AgentId(1), ProjectLineId(1), Gold(3)));
+        society
+            .project_funding_plans
+            .push(funding_plan(2, AgentId(1), ProjectLineId(2), Gold(3)));
+
+        society.agents[0].gold = Gold(4);
+        assert!(!society.project_funding_invariants_hold());
+
+        society.clamp_all_project_funding_reserves_to_owner_balances();
+
+        assert_eq!(society.project_funding_plans[0].reserved_gold, Gold(3));
+        assert_eq!(society.project_funding_plans[1].reserved_gold, Gold(1));
+        assert!(society.project_funding_invariants_hold());
+    }
+
+    #[test]
+    fn non_project_debt_payment_clamps_project_reserve_to_owner_balance() {
+        let mut agent = test_capitalist(Stock::new(3));
+        agent.gold = Gold(3);
+        let mut society = test_society(agent);
+        society
+            .project_funding_plans
+            .push(funding_plan(1, AgentId(1), ProjectLineId(1), Gold(3)));
+        society.debts.push(DebtContract {
+            id: DebtId(21),
+            lender: CreditLender::Agent(AgentId(2)),
+            borrower: AgentId(1),
+            opened_tick: Tick(0),
+            due_tick: Tick(0),
+            principal: Gold(2),
+            due: Gold(2),
+            paid: Gold::ZERO,
+            state: DebtState::Open,
+            purpose: DebtPurpose::Consumption,
+            funding: CreditSource::Commodity,
+        });
+        let snapshot = society
+            .project_debt_payment_snapshot()
+            .expect("reserved project gold plus due debt is tracked");
+
+        society.agents[0].gold = Gold(1);
+        society.debts[0].paid = Gold(2);
+        society.debts[0].state = DebtState::Settled;
+        society.debt_payment_audit.push(DebtPaymentAuditRecord {
+            tick: 0,
+            debt: 21,
+            from: AgentId(1),
+            to: AgentId(2),
+            owed: Gold(2),
+            paid: Gold(2),
+            remaining: Gold::ZERO,
+            public_fiat: Gold::ZERO,
+            demand_claims: Gold::ZERO,
+            public_specie: Gold(2),
+            tender: PublicDebtTender::ParAll,
+            state: crate::record::DebtPaymentState::Settled,
+        });
+
+        society.release_project_funding_reserves_for_debt_payments(&snapshot);
+
+        assert_eq!(society.project_funding_plans[0].reserved_gold, Gold(1));
+    }
+
+    #[test]
+    fn m2_debt_settlement_clamps_project_reserve_to_owner_balance() {
+        let mut borrower = test_capitalist(Stock::new(3));
+        borrower.gold = Gold(3);
+        let mut lender = test_capitalist(Stock::new(3));
+        lender.id = AgentId(2);
+        lender.gold = Gold::ZERO;
+        let mut society = Society::from_scenario(MarketScenario {
+            name: "m2-reserve-clamp",
+            scenario: ScenarioName::RoundaboutCapital,
+            seed: 1,
+            periods: 1,
+            agents: vec![borrower, lender],
+            recipes: Vec::new(),
+            events: Vec::new(),
+            money: MarketMoneyConfig::Designated(DesignatedMoney { good: GOLD }),
+        });
+        society.project_lines = Vec::new();
+        society
+            .project_funding_plans
+            .push(funding_plan(1, AgentId(1), ProjectLineId(1), Gold(3)));
+        society.debts.push(DebtContract {
+            id: DebtId(31),
+            lender: CreditLender::Agent(AgentId(2)),
+            borrower: AgentId(1),
+            opened_tick: Tick(0),
+            due_tick: Tick(0),
+            principal: Gold(2),
+            due: Gold(2),
+            paid: Gold::ZERO,
+            state: DebtState::Open,
+            purpose: DebtPurpose::Consumption,
+            funding: CreditSource::Commodity,
+        });
+
+        society.step();
+
+        let borrower_index = society.agent_index_for(AgentId(1)).unwrap();
+        assert_eq!(society.agents[borrower_index].gold, Gold(1));
+        assert_eq!(society.project_funding_plans[0].reserved_gold, Gold(1));
+        assert!(society.project_funding_invariants_hold());
+    }
+
+    #[test]
+    fn non_project_fiat_credit_payment_clamps_project_reserve_to_owner_balance() {
+        let mut agent = test_capitalist(Stock::new(3));
+        agent.gold = Gold(5);
+        let mut society = test_society(agent);
+        society
+            .project_funding_plans
+            .push(funding_plan(1, AgentId(1), ProjectLineId(1), Gold(5)));
+        society.debts.push(DebtContract {
+            id: DebtId(22),
+            lender: CreditLender::Issuer(crate::ledger::IssuerId(1)),
+            borrower: AgentId(1),
+            opened_tick: Tick(0),
+            due_tick: Tick(0),
+            principal: Gold(3),
+            due: Gold(3),
+            paid: Gold::ZERO,
+            state: DebtState::Open,
+            purpose: DebtPurpose::Consumption,
+            funding: CreditSource::FiatCredit(crate::ledger::IssuerId(1)),
+        });
+        let snapshot = society
+            .project_debt_payment_snapshot()
+            .expect("reserved project gold plus due fiat debt is tracked");
+
+        society.agents[0].gold = Gold(2);
+        society.debts[0].paid = Gold(3);
+        society.debts[0].state = DebtState::Settled;
+
+        society.release_project_funding_reserves_for_debt_payments(&snapshot);
+
+        assert_eq!(society.project_funding_plans[0].reserved_gold, Gold(2));
+        assert!(society.project_funding_invariants_hold());
+    }
+
+    #[test]
+    fn project_debt_repayment_releases_specie_and_clears_completed_plan_reserves() {
+        let mut agent = test_capitalist(Stock::new(3));
+        agent.gold = Gold(10);
+        let mut society = test_society(agent);
+        society.debt_payment_audit.push(DebtPaymentAuditRecord {
+            tick: 0,
+            debt: 90,
+            from: AgentId(1),
+            to: AgentId(2),
+            owed: Gold(3),
+            paid: Gold(3),
+            remaining: Gold::ZERO,
+            public_fiat: Gold::ZERO,
+            demand_claims: Gold::ZERO,
+            public_specie: Gold(3),
+            tender: PublicDebtTender::ParAll,
+            state: crate::record::DebtPaymentState::Settled,
+        });
+        society
+            .project_funding_plans
+            .push(funding_plan(1, AgentId(1), ProjectLineId(1), Gold(5)));
+        society
+            .project_funding_plans
+            .push(funding_plan(2, AgentId(1), ProjectLineId(2), Gold(4)));
+        society.debts.push(DebtContract {
+            id: DebtId(11),
+            lender: CreditLender::Agent(AgentId(2)),
+            borrower: AgentId(1),
+            opened_tick: Tick(0),
+            due_tick: Tick(0),
+            principal: Gold(4),
+            due: Gold(4),
+            paid: Gold::ZERO,
+            state: DebtState::Open,
+            purpose: DebtPurpose::ProjectFunding {
+                plan: ProjectPlanId(1),
+                project: None,
+            },
+            funding: CreditSource::Commodity,
+        });
+        society.debts.push(DebtContract {
+            id: DebtId(12),
+            lender: CreditLender::Bank(BankId(1)),
+            borrower: AgentId(1),
+            opened_tick: Tick(0),
+            due_tick: Tick(0),
+            principal: Gold(2),
+            due: Gold(2),
+            paid: Gold::ZERO,
+            state: DebtState::Open,
+            purpose: DebtPurpose::ProjectFunding {
+                plan: ProjectPlanId(2),
+                project: None,
+            },
+            funding: CreditSource::BankFiduciary(BankId(1)),
+        });
+        let snapshot = society
+            .project_debt_payment_snapshot()
+            .expect("due project debts are tracked");
+        society.debts[0].paid = Gold(4);
+        society.debts[0].state = DebtState::Settled;
+        society.debts[1].paid = Gold(2);
+        society.debts[1].state = DebtState::Settled;
+        society.debt_payment_audit.push(DebtPaymentAuditRecord {
+            tick: 1,
+            debt: 11,
+            from: AgentId(1),
+            to: AgentId(2),
+            owed: Gold(4),
+            paid: Gold(4),
+            remaining: Gold::ZERO,
+            public_fiat: Gold(1),
+            demand_claims: Gold(1),
+            public_specie: Gold(2),
+            tender: PublicDebtTender::ParAll,
+            state: crate::record::DebtPaymentState::Settled,
+        });
+        society.bank_repayment_audit.push(BankRepaymentAuditRecord {
+            tick: 1,
+            debt: 12,
+            borrower: AgentId(1),
+            bank: BankId(1),
+            owed: Gold(2),
+            paid: Gold(2),
+            remaining: Gold::ZERO,
+            public_fiat: Gold::ZERO,
+            demand_claims: Gold(2),
+            public_specie: Gold::ZERO,
+            credit_retired: Gold(2),
+            tender: BankRepaymentTender::ParAll,
+            state: crate::record::DebtPaymentState::Settled,
+        });
+
+        society.release_project_funding_reserves_for_debt_payments(&snapshot);
+
+        assert_eq!(society.project_funding_plans[0].reserved_gold, Gold::ZERO);
+        assert_eq!(society.project_funding_plans[1].reserved_gold, Gold::ZERO);
+        assert!(society.project_funding_invariants_hold());
+    }
+
+    #[test]
+    fn project_funding_settlement_preserves_reserve_when_plan_debt_remains_open() {
+        let mut agent = test_capitalist(Stock::new(3));
+        agent.gold = Gold(5);
+        let mut society = test_society(agent);
+        society
+            .project_funding_plans
+            .push(funding_plan(1, AgentId(1), ProjectLineId(1), Gold(5)));
+        society.debts.push(DebtContract {
+            id: DebtId(11),
+            lender: CreditLender::Agent(AgentId(2)),
+            borrower: AgentId(1),
+            opened_tick: Tick(0),
+            due_tick: Tick(0),
+            principal: Gold(4),
+            due: Gold(4),
+            paid: Gold::ZERO,
+            state: DebtState::Open,
+            purpose: DebtPurpose::ProjectFunding {
+                plan: ProjectPlanId(1),
+                project: None,
+            },
+            funding: CreditSource::Commodity,
+        });
+        society.debts.push(DebtContract {
+            id: DebtId(12),
+            lender: CreditLender::Agent(AgentId(3)),
+            borrower: AgentId(1),
+            opened_tick: Tick(0),
+            due_tick: Tick(2),
+            principal: Gold(1),
+            due: Gold(1),
+            paid: Gold::ZERO,
+            state: DebtState::Open,
+            purpose: DebtPurpose::ProjectFunding {
+                plan: ProjectPlanId(1),
+                project: None,
+            },
+            funding: CreditSource::Commodity,
+        });
+        let snapshot = society
+            .project_debt_payment_snapshot()
+            .expect("due project debt is tracked");
+        society.debts[0].paid = Gold(4);
+        society.debts[0].state = DebtState::Settled;
+        society.debt_payment_audit.push(DebtPaymentAuditRecord {
+            tick: 1,
+            debt: 11,
+            from: AgentId(1),
+            to: AgentId(2),
+            owed: Gold(4),
+            paid: Gold(4),
+            remaining: Gold::ZERO,
+            public_fiat: Gold::ZERO,
+            demand_claims: Gold(4),
+            public_specie: Gold::ZERO,
+            tender: PublicDebtTender::ParAll,
+            state: crate::record::DebtPaymentState::Settled,
+        });
+
+        society.release_project_funding_reserves_for_debt_payments(&snapshot);
+
+        assert_eq!(society.project_funding_plans[0].reserved_gold, Gold(5));
+        assert!(society.project_funding_invariants_hold());
+    }
+
+    #[test]
+    fn project_funding_default_preserves_reserve_when_plan_debt_remains_open() {
+        let mut agent = test_capitalist(Stock::new(3));
+        agent.gold = Gold(5);
+        let mut society = test_society(agent);
+        society
+            .project_funding_plans
+            .push(funding_plan(1, AgentId(1), ProjectLineId(1), Gold(5)));
+        society.debts.push(DebtContract {
+            id: DebtId(11),
+            lender: CreditLender::Agent(AgentId(2)),
+            borrower: AgentId(1),
+            opened_tick: Tick(0),
+            due_tick: Tick(0),
+            principal: Gold(4),
+            due: Gold(4),
+            paid: Gold::ZERO,
+            state: DebtState::Open,
+            purpose: DebtPurpose::ProjectFunding {
+                plan: ProjectPlanId(1),
+                project: None,
+            },
+            funding: CreditSource::Commodity,
+        });
+        society.debts.push(DebtContract {
+            id: DebtId(12),
+            lender: CreditLender::Agent(AgentId(3)),
+            borrower: AgentId(1),
+            opened_tick: Tick(0),
+            due_tick: Tick(2),
+            principal: Gold(1),
+            due: Gold(1),
+            paid: Gold::ZERO,
+            state: DebtState::Open,
+            purpose: DebtPurpose::ProjectFunding {
+                plan: ProjectPlanId(1),
+                project: None,
+            },
+            funding: CreditSource::Commodity,
+        });
+        let snapshot = society
+            .project_debt_payment_snapshot()
+            .expect("due project debt is tracked");
+        society.debts[0].state = DebtState::Defaulted;
+
+        society.release_project_funding_reserves_for_debt_payments(&snapshot);
+
+        assert_eq!(society.project_funding_plans[0].reserved_gold, Gold(5));
+        assert!(society.project_funding_invariants_hold());
     }
 
     #[test]

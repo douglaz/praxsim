@@ -31,6 +31,8 @@ const M3_SCENARIOS: &[ScenarioName] = &[
     ScenarioName::EmergedGoldBankClaimDebtLegalTender,
     ScenarioName::EmergedGoldBankClaimSpotRefusalControl,
     ScenarioName::EmergedGoldBankClaimSpotLegalTender,
+    ScenarioName::EmergedGoldBankLoanRepaymentRefusalControl,
+    ScenarioName::EmergedGoldBankLoanRepaymentClaimTender,
 ];
 
 #[test]
@@ -104,6 +106,8 @@ fn money_ledgers_reconcile_every_tick() {
                     | ScenarioName::EmergedGoldBankClaimDebtLegalTender
                     | ScenarioName::EmergedGoldBankClaimSpotRefusalControl
                     | ScenarioName::EmergedGoldBankClaimSpotLegalTender
+                    | ScenarioName::EmergedGoldBankLoanRepaymentRefusalControl
+                    | ScenarioName::EmergedGoldBankLoanRepaymentClaimTender
             ) {
                 assert_eq!(
                     record.tms,
@@ -143,6 +147,12 @@ fn expected_regime_for_tick(name: ScenarioName, tick: u64) -> Regime {
         ScenarioName::EmergedGoldBankClaimSpotLegalTender if tick >= 4 => {
             Regime::SuspendedConvertibility
         }
+        ScenarioName::EmergedGoldBankLoanRepaymentRefusalControl if tick >= 4 => {
+            Regime::SuspendedConvertibility
+        }
+        ScenarioName::EmergedGoldBankLoanRepaymentClaimTender if tick >= 4 => {
+            Regime::SuspendedConvertibility
+        }
         ScenarioName::SuspensionOfConvertibility => Regime::FractionalConvertible,
         ScenarioName::EmergedGoldSuspensionOfConvertibility
         | ScenarioName::EmergedGoldSuspendedRedemption
@@ -150,6 +160,8 @@ fn expected_regime_for_tick(name: ScenarioName, tick: u64) -> Regime {
         | ScenarioName::EmergedGoldBankClaimDebtLegalTender
         | ScenarioName::EmergedGoldBankClaimSpotRefusalControl
         | ScenarioName::EmergedGoldBankClaimSpotLegalTender
+        | ScenarioName::EmergedGoldBankLoanRepaymentRefusalControl
+        | ScenarioName::EmergedGoldBankLoanRepaymentClaimTender
         | ScenarioName::EmergedGoldRedemptionRun
         | ScenarioName::FractionalReserve
         | ScenarioName::EmergedGoldFractionalReserve

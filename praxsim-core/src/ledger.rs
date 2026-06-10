@@ -3,7 +3,7 @@
 use crate::agent::{Agent, AgentId};
 use crate::bank::Bank;
 use crate::good::Gold;
-use crate::money::{AcceptedMedia, PublicSpotTender};
+use crate::money::{AcceptedMedia, BankRepaymentTender, PublicSpotTender};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct BankId(pub u32);
@@ -624,14 +624,40 @@ impl MoneySystem {
         Ok(composition)
     }
 
+    /// Legacy bank-repayment compatibility shim. This is equivalent to using
+    /// `BankRepaymentTender::ParAll.accepted_media()` with the media-gated helper.
     pub fn debit_for_repayment_with_claim_limits(
         &mut self,
         from: AgentId,
         amount: Gold,
         claim_limits: &[(BankId, Gold)],
     ) -> Result<MoneyComposition, MoneyError> {
-        let composition =
-            self.repayment_composition_with_claim_limits(from, amount, claim_limits)?;
+        let composition = self.repayment_composition_with_media_and_claim_limits(
+            from,
+            amount,
+            BankRepaymentTender::ParAll.accepted_media(),
+            claim_limits,
+        )?;
+        self.apply_debit(from, &composition)?;
+        Ok(composition)
+    }
+
+    /// Debits a bank-loan repayment under an explicit media policy while still applying
+    /// per-bank claim clearing limits. The debit order is intentionally the legacy
+    /// bank-repayment order: public fiat, limited demand claims, then public specie.
+    pub fn debit_for_repayment_with_media_and_claim_limits(
+        &mut self,
+        from: AgentId,
+        amount: Gold,
+        accepted: AcceptedMedia,
+        claim_limits: &[(BankId, Gold)],
+    ) -> Result<MoneyComposition, MoneyError> {
+        let composition = self.repayment_composition_with_media_and_claim_limits(
+            from,
+            amount,
+            accepted,
+            claim_limits,
+        )?;
         self.apply_debit(from, &composition)?;
         Ok(composition)
     }
@@ -652,28 +678,77 @@ impl MoneySystem {
         self.debit_plan(from, amount)
     }
 
+    /// Legacy bank-repayment compatibility shim. This is equivalent to using
+    /// `BankRepaymentTender::ParAll.accepted_media()` with the media-gated helper.
     pub fn spendable_total_with_claim_limits(
         &self,
         agent: AgentId,
         claim_limits: &[(BankId, Gold)],
     ) -> Gold {
+        self.spendable_total_with_media_and_claim_limits(
+            agent,
+            BankRepaymentTender::ParAll.accepted_media(),
+            claim_limits,
+        )
+    }
+
+    /// Returns accepted spendable funds for bank repayment under explicit media gates.
+    /// Demand claims are counted only up to the supplied clearing limits.
+    pub fn spendable_total_with_media_and_claim_limits(
+        &self,
+        agent: AgentId,
+        accepted: AcceptedMedia,
+        claim_limits: &[(BankId, Gold)],
+    ) -> Gold {
         self.balance(agent)
             .map(|balance| {
-                balance
-                    .public_fiat
-                    .saturating_add(sum_limited_claims(&balance.demand_claims, claim_limits))
-                    .saturating_add(balance.public_specie)
+                let fiat = if accepted.fiat {
+                    balance.public_fiat
+                } else {
+                    Gold::ZERO
+                };
+                let claims = if accepted.bank_claims {
+                    sum_limited_claims(&balance.demand_claims, claim_limits)
+                } else {
+                    Gold::ZERO
+                };
+                let specie = if accepted.specie {
+                    balance.public_specie
+                } else {
+                    Gold::ZERO
+                };
+                fiat.saturating_add(claims).saturating_add(specie)
             })
             .unwrap_or(Gold::ZERO)
     }
 
+    /// Legacy bank-repayment compatibility shim. This is equivalent to using
+    /// `BankRepaymentTender::ParAll.accepted_media()` with the media-gated helper.
     pub fn repayment_composition_with_claim_limits(
         &self,
         from: AgentId,
         amount: Gold,
         claim_limits: &[(BankId, Gold)],
     ) -> Result<MoneyComposition, MoneyError> {
-        let available = self.spendable_total_with_claim_limits(from, claim_limits);
+        self.repayment_composition_with_media_and_claim_limits(
+            from,
+            amount,
+            BankRepaymentTender::ParAll.accepted_media(),
+            claim_limits,
+        )
+    }
+
+    /// Plans a bank-loan repayment under an explicit media policy while preserving the
+    /// legacy fiat -> limited-claims -> specie debit order.
+    pub fn repayment_composition_with_media_and_claim_limits(
+        &self,
+        from: AgentId,
+        amount: Gold,
+        accepted: AcceptedMedia,
+        claim_limits: &[(BankId, Gold)],
+    ) -> Result<MoneyComposition, MoneyError> {
+        let available =
+            self.spendable_total_with_media_and_claim_limits(from, accepted, claim_limits);
         if available < amount {
             return Err(MoneyError::InsufficientFunds {
                 agent: from,
@@ -681,7 +756,7 @@ impl MoneySystem {
                 available,
             });
         }
-        self.debit_plan_with_claim_limits(from, amount, claim_limits)
+        self.debit_plan_with_media_and_claim_limits(from, amount, accepted, claim_limits)
     }
 
     pub fn retire_claims_from_payment(
@@ -1031,10 +1106,11 @@ impl MoneySystem {
         }
     }
 
-    fn debit_plan_with_claim_limits(
+    fn debit_plan_with_media_and_claim_limits(
         &self,
         agent: AgentId,
         amount: Gold,
+        media: AcceptedMedia,
         claim_limits: &[(BankId, Gold)],
     ) -> Result<MoneyComposition, MoneyError> {
         let balance = self
@@ -1043,31 +1119,41 @@ impl MoneySystem {
         let mut remaining = amount;
         let mut composition = MoneyComposition::default();
 
-        let fiat = balance.public_fiat.min(remaining);
-        composition.fiat = fiat;
-        remaining = remaining.saturating_sub(fiat);
+        if media.fiat {
+            let fiat = balance.public_fiat.min(remaining);
+            composition.fiat = fiat;
+            remaining = remaining.saturating_sub(fiat);
+        }
 
-        for (bank, held) in &balance.demand_claims {
-            if remaining == Gold::ZERO {
-                break;
-            }
-            let claim = (*held).min(claim_limit(claim_limits, *bank)).min(remaining);
-            if claim > Gold::ZERO {
-                composition.claims.push((*bank, claim));
-                remaining = remaining.saturating_sub(claim);
+        if media.bank_claims {
+            for (bank, held) in &balance.demand_claims {
+                if remaining == Gold::ZERO {
+                    break;
+                }
+                let claim = (*held).min(claim_limit(claim_limits, *bank)).min(remaining);
+                if claim > Gold::ZERO {
+                    composition.claims.push((*bank, claim));
+                    remaining = remaining.saturating_sub(claim);
+                }
             }
         }
 
-        let specie = balance.public_specie.min(remaining);
-        composition.specie = specie;
-        remaining = remaining.saturating_sub(specie);
+        if media.specie {
+            let specie = balance.public_specie.min(remaining);
+            composition.specie = specie;
+            remaining = remaining.saturating_sub(specie);
+        }
         if remaining == Gold::ZERO {
             Ok(composition)
         } else {
             Err(MoneyError::InsufficientFunds {
                 agent,
                 requested: amount,
-                available: self.spendable_total_with_claim_limits(agent, claim_limits),
+                available: self.spendable_total_with_media_and_claim_limits(
+                    agent,
+                    media,
+                    claim_limits,
+                ),
             })
         }
     }
@@ -1281,7 +1367,7 @@ mod tests {
     use crate::agent::{Agent, AgentId, Role};
     use crate::bank::{Bank, BankPolicy};
     use crate::good::{Gold, Stock};
-    use crate::money::{PublicSpotTender, ReserveRatioBps};
+    use crate::money::{BankRepaymentTender, PublicSpotTender, ReserveRatioBps};
 
     fn agent(id: u32, gold: Gold) -> Agent {
         Agent {
@@ -1452,6 +1538,93 @@ mod tests {
         assert_eq!(composition.fiat, Gold(2));
         assert_eq!(composition.claims, vec![(BankId(1), Gold(3))]);
         assert_eq!(composition.specie, Gold(4));
+    }
+
+    #[test]
+    fn par_all_claim_limit_shims_match_media_gated_helpers() {
+        let mut system = MoneySystem::from_agents(&[agent(1, Gold(5))]);
+        system.credit_fiat(AgentId(1), Gold(2)).unwrap();
+        system
+            .issue_demand_claim(BankId(1), AgentId(1), Gold(3), Gold::ZERO)
+            .unwrap();
+        system
+            .issue_demand_claim(BankId(2), AgentId(1), Gold(4), Gold::ZERO)
+            .unwrap();
+        let claim_limits = [(BankId(1), Gold(2)), (BankId(2), Gold(1))];
+        let par_all = BankRepaymentTender::ParAll.accepted_media();
+
+        assert_eq!(
+            system.spendable_total_with_claim_limits(AgentId(1), &claim_limits),
+            system.spendable_total_with_media_and_claim_limits(AgentId(1), par_all, &claim_limits)
+        );
+        assert_eq!(
+            system.repayment_composition_with_claim_limits(AgentId(1), Gold(8), &claim_limits),
+            system.repayment_composition_with_media_and_claim_limits(
+                AgentId(1),
+                Gold(8),
+                par_all,
+                &claim_limits
+            )
+        );
+
+        let mut legacy = system.clone();
+        let mut media_gated = system.clone();
+        let legacy_composition = legacy
+            .debit_for_repayment_with_claim_limits(AgentId(1), Gold(8), &claim_limits)
+            .unwrap();
+        let media_composition = media_gated
+            .debit_for_repayment_with_media_and_claim_limits(
+                AgentId(1),
+                Gold(8),
+                par_all,
+                &claim_limits,
+            )
+            .unwrap();
+
+        assert_eq!(legacy_composition, media_composition);
+        assert_eq!(legacy, media_gated);
+    }
+
+    #[test]
+    fn claim_limit_helpers_accept_unsorted_limits() {
+        let mut system = MoneySystem::from_agents(&[agent(1, Gold(5))]);
+        system.credit_fiat(AgentId(1), Gold(2)).unwrap();
+        system
+            .issue_demand_claim(BankId(1), AgentId(1), Gold(3), Gold::ZERO)
+            .unwrap();
+        system
+            .issue_demand_claim(BankId(2), AgentId(1), Gold(4), Gold::ZERO)
+            .unwrap();
+        let claim_limits = [(BankId(2), Gold(1)), (BankId(1), Gold(2))];
+        let par_all = BankRepaymentTender::ParAll.accepted_media();
+        let expected = MoneyComposition {
+            fiat: Gold(2),
+            claims: vec![(BankId(1), Gold(2)), (BankId(2), Gold(1))],
+            specie: Gold(3),
+        };
+
+        assert_eq!(
+            system.spendable_total_with_claim_limits(AgentId(1), &claim_limits),
+            Gold(10)
+        );
+        assert_eq!(
+            system.repayment_composition_with_claim_limits(AgentId(1), Gold(8), &claim_limits),
+            Ok(expected.clone())
+        );
+        assert_eq!(
+            system.repayment_composition_with_media_and_claim_limits(
+                AgentId(1),
+                Gold(8),
+                par_all,
+                &claim_limits
+            ),
+            Ok(expected.clone())
+        );
+
+        let debited = system
+            .debit_for_repayment_with_claim_limits(AgentId(1), Gold(8), &claim_limits)
+            .unwrap();
+        assert_eq!(debited, expected);
     }
 
     #[test]

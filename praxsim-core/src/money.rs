@@ -146,6 +146,15 @@ pub enum PublicDebtTender {
     BankClaimsAndSpecie,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BankRepaymentTender {
+    #[default]
+    ParAll,
+    SpecieOnly,
+    FiatAndSpecie,
+    BankClaimsAndSpecie,
+}
+
 impl PublicSpotTender {
     pub fn accepted_media(self) -> AcceptedMedia {
         match self {
@@ -200,6 +209,33 @@ impl PublicDebtTender {
     }
 }
 
+impl BankRepaymentTender {
+    pub fn accepted_media(self) -> AcceptedMedia {
+        match self {
+            Self::ParAll => AcceptedMedia {
+                fiat: true,
+                bank_claims: true,
+                specie: true,
+            },
+            Self::SpecieOnly => AcceptedMedia {
+                fiat: false,
+                bank_claims: false,
+                specie: true,
+            },
+            Self::FiatAndSpecie => AcceptedMedia {
+                fiat: true,
+                bank_claims: false,
+                specie: true,
+            },
+            Self::BankClaimsAndSpecie => AcceptedMedia {
+                fiat: false,
+                bank_claims: true,
+                specie: true,
+            },
+        }
+    }
+}
+
 pub fn public_spot_tender_name(tender: PublicSpotTender) -> &'static str {
     match tender {
         PublicSpotTender::ParAll => "par-all",
@@ -218,10 +254,20 @@ pub fn public_debt_tender_name(tender: PublicDebtTender) -> &'static str {
     }
 }
 
+pub fn bank_repayment_tender_name(tender: BankRepaymentTender) -> &'static str {
+    match tender {
+        BankRepaymentTender::ParAll => "par-all",
+        BankRepaymentTender::SpecieOnly => "specie-only",
+        BankRepaymentTender::FiatAndSpecie => "fiat-and-specie",
+        BankRepaymentTender::BankClaimsAndSpecie => "bank-claims-and-specie",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        public_debt_tender_name, public_spot_tender_name, PublicDebtTender, PublicSpotTender,
+        bank_repayment_tender_name, public_debt_tender_name, public_spot_tender_name,
+        BankRepaymentTender, PublicDebtTender, PublicSpotTender,
     };
 
     #[test]
@@ -250,6 +296,46 @@ mod tests {
         assert!(!media.fiat);
         assert!(media.bank_claims);
         assert!(media.specie);
+    }
+
+    #[test]
+    fn bank_repayment_par_all_matches_legacy_media() {
+        let media = BankRepaymentTender::ParAll.accepted_media();
+
+        assert!(media.fiat);
+        assert!(media.bank_claims);
+        assert!(media.specie);
+        assert_eq!(media, PublicDebtTender::ParAll.accepted_media());
+        assert_eq!(
+            bank_repayment_tender_name(BankRepaymentTender::ParAll),
+            "par-all"
+        );
+    }
+
+    #[test]
+    fn bank_repayment_specie_only_accepts_only_specie() {
+        let media = BankRepaymentTender::SpecieOnly.accepted_media();
+
+        assert!(!media.fiat);
+        assert!(!media.bank_claims);
+        assert!(media.specie);
+        assert_eq!(
+            bank_repayment_tender_name(BankRepaymentTender::SpecieOnly),
+            "specie-only"
+        );
+    }
+
+    #[test]
+    fn bank_repayment_bank_claims_and_specie_rejects_fiat() {
+        let media = BankRepaymentTender::BankClaimsAndSpecie.accepted_media();
+
+        assert!(!media.fiat);
+        assert!(media.bank_claims);
+        assert!(media.specie);
+        assert_eq!(
+            bank_repayment_tender_name(BankRepaymentTender::BankClaimsAndSpecie),
+            "bank-claims-and-specie"
+        );
     }
 }
 

@@ -65,6 +65,10 @@ directory's `plan.md`; this repository is the executable kernel.
 - M14 adds explicit suspended bank-claim spot tender: after redemption is
   suspended and refused, one unredeemable bank claim either cannot or can buy a
   public spot good depending on the spot-tender rule.
+- M15 adds explicit bank-loan repayment tender after suspended redemption: an
+  already-existing bank debt is made due after refused redemption, and tendering
+  the bank's own claim retires the claim and bank principal instead of making a
+  public transfer.
 
 ## V2 scenario
 
@@ -121,6 +125,8 @@ counts, capital consumption, Cantillon deltas, and the shadow rate gap.
 | `emerged-gold-bank-claim-debt-legal-tender` | Suspended bank claim discharges public commodity debt at par. | `cargo run -p praxsim -- run emerged-gold-bank-claim-debt-legal-tender --debt-payment-tape` |
 | `emerged-gold-bank-claim-spot-refusal-control` | Suspended bank claim refused for public spot purchase. | `cargo run -p praxsim -- run emerged-gold-bank-claim-spot-refusal-control --payment-tape` |
 | `emerged-gold-bank-claim-spot-legal-tender` | Suspended bank claim buys a public spot good at par. | `cargo run -p praxsim -- run emerged-gold-bank-claim-spot-legal-tender --payment-tape` |
+| `emerged-gold-bank-loan-repayment-refusal-control` | Suspended bank loan repayment refuses the unredeemable claim. | `cargo run -p praxsim -- run emerged-gold-bank-loan-repayment-refusal-control --bank-repayment-tape` |
+| `emerged-gold-bank-loan-repayment-claim-tender` | Suspended bank accepts its own claim in loan repayment. | `cargo run -p praxsim -- run emerged-gold-bank-loan-repayment-claim-tender --bank-repayment-tape` |
 | `emerged-gold-fractional-reserve` | Emerged-gold bridge with convertible bank fiduciary credit. | `cargo run -p praxsim -- run emerged-gold-fractional-reserve -f table` |
 | `emerged-gold-fiat-credit-expansion` | Emerged-gold bridge with fiat credit boom, stop, bust, and capital consumption. | `cargo run -p praxsim -- run emerged-gold-fiat-credit-expansion -f table` |
 | `emerged-gold-reserve-leash-control` | Emerged-gold bridge with a reserve-ratio-constrained convertible bank. | `cargo run -p praxsim -- run emerged-gold-reserve-leash-control -f table` |
@@ -256,6 +262,36 @@ cargo run -p praxsim -- run emerged-gold-bank-claim-spot-refusal-control --payme
 cargo run -p praxsim -- run emerged-gold-bank-claim-spot-legal-tender --redemption-tape
 cargo run -p praxsim -- run emerged-gold-bank-claim-spot-legal-tender --payment-tape
 cargo run -p praxsim -- run emerged-gold-bank-claim-spot-legal-tender --money-tape
+```
+
+### Emerged-gold bank-loan repayment tender
+
+The bank-loan repayment pair starts from
+`emerged-gold-suspended-redemption`. At tick 4 the bank first enters suspended
+convertibility, is marked non-convertible, stops credit, and refuses all four
+demand-claim redemption requests. Then both scenarios make already-existing
+bank-fiduciary debt 4 due immediately: agent 124 owes bank 1 one gold unit and
+holds one refused demand claim on bank 1.
+
+`emerged-gold-bank-loan-repayment-refusal-control` sets bank-loan repayment to
+`specie-only`, so agent 124 cannot repay the bank with the unredeemable claim
+and the debt defaults with zero paid. `emerged-gold-bank-loan-repayment-claim-tender`
+sets bank-loan repayment to `bank-claims-and-specie`, so bank 1 accepts its own
+claim back against the loan. That repayment retires the claim and one unit of
+bank principal: aggregate demand claims, fiduciary credit, bank loans
+outstanding, bank demand deposits, and TMS fall by one while bank reserves do
+not move.
+
+M15 is limited to bank-loan repayment after suspended redemption. It is not
+public commodity debt, public spot exchange, issuer repayment, labor wages, tax
+receivability, bank closure, or a combined crisis scenario.
+
+```bash
+cargo run -p praxsim -- run emerged-gold-bank-loan-repayment-refusal-control --redemption-tape
+cargo run -p praxsim -- run emerged-gold-bank-loan-repayment-refusal-control --bank-repayment-tape
+cargo run -p praxsim -- run emerged-gold-bank-loan-repayment-claim-tender --redemption-tape
+cargo run -p praxsim -- run emerged-gold-bank-loan-repayment-claim-tender --bank-repayment-tape
+cargo run -p praxsim -- run emerged-gold-bank-loan-repayment-claim-tender --bank-tape
 ```
 
 ### Emerged-gold credit ladder
@@ -408,6 +444,11 @@ cargo run -p praxsim -- run emerged-gold-bank-claim-spot-refusal-control --payme
 cargo run -p praxsim -- run emerged-gold-bank-claim-spot-legal-tender --redemption-tape
 cargo run -p praxsim -- run emerged-gold-bank-claim-spot-legal-tender --payment-tape
 cargo run -p praxsim -- run emerged-gold-bank-claim-spot-legal-tender --money-tape
+cargo run -p praxsim -- run emerged-gold-bank-loan-repayment-refusal-control --redemption-tape
+cargo run -p praxsim -- run emerged-gold-bank-loan-repayment-refusal-control --bank-repayment-tape
+cargo run -p praxsim -- run emerged-gold-bank-loan-repayment-claim-tender --redemption-tape
+cargo run -p praxsim -- run emerged-gold-bank-loan-repayment-claim-tender --bank-repayment-tape
+cargo run -p praxsim -- run emerged-gold-bank-loan-repayment-claim-tender --bank-tape
 cargo run -p praxsim -- run menger-salt-money -f table
 cargo run -p praxsim -- run menger-salt-money -f csv
 cargo run -p praxsim -- run menger-salt-money --barter-tape

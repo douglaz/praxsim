@@ -8,10 +8,10 @@ use crate::bank::Bank;
 use crate::good::Gold;
 use crate::issuer::Issuer;
 use crate::ledger::{BankId, IssuerId, MoneyComposition, MoneySystem};
-use crate::money::{PublicDebtTender, Regime};
+use crate::money::{BankRepaymentTender, PublicDebtTender, Regime};
 use crate::project::Tick;
 use crate::purpose::{CreditLender, CreditSource, DebtPurpose, LoanPurpose, M2ProjectId};
-use crate::record::{DebtPaymentAuditRecord, DebtPaymentState};
+use crate::record::{BankRepaymentAuditRecord, DebtPaymentAuditRecord, DebtPaymentState};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DebtId(pub u64);
@@ -99,7 +99,19 @@ pub struct DebtSettlementM3Context<'a> {
     pub banks: &'a mut [Bank],
     pub issuers: &'a mut [Issuer],
     pub public_debt_tender: PublicDebtTender,
+    pub bank_repayment_tender: BankRepaymentTender,
     pub debt_payment_audit: &'a mut Vec<DebtPaymentAuditRecord>,
+    pub bank_repayment_audit: &'a mut Vec<BankRepaymentAuditRecord>,
+}
+
+struct BankDebtSettlementContext<'a> {
+    tick: Tick,
+    money_system: &'a mut MoneySystem,
+    banks: &'a mut [Bank],
+    bank_id: BankId,
+    tender: BankRepaymentTender,
+    audit: &'a mut Vec<BankRepaymentAuditRecord>,
+    summary: &'a mut DebtSettlementSummary,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1254,7 +1266,7 @@ pub fn settle_due_debts(
         let owed = debt.remaining_due();
         if owed == Gold::ZERO {
             debt.state = DebtState::Settled;
-            summary.settled += 1;
+            summary.settled = summary.settled.saturating_add(1);
             continue;
         }
 
@@ -1283,10 +1295,10 @@ pub fn settle_due_debts(
 
         if debt.paid >= debt.due {
             debt.state = DebtState::Settled;
-            summary.settled += 1;
+            summary.settled = summary.settled.saturating_add(1);
         } else {
             debt.state = DebtState::Defaulted;
-            summary.defaulted += 1;
+            summary.defaulted = summary.defaulted.saturating_add(1);
             summary.unpaid = summary.unpaid.saturating_add(debt.remaining_due());
         }
     }
@@ -1302,7 +1314,9 @@ pub fn settle_due_debts_m3(context: DebtSettlementM3Context<'_>) -> DebtSettleme
         banks,
         issuers,
         public_debt_tender,
+        bank_repayment_tender,
         debt_payment_audit,
+        bank_repayment_audit,
     } = context;
     let mut summary = DebtSettlementSummary::default();
     for debt in debts.iter_mut() {
@@ -1312,7 +1326,7 @@ pub fn settle_due_debts_m3(context: DebtSettlementM3Context<'_>) -> DebtSettleme
         let owed = debt.remaining_due();
         if owed == Gold::ZERO {
             debt.state = DebtState::Settled;
-            summary.settled += 1;
+            summary.settled = summary.settled.saturating_add(1);
             continue;
         }
 
@@ -1326,15 +1340,25 @@ pub fn settle_due_debts_m3(context: DebtSettlementM3Context<'_>) -> DebtSettleme
                 debt_payment_audit,
                 &mut summary,
             ),
-            CreditSource::BankFiduciary(bank_id) => {
-                settle_bank_debt_m3(debt, owed, money_system, banks, bank_id, &mut summary)
-            }
+            CreditSource::BankFiduciary(bank_id) => settle_bank_debt_m3(
+                debt,
+                owed,
+                BankDebtSettlementContext {
+                    tick,
+                    money_system,
+                    banks,
+                    bank_id,
+                    tender: bank_repayment_tender,
+                    audit: bank_repayment_audit,
+                    summary: &mut summary,
+                },
+            ),
             CreditSource::FiatCredit(issuer_id) => {
                 settle_fiat_debt_m3(debt, owed, money_system, issuers, issuer_id, &mut summary)
             }
             CreditSource::FiatFiscal(_) => {
                 debt.state = DebtState::Defaulted;
-                summary.defaulted += 1;
+                summary.defaulted = summary.defaulted.saturating_add(1);
                 summary.unpaid = summary.unpaid.saturating_add(owed);
             }
         }
@@ -1354,7 +1378,7 @@ fn settle_commodity_debt_m3(
 ) {
     let CreditLender::Agent(lender) = debt.lender else {
         debt.state = DebtState::Defaulted;
-        summary.defaulted += 1;
+        summary.defaulted = summary.defaulted.saturating_add(1);
         summary.unpaid = summary.unpaid.saturating_add(owed);
         return;
     };
@@ -1395,33 +1419,56 @@ fn settle_commodity_debt_m3(
 fn debt_payment_state(state: DebtState) -> DebtPaymentState {
     match state {
         DebtState::Settled => DebtPaymentState::Settled,
-        DebtState::Open | DebtState::Defaulted => DebtPaymentState::Defaulted,
+        DebtState::Defaulted => DebtPaymentState::Defaulted,
+        DebtState::Open => unreachable!("debt audit state should be finalized before rendering"),
     }
 }
 
 fn settle_bank_debt_m3(
     debt: &mut DebtContract,
     owed: Gold,
-    money_system: &mut MoneySystem,
-    banks: &mut [Bank],
-    bank_id: BankId,
-    summary: &mut DebtSettlementSummary,
+    context: BankDebtSettlementContext<'_>,
 ) {
+    let BankDebtSettlementContext {
+        tick,
+        money_system,
+        banks,
+        bank_id,
+        tender,
+        audit,
+        summary,
+    } = context;
     if debt.lender != CreditLender::Bank(bank_id) {
         debt.state = DebtState::Defaulted;
-        summary.defaulted += 1;
+        summary.defaulted = summary.defaulted.saturating_add(1);
         summary.unpaid = summary.unpaid.saturating_add(owed);
+        audit.push(bank_repayment_audit_record(
+            tick,
+            debt,
+            bank_id,
+            owed,
+            &MoneyComposition::default(),
+            Gold::ZERO,
+            tender,
+        ));
         return;
     }
+    let accepted = tender.accepted_media();
     let claim_limits = bank_payment_claim_limits(banks, bank_id);
-    let payment =
-        owed.min(money_system.spendable_total_with_claim_limits(debt.borrower, &claim_limits));
+    let payment = owed.min(money_system.spendable_total_with_media_and_claim_limits(
+        debt.borrower,
+        accepted,
+        &claim_limits,
+    ));
+    let mut committed_composition = MoneyComposition::default();
+    let mut committed_credit_retired = Gold::ZERO;
     if payment > Gold::ZERO {
         let principal_left = debt.principal.saturating_sub(debt.paid.min(debt.principal));
         let principal_retired = principal_left.min(payment);
-        if let Ok(composition) = money_system.repayment_composition_with_claim_limits(
+        if let Ok(composition) = money_system.repayment_composition_with_media_and_claim_limits(
             debt.borrower,
             payment,
+            accepted,
             &claim_limits,
         ) {
             if validate_bank_debt_payment(
@@ -1435,33 +1482,112 @@ fn settle_bank_debt_m3(
             {
                 let mut staged_money = money_system.clone();
                 let mut staged_banks = banks.to_vec();
-                let Some(debited) = staged_money
-                    .debit_for_repayment_with_claim_limits(debt.borrower, payment, &claim_limits)
-                    .ok()
+                let Ok(debited_composition) = staged_money
+                    .debit_for_repayment_with_media_and_claim_limits(
+                        debt.borrower,
+                        payment,
+                        accepted,
+                        &claim_limits,
+                    )
                 else {
                     finish_settlement(debt, summary);
+                    audit.push(bank_repayment_audit_record(
+                        tick,
+                        debt,
+                        bank_id,
+                        owed,
+                        &committed_composition,
+                        committed_credit_retired,
+                        tender,
+                    ));
                     return;
                 };
-                debug_assert_eq!(debited, composition);
+                debug_assert_eq!(
+                    debited_composition, composition,
+                    "bank repayment debit composition changed between planning and commit"
+                );
+                if debited_composition != composition {
+                    finish_settlement(debt, summary);
+                    audit.push(bank_repayment_audit_record(
+                        tick,
+                        debt,
+                        bank_id,
+                        owed,
+                        &committed_composition,
+                        committed_credit_retired,
+                        tender,
+                    ));
+                    return;
+                }
                 let Some(credit_retired) = apply_bank_debt_payment(
                     &mut staged_money,
                     &mut staged_banks,
                     bank_id,
-                    &composition,
+                    &debited_composition,
                     principal_retired,
                 ) else {
                     finish_settlement(debt, summary);
+                    audit.push(bank_repayment_audit_record(
+                        tick,
+                        debt,
+                        bank_id,
+                        owed,
+                        &committed_composition,
+                        committed_credit_retired,
+                        tender,
+                    ));
                     return;
                 };
                 *money_system = staged_money;
                 banks.clone_from_slice(&staged_banks);
-                debt.paid = debt.paid.checked_add(payment).unwrap_or(debt.due);
-                summary.paid = summary.paid.saturating_add(payment);
+                let paid = debited_composition.total();
+                debt.paid = debt.paid.checked_add(paid).unwrap_or(debt.due);
+                summary.paid = summary.paid.saturating_add(paid);
                 summary.credit_retired = summary.credit_retired.saturating_add(credit_retired);
+                committed_composition = debited_composition;
+                committed_credit_retired = credit_retired;
             }
         }
     }
     finish_settlement(debt, summary);
+    audit.push(bank_repayment_audit_record(
+        tick,
+        debt,
+        bank_id,
+        owed,
+        &committed_composition,
+        committed_credit_retired,
+        tender,
+    ));
+}
+
+fn bank_repayment_audit_record(
+    tick: Tick,
+    debt: &DebtContract,
+    bank_id: BankId,
+    owed: Gold,
+    composition: &MoneyComposition,
+    credit_retired: Gold,
+    tender: BankRepaymentTender,
+) -> BankRepaymentAuditRecord {
+    BankRepaymentAuditRecord {
+        tick: tick.0,
+        debt: debt.id.0,
+        borrower: debt.borrower,
+        bank: bank_id,
+        owed,
+        paid: composition.total(),
+        remaining: debt.remaining_due(),
+        public_fiat: composition.fiat,
+        demand_claims: composition
+            .claims
+            .iter()
+            .fold(Gold::ZERO, |total, (_, claim)| total.saturating_add(*claim)),
+        public_specie: composition.specie,
+        credit_retired,
+        tender,
+        state: debt_payment_state(debt.state),
+    }
 }
 
 fn settle_fiat_debt_m3(
@@ -1474,7 +1600,7 @@ fn settle_fiat_debt_m3(
 ) {
     if debt.lender != CreditLender::Issuer(issuer_id) {
         debt.state = DebtState::Defaulted;
-        summary.defaulted += 1;
+        summary.defaulted = summary.defaulted.saturating_add(1);
         summary.unpaid = summary.unpaid.saturating_add(owed);
         return;
     }
@@ -1624,10 +1750,10 @@ fn lender_reserve_credit_from_payment(
 fn finish_settlement(debt: &mut DebtContract, summary: &mut DebtSettlementSummary) {
     if debt.paid >= debt.due {
         debt.state = DebtState::Settled;
-        summary.settled += 1;
+        summary.settled = summary.settled.saturating_add(1);
     } else {
         debt.state = DebtState::Defaulted;
-        summary.defaulted += 1;
+        summary.defaulted = summary.defaulted.saturating_add(1);
         summary.unpaid = summary.unpaid.saturating_add(debt.remaining_due());
     }
 }
@@ -1662,7 +1788,7 @@ mod tests {
     use crate::good::{Gold, Horizon, Stock, GOLD};
     use crate::issuer::{Issuer, IssuerPolicy};
     use crate::ledger::{BankId, IssuerId, MoneySystem};
-    use crate::money::{PublicDebtTender, Regime, ReserveRatioBps};
+    use crate::money::{BankRepaymentTender, PublicDebtTender, Regime, ReserveRatioBps};
     use crate::project::Tick;
     use crate::purpose::{CreditLender, CreditSource, DebtPurpose, LoanPurpose};
     use crate::report::render_loan_tape;
@@ -1676,6 +1802,7 @@ mod tests {
         issuers: &mut [Issuer],
     ) -> DebtSettlementSummary {
         let mut debt_payment_audit = Vec::new();
+        let mut bank_repayment_audit = Vec::new();
         super::settle_due_debts_m3(DebtSettlementM3Context {
             agents,
             debts,
@@ -1684,7 +1811,9 @@ mod tests {
             banks,
             issuers,
             public_debt_tender: PublicDebtTender::ParAll,
+            bank_repayment_tender: BankRepaymentTender::ParAll,
             debt_payment_audit: &mut debt_payment_audit,
+            bank_repayment_audit: &mut bank_repayment_audit,
         })
     }
 
@@ -2045,6 +2174,32 @@ mod tests {
         assert_eq!(agents[0].gold, Gold(3));
         assert_eq!(agents[1].gold, Gold(2));
         assert_eq!(debts[0].state, DebtState::Settled);
+    }
+
+    #[test]
+    fn debt_settlement_ignores_debts_before_due_tick() {
+        let mut agents = vec![agent(1, Gold(0)), agent(2, Gold(5))];
+        let mut debts = vec![DebtContract {
+            id: DebtId(1),
+            lender: CreditLender::Agent(AgentId(1)),
+            borrower: AgentId(2),
+            opened_tick: Tick(0),
+            due_tick: Tick(2),
+            principal: Gold(1),
+            due: Gold(3),
+            paid: Gold::ZERO,
+            state: DebtState::Open,
+            purpose: DebtPurpose::Consumption,
+            funding: CreditSource::Commodity,
+        }];
+
+        let summary = settle_due_debts(&mut agents, &mut debts, Tick(1));
+
+        assert_eq!(summary, DebtSettlementSummary::default());
+        assert_eq!(agents[0].gold, Gold::ZERO);
+        assert_eq!(agents[1].gold, Gold(5));
+        assert_eq!(debts[0].paid, Gold::ZERO);
+        assert_eq!(debts[0].state, DebtState::Open);
     }
 
     #[test]
@@ -3422,6 +3577,71 @@ mod tests {
         assert_eq!(money.snapshot().bank_reserves, Gold(1));
         assert_eq!(banks[0].demand_deposits, Gold(1));
         assert_eq!(banks[0].fiduciary_issued, Gold(1));
+        assert_eq!(banks[1].reserves, Gold(1));
+        assert_eq!(banks[1].loans_outstanding, Gold::ZERO);
+        assert_eq!(banks[1].fiduciary_issued, Gold::ZERO);
+        assert!(money.invariants_hold_with_banks(&agents, &banks));
+    }
+
+    #[test]
+    fn backed_suspended_foreign_bank_claim_still_clears_before_specie() {
+        let mut agents = vec![agent(2, Gold(1)), agent(3, Gold::ZERO)];
+        let mut money = MoneySystem::from_agents_with_bank_reserves(&agents, Gold(1));
+        money
+            .issue_demand_claim(BankId(1), AgentId(2), Gold(1), Gold::ZERO)
+            .unwrap();
+        money
+            .issue_demand_claim(BankId(2), AgentId(3), Gold(1), Gold::ZERO)
+            .unwrap();
+        money.reconcile_agent_cache(&mut agents);
+        let mut banks = vec![
+            Bank {
+                id: BankId(1),
+                demand_deposits: Gold(1),
+                reserves: Gold(1),
+                convertible: false,
+                ..bank()
+            },
+            Bank {
+                id: BankId(2),
+                demand_deposits: Gold(1),
+                loans_outstanding: Gold(1),
+                fiduciary_issued: Gold(1),
+                ..bank()
+            },
+        ];
+        let mut debts = vec![DebtContract {
+            id: DebtId(1),
+            lender: CreditLender::Bank(BankId(2)),
+            borrower: AgentId(2),
+            opened_tick: Tick(0),
+            due_tick: Tick(1),
+            principal: Gold(1),
+            due: Gold(1),
+            paid: Gold::ZERO,
+            state: DebtState::Open,
+            purpose: DebtPurpose::Consumption,
+            funding: CreditSource::BankFiduciary(BankId(2)),
+        }];
+
+        let summary = settle_due_debts_m3(
+            &mut agents,
+            &mut debts,
+            Tick(1),
+            &mut money,
+            &mut banks,
+            &mut [],
+        );
+
+        assert_eq!(summary.settled, 1);
+        assert_eq!(summary.defaulted, 0);
+        assert_eq!(summary.paid, Gold(1));
+        assert_eq!(summary.credit_retired, Gold(1));
+        assert_eq!(money.snapshot().public_specie, Gold(1));
+        assert_eq!(money.snapshot().demand_claims, Gold(1));
+        assert_eq!(money.snapshot().bank_reserves, Gold(1));
+        assert_eq!(banks[0].demand_deposits, Gold::ZERO);
+        assert_eq!(banks[0].reserves, Gold::ZERO);
         assert_eq!(banks[1].reserves, Gold(1));
         assert_eq!(banks[1].loans_outstanding, Gold::ZERO);
         assert_eq!(banks[1].fiduciary_issued, Gold::ZERO);

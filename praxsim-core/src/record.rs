@@ -3,7 +3,9 @@
 use crate::agent::{AgentId, Role};
 use crate::good::{Gold, GoodId};
 use crate::ledger::BankId;
-use crate::money::{PublicDebtTender, PublicSpotTender, Regime, ReserveRatioBps};
+use crate::money::{
+    BankRepaymentTender, PublicDebtTender, PublicSpotTender, Regime, ReserveRatioBps,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum V2Phase {
@@ -281,6 +283,23 @@ pub struct DebtPaymentAuditRecord {
     pub demand_claims: Gold,
     pub public_specie: Gold,
     pub tender: PublicDebtTender,
+    pub state: DebtPaymentState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BankRepaymentAuditRecord {
+    pub tick: u64,
+    pub debt: u64,
+    pub borrower: AgentId,
+    pub bank: BankId,
+    pub owed: Gold,
+    pub paid: Gold,
+    pub remaining: Gold,
+    pub public_fiat: Gold,
+    pub demand_claims: Gold,
+    pub public_specie: Gold,
+    pub credit_retired: Gold,
+    pub tender: BankRepaymentTender,
     pub state: DebtPaymentState,
 }
 

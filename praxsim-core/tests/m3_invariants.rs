@@ -38,6 +38,8 @@ fn money_ledgers_reconcile_every_tick() {
         ScenarioName::EmergedGoldBankClaimDebtLegalTender,
         ScenarioName::EmergedGoldBankClaimSpotRefusalControl,
         ScenarioName::EmergedGoldBankClaimSpotLegalTender,
+        ScenarioName::EmergedGoldBankLoanRepaymentRefusalControl,
+        ScenarioName::EmergedGoldBankLoanRepaymentClaimTender,
     ] {
         let scenario = builtin_market_scenario(name);
         let society = run_m3_with_shadow(scenario);

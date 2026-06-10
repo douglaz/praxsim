@@ -5,11 +5,11 @@ use crate::factor::LaborTrade;
 use crate::good::{good_name, Gold, GoodId};
 use crate::market::Trade;
 use crate::menger::SaleabilitySnapshot;
-use crate::money::{public_debt_tender_name, public_spot_tender_name};
+use crate::money::{bank_repayment_tender_name, public_debt_tender_name, public_spot_tender_name};
 use crate::record::{
-    BankAuditRecord, DebtPaymentAuditRecord, DebtPaymentState, M2Record, M3Record, M4Record,
-    MarketRecord, MoneyAuditRecord, PaymentAuditRecord, PaymentKind, Record, RedemptionAuditRecord,
-    RedemptionOutcome, V2Phase, V2Record,
+    BankAuditRecord, BankRepaymentAuditRecord, DebtPaymentAuditRecord, DebtPaymentState, M2Record,
+    M3Record, M4Record, MarketRecord, MoneyAuditRecord, PaymentAuditRecord, PaymentKind, Record,
+    RedemptionAuditRecord, RedemptionOutcome, V2Phase, V2Record,
 };
 use crate::sweep::{SweepKey, SweepRecord};
 use crate::timemarket::LoanTrade;
@@ -249,6 +249,30 @@ pub fn render_debt_payment_tape(records: &[DebtPaymentAuditRecord]) -> String {
             record.demand_claims.0,
             record.public_specie.0,
             public_debt_tender_name(record.tender),
+            debt_payment_state_name(record.state)
+        ));
+    }
+    out
+}
+
+pub fn render_bank_repayment_tape(records: &[BankRepaymentAuditRecord]) -> String {
+    let mut out = String::new();
+    out.push_str("tick,debt,borrower,bank,owed,paid,remaining,public_fiat,demand_claims,public_specie,credit_retired,tender,state\n");
+    for record in records {
+        out.push_str(&format!(
+            "{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+            record.tick,
+            record.debt,
+            record.borrower.0,
+            record.bank.0,
+            record.owed.0,
+            record.paid.0,
+            record.remaining.0,
+            record.public_fiat.0,
+            record.demand_claims.0,
+            record.public_specie.0,
+            record.credit_retired.0,
+            bank_repayment_tender_name(record.tender),
             debt_payment_state_name(record.state)
         ));
     }
