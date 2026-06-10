@@ -5,11 +5,15 @@ use crate::factor::LaborTrade;
 use crate::good::{good_name, Gold, GoodId};
 use crate::market::Trade;
 use crate::menger::SaleabilitySnapshot;
-use crate::money::{bank_repayment_tender_name, public_debt_tender_name, public_spot_tender_name};
+use crate::money::{
+    bank_repayment_tender_name, issuer_repayment_tender_name, public_debt_tender_name,
+    public_spot_tender_name,
+};
 use crate::record::{
-    BankAuditRecord, BankRepaymentAuditRecord, DebtPaymentAuditRecord, DebtPaymentState, M2Record,
-    M3Record, M4Record, MarketRecord, MoneyAuditRecord, PaymentAuditRecord, PaymentKind, Record,
-    RedemptionAuditRecord, RedemptionOutcome, V2Phase, V2Record,
+    BankAuditRecord, BankRepaymentAuditRecord, DebtPaymentAuditRecord, DebtPaymentState,
+    IssuerRepaymentAuditRecord, M2Record, M3Record, M4Record, MarketRecord, MoneyAuditRecord,
+    PaymentAuditRecord, PaymentKind, Record, RedemptionAuditRecord, RedemptionOutcome, V2Phase,
+    V2Record,
 };
 use crate::sweep::{SweepKey, SweepRecord};
 use crate::timemarket::LoanTrade;
@@ -273,6 +277,32 @@ pub fn render_bank_repayment_tape(records: &[BankRepaymentAuditRecord]) -> Strin
             record.public_specie.0,
             record.credit_retired.0,
             bank_repayment_tender_name(record.tender),
+            debt_payment_state_name(record.state)
+        ));
+    }
+    out
+}
+
+pub fn render_issuer_repayment_tape(records: &[IssuerRepaymentAuditRecord]) -> String {
+    let mut sorted = records.to_vec();
+    sorted.sort_by_key(|record| (record.tick, record.debt, record.borrower, record.issuer));
+
+    let mut out = String::new();
+    out.push_str("tick,debt,borrower,issuer,owed,paid,remaining,public_fiat,public_specie,credit_retired,tender,state\n");
+    for record in sorted {
+        out.push_str(&format!(
+            "{},{},{},{},{},{},{},{},{},{},{},{}\n",
+            record.tick,
+            record.debt,
+            record.borrower.0,
+            record.issuer.0,
+            record.owed.0,
+            record.paid.0,
+            record.remaining.0,
+            record.public_fiat.0,
+            record.public_specie.0,
+            record.credit_retired.0,
+            issuer_repayment_tender_name(record.tender),
             debt_payment_state_name(record.state)
         ));
     }
@@ -1341,11 +1371,18 @@ fn csv_early_late_gap(record: &M4Record) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{render, render_m4, render_redemption_tape, render_sweep, OutputFormat};
+    use super::{
+        render, render_issuer_repayment_tape, render_m4, render_redemption_tape, render_sweep,
+        OutputFormat,
+    };
     use crate::agent::AgentId;
     use crate::good::Gold;
-    use crate::ledger::BankId;
-    use crate::record::{M4Record, Record, RedemptionAuditRecord, RedemptionOutcome};
+    use crate::ledger::{BankId, IssuerId};
+    use crate::money::IssuerRepaymentTender;
+    use crate::record::{
+        DebtPaymentState, IssuerRepaymentAuditRecord, M4Record, Record, RedemptionAuditRecord,
+        RedemptionOutcome,
+    };
     use crate::sweep::{SweepKey, SweepRecord};
 
     #[test]
@@ -1507,6 +1544,50 @@ mod tests {
                 "tick,bank,agent,requested,honored,failed,outcome",
                 "4,1,2,1,1,0,honored",
                 "4,1,1,1,0,1,reserve-exhausted",
+            ]
+        );
+    }
+
+    #[test]
+    fn issuer_repayment_tape_sorts_by_tick_and_debt() {
+        let output = render_issuer_repayment_tape(&[
+            IssuerRepaymentAuditRecord {
+                tick: 3,
+                debt: 2,
+                borrower: AgentId(20),
+                issuer: IssuerId(1),
+                owed: Gold(1),
+                paid: Gold::ZERO,
+                remaining: Gold(1),
+                public_fiat: Gold::ZERO,
+                public_specie: Gold::ZERO,
+                credit_retired: Gold::ZERO,
+                tender: IssuerRepaymentTender::FiatRefused,
+                state: DebtPaymentState::Defaulted,
+            },
+            IssuerRepaymentAuditRecord {
+                tick: 1,
+                debt: 1,
+                borrower: AgentId(10),
+                issuer: IssuerId(1),
+                owed: Gold(1),
+                paid: Gold(1),
+                remaining: Gold::ZERO,
+                public_fiat: Gold(1),
+                public_specie: Gold::ZERO,
+                credit_retired: Gold(1),
+                tender: IssuerRepaymentTender::FiatOnly,
+                state: DebtPaymentState::Settled,
+            },
+        ]);
+
+        let lines = output.lines().collect::<Vec<_>>();
+        assert_eq!(
+            lines,
+            vec![
+                "tick,debt,borrower,issuer,owed,paid,remaining,public_fiat,public_specie,credit_retired,tender,state",
+                "1,1,10,1,1,1,0,1,0,1,fiat-only,settled",
+                "3,2,20,1,1,0,1,0,0,0,fiat-refused,defaulted",
             ]
         );
     }

@@ -69,6 +69,9 @@ directory's `plan.md`; this repository is the executable kernel.
   already-existing bank debt is made due after refused redemption, and tendering
   the bank's own claim retires the claim and bank principal instead of making a
   public transfer.
+- M16 adds explicit issuer fiat-credit repayment tender: an already-existing
+  issuer fiat-credit debt is made due, fiat tender retires returned fiat and
+  issuer credit principal, and fiat refusal leaves the overhang in circulation.
 
 ## V2 scenario
 
@@ -129,6 +132,8 @@ counts, capital consumption, Cantillon deltas, and the shadow rate gap.
 | `emerged-gold-bank-loan-repayment-claim-tender` | Suspended bank accepts its own claim in loan repayment. | `cargo run -p praxsim -- run emerged-gold-bank-loan-repayment-claim-tender --bank-repayment-tape` |
 | `emerged-gold-fractional-reserve` | Emerged-gold bridge with convertible bank fiduciary credit. | `cargo run -p praxsim -- run emerged-gold-fractional-reserve -f table` |
 | `emerged-gold-fiat-credit-expansion` | Emerged-gold bridge with fiat credit boom, stop, bust, and capital consumption. | `cargo run -p praxsim -- run emerged-gold-fiat-credit-expansion -f table` |
+| `emerged-gold-issuer-repayment-fiat-refusal-control` | Issuer refuses fiat repayment, leaving the fiat-credit overhang. | `cargo run -p praxsim -- run emerged-gold-issuer-repayment-fiat-refusal-control --issuer-repayment-tape` |
+| `emerged-gold-issuer-repayment-fiat-tender` | Issuer accepts returned fiat, retiring fiat credit principal. | `cargo run -p praxsim -- run emerged-gold-issuer-repayment-fiat-tender --issuer-repayment-tape` |
 | `emerged-gold-reserve-leash-control` | Emerged-gold bridge with a reserve-ratio-constrained convertible bank. | `cargo run -p praxsim -- run emerged-gold-reserve-leash-control -f table` |
 | `emerged-gold-suspension-of-convertibility` | Emerged-gold bridge where suspended redemption widens bank credit. | `cargo run -p praxsim -- run emerged-gold-suspension-of-convertibility -f table` |
 | `emerged-gold-redemption-run` | Emerged-gold bank run where demand-claim redemption exhausts reserves. | `cargo run -p praxsim -- run emerged-gold-redemption-run --redemption-tape` |
@@ -292,6 +297,27 @@ cargo run -p praxsim -- run emerged-gold-bank-loan-repayment-refusal-control --b
 cargo run -p praxsim -- run emerged-gold-bank-loan-repayment-claim-tender --redemption-tape
 cargo run -p praxsim -- run emerged-gold-bank-loan-repayment-claim-tender --bank-repayment-tape
 cargo run -p praxsim -- run emerged-gold-bank-loan-repayment-claim-tender --bank-tape
+```
+
+### Emerged-gold issuer fiat-credit repayment tender
+
+The issuer repayment pair starts from `emerged-gold-fiat-credit-expansion`.
+Both scenarios use already-existing fiat-credit debt 10 from the credit ladder:
+borrower 212 owes issuer 1 one unit, and the scenario makes that debt due at
+tick 13.
+
+`emerged-gold-issuer-repayment-fiat-refusal-control` sets issuer repayment to
+`fiat-refused`, so debt 10 defaults, the borrower keeps the fiat unit, and that
+issuer credit overhang remains in circulation.
+`emerged-gold-issuer-repayment-fiat-tender` sets issuer repayment to
+`fiat-only`, so the returned fiat is retired into issuer accounting and one
+unit of issuer credit principal is retired. Specie is not accepted for
+fiat-credit repayment in M16; only returned fiat can retire fiat credit.
+
+```bash
+cargo run -p praxsim -- run emerged-gold-issuer-repayment-fiat-refusal-control --issuer-repayment-tape
+cargo run -p praxsim -- run emerged-gold-issuer-repayment-fiat-tender --issuer-repayment-tape
+cargo run -p praxsim -- run emerged-gold-issuer-repayment-fiat-tender --loan-tape
 ```
 
 ### Emerged-gold credit ladder

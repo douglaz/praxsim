@@ -164,6 +164,7 @@ impl World {
             | EventKind::SetPublicSpotTender(_)
             | EventKind::SetPublicDebtTender(_)
             | EventKind::SetBankRepaymentTender(_)
+            | EventKind::SetIssuerRepaymentTender(_)
             | EventKind::SetDebtDueTick { .. }
             | EventKind::SeedCommodityDebt { .. }
             | EventKind::SeedStock { .. }

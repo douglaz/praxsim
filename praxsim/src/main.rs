@@ -5,9 +5,10 @@ use std::process;
 use praxsim_core::metrics::build_m4_records;
 use praxsim_core::report::{
     render, render_bank_repayment_tape, render_bank_tape, render_barter_tape,
-    render_debt_payment_tape, render_labor_tape, render_loan_tape, render_m2, render_m3, render_m4,
-    render_market, render_money_tape, render_payment_tape, render_redemption_tape,
-    render_saleability_tape, render_sweep, render_tape, render_v2, OutputFormat,
+    render_debt_payment_tape, render_issuer_repayment_tape, render_labor_tape, render_loan_tape,
+    render_m2, render_m3, render_m4, render_market, render_money_tape, render_payment_tape,
+    render_redemption_tape, render_saleability_tape, render_sweep, render_tape, render_v2,
+    OutputFormat,
 };
 use praxsim_core::scenario::{
     builtin_market_scenario, builtin_scenario, scenario_infos, ScenarioKind, ScenarioName,
@@ -224,6 +225,7 @@ fn run_scenario(args: &[String]) -> Result<(), String> {
     let mut payment_tape = false;
     let mut debt_payment_tape = false;
     let mut bank_repayment_tape = false;
+    let mut issuer_repayment_tape = false;
     let mut barter_tape = false;
     let mut saleability_tape = false;
     let mut periods = None;
@@ -303,6 +305,10 @@ fn run_scenario(args: &[String]) -> Result<(), String> {
                 bank_repayment_tape = true;
                 i += 1;
             }
+            "--issuer-repayment-tape" => {
+                issuer_repayment_tape = true;
+                i += 1;
+            }
             "--barter-tape" => {
                 barter_tape = true;
                 i += 1;
@@ -325,6 +331,7 @@ fn run_scenario(args: &[String]) -> Result<(), String> {
         payment_tape,
         debt_payment_tape,
         bank_repayment_tape,
+        issuer_repayment_tape,
         barter_tape,
         saleability_tape,
     ]
@@ -343,7 +350,8 @@ fn run_scenario(args: &[String]) -> Result<(), String> {
         || redemption_tape
         || payment_tape
         || debt_payment_tape
-        || bank_repayment_tape)
+        || bank_repayment_tape
+        || issuer_repayment_tape)
         && scenario_kind == ScenarioKind::MarketV2
     {
         return Err("M3 audit tapes are not available for V2 scenarios".to_string());
@@ -353,7 +361,8 @@ fn run_scenario(args: &[String]) -> Result<(), String> {
         || redemption_tape
         || payment_tape
         || debt_payment_tape
-        || bank_repayment_tape)
+        || bank_repayment_tape
+        || issuer_repayment_tape)
         && scenario_kind != ScenarioKind::MarketM3
     {
         return Err("M3 audit tapes are only available for M3 scenarios".to_string());
@@ -442,6 +451,7 @@ fn run_scenario(args: &[String]) -> Result<(), String> {
                 || payment_tape
                 || debt_payment_tape
                 || bank_repayment_tape
+                || issuer_repayment_tape
             {
                 let periods = scenario.periods;
                 let mut society =
@@ -465,6 +475,8 @@ fn run_scenario(args: &[String]) -> Result<(), String> {
                     render_debt_payment_tape(&society.debt_payment_audit)
                 } else if bank_repayment_tape {
                     render_bank_repayment_tape(&society.bank_repayment_audit)
+                } else if issuer_repayment_tape {
+                    render_issuer_repayment_tape(&society.issuer_repayment_audit)
                 } else {
                     unreachable!("M3 tape branch requires a selected tape")
                 }
@@ -566,7 +578,7 @@ fn help_text() -> String {
         "prax commands:",
         "  prax help",
         "  prax scenarios",
-        "  prax run <scenario> [-p PERIODS] [-s SEED] [-f table|csv] [--tape] [--loan-tape] [--labor-tape] [--spot-tape] [--money-tape] [--bank-tape] [--redemption-tape] [--payment-tape] [--debt-payment-tape] [--bank-repayment-tape] [--barter-tape] [--saleability-tape] [-o FILE]",
+        "  prax run <scenario> [-p PERIODS] [-s SEED] [-f table|csv] [--tape] [--loan-tape] [--labor-tape] [--spot-tape] [--money-tape] [--bank-tape] [--redemption-tape] [--payment-tape] [--debt-payment-tape] [--bank-repayment-tape] [--issuer-repayment-tape] [--barter-tape] [--saleability-tape] [-o FILE]",
         "  prax metrics <scenario> [-p PERIODS] [-s SEED] [-f table|csv] [-o FILE]",
         "  prax sweep <scenario> --vary KEY=VALUES [--vary KEY=VALUES ...] [-p PERIODS] [-s SEED] [-f table|csv] [-o FILE]",
         "  sweep keys: issuer-credit-per-tick, bank-credit-per-tick, reserve-ratio-bps, fiscal-print",
@@ -598,6 +610,8 @@ fn help_text() -> String {
         "  prax run emerged-gold-bank-claim-spot-legal-tender --payment-tape",
         "  prax run emerged-gold-bank-loan-repayment-refusal-control --bank-repayment-tape",
         "  prax run emerged-gold-bank-loan-repayment-claim-tender --bank-repayment-tape",
+        "  prax run emerged-gold-issuer-repayment-fiat-refusal-control --issuer-repayment-tape",
+        "  prax run emerged-gold-issuer-repayment-fiat-tender --issuer-repayment-tape",
         "  prax run emerged-gold-fractional-reserve --bank-tape",
         "  prax run emerged-gold-fiat-credit-expansion --money-tape",
         "  prax run sound-money-100pct --loan-tape",
@@ -945,6 +959,53 @@ mod tests {
     }
 
     #[test]
+    fn cli_lists_emerged_gold_m16_scenarios() {
+        let help = help_text();
+        let scenarios = scenarios_text();
+
+        assert!(help.contains("emerged-gold-issuer-repayment-fiat-refusal-control"));
+        assert!(help.contains("emerged-gold-issuer-repayment-fiat-tender"));
+        assert!(help.contains("--issuer-repayment-tape"));
+        assert!(scenarios.contains("emerged-gold-issuer-repayment-fiat-refusal-control"));
+        assert!(scenarios.contains("issuer refuses fiat repayment"));
+        assert!(scenarios.contains("emerged-gold-issuer-repayment-fiat-tender"));
+        assert!(scenarios.contains("accepts returned fiat, retiring credit"));
+    }
+
+    #[test]
+    fn cli_emerged_gold_m16_issuer_repayment_tapes_work() {
+        let refusal = run_to_temp(
+            &[
+                "run",
+                "emerged-gold-issuer-repayment-fiat-refusal-control",
+                "--issuer-repayment-tape",
+            ],
+            "emerged-gold-issuer-repayment-refusal",
+        );
+        let refusal_lines = refusal.lines().collect::<Vec<_>>();
+        assert_eq!(
+            refusal_lines.first().copied(),
+            Some("tick,debt,borrower,issuer,owed,paid,remaining,public_fiat,public_specie,credit_retired,tender,state")
+        );
+        assert!(refusal_lines.contains(&"13,10,212,1,1,0,1,0,0,0,fiat-refused,defaulted"));
+
+        let tender = run_to_temp(
+            &[
+                "run",
+                "emerged-gold-issuer-repayment-fiat-tender",
+                "--issuer-repayment-tape",
+            ],
+            "emerged-gold-issuer-repayment-tender",
+        );
+        let tender_lines = tender.lines().collect::<Vec<_>>();
+        assert_eq!(
+            tender_lines.first().copied(),
+            Some("tick,debt,borrower,issuer,owed,paid,remaining,public_fiat,public_specie,credit_retired,tender,state")
+        );
+        assert!(tender_lines.contains(&"13,10,212,1,1,1,0,1,0,1,fiat-only,settled"));
+    }
+
+    #[test]
     fn cli_emerged_gold_m14_payment_tapes_work() {
         let refusal = run_to_temp(
             &[
@@ -1034,6 +1095,14 @@ mod tests {
             run_cli(args(&["run", "menger-salt-money", "--bank-repayment-tape"])),
             Err("M3 audit tapes are not available for V2 scenarios".to_string())
         );
+        assert_eq!(
+            run_cli(args(&[
+                "run",
+                "menger-salt-money",
+                "--issuer-repayment-tape",
+            ])),
+            Err("M3 audit tapes are not available for V2 scenarios".to_string())
+        );
     }
 
     #[test]
@@ -1048,6 +1117,12 @@ mod tests {
         );
         assert_eq!(
             run_cli(args(&["run", "crusoe-survival", "--bank-repayment-tape"])),
+            Err("M3 audit tapes are only available for M3 scenarios".to_string())
+        );
+        assert_eq!(
+            run_cli(args(
+                &["run", "crusoe-survival", "--issuer-repayment-tape",]
+            )),
             Err("M3 audit tapes are only available for M3 scenarios".to_string())
         );
         assert_eq!(
@@ -1071,6 +1146,14 @@ mod tests {
             Err("M3 audit tapes are only available for M3 scenarios".to_string())
         );
         assert_eq!(
+            run_cli(args(&[
+                "run",
+                "market-price-discovery",
+                "--issuer-repayment-tape",
+            ])),
+            Err("M3 audit tapes are only available for M3 scenarios".to_string())
+        );
+        assert_eq!(
             run_cli(args(&["run", "sound-money-100pct", "--payment-tape"])),
             Err("M3 audit tapes are only available for M3 scenarios".to_string())
         );
@@ -1087,6 +1170,14 @@ mod tests {
             Err("M3 audit tapes are only available for M3 scenarios".to_string())
         );
         assert_eq!(
+            run_cli(args(&[
+                "run",
+                "sound-money-100pct",
+                "--issuer-repayment-tape",
+            ])),
+            Err("M3 audit tapes are only available for M3 scenarios".to_string())
+        );
+        assert_eq!(
             run_cli(args(&["run", "menger-salt-money", "--payment-tape"])),
             Err("M3 audit tapes are not available for V2 scenarios".to_string())
         );
@@ -1099,6 +1190,15 @@ mod tests {
                 "run",
                 "emerged-gold-bank-claim-spot-legal-tender",
                 "--payment-tape",
+                "--bank-repayment-tape",
+            ])),
+            Err("only one tape may be selected".to_string())
+        );
+        assert_eq!(
+            run_cli(args(&[
+                "run",
+                "emerged-gold-issuer-repayment-fiat-tender",
+                "--issuer-repayment-tape",
                 "--bank-repayment-tape",
             ])),
             Err("only one tape may be selected".to_string())
@@ -1849,6 +1949,8 @@ mod tests {
             "--bank-tape",
             "--redemption-tape",
             "--debt-payment-tape",
+            "--bank-repayment-tape",
+            "--issuer-repayment-tape",
             "--barter-tape",
             "--saleability-tape",
         ] {
@@ -1876,6 +1978,8 @@ mod tests {
             "--bank-tape",
             "--redemption-tape",
             "--payment-tape",
+            "--bank-repayment-tape",
+            "--issuer-repayment-tape",
             "--barter-tape",
             "--saleability-tape",
         ] {
@@ -1884,6 +1988,35 @@ mod tests {
                     "run",
                     "emerged-gold-fiat-debt-legal-tender",
                     "--debt-payment-tape",
+                    flag,
+                ])),
+                Err("only one tape may be selected".to_string()),
+                "{flag}"
+            );
+        }
+    }
+
+    #[test]
+    fn issuer_repayment_tape_is_mutually_exclusive_with_every_other_tape() {
+        for flag in [
+            "--tape",
+            "--loan-tape",
+            "--labor-tape",
+            "--spot-tape",
+            "--money-tape",
+            "--bank-tape",
+            "--redemption-tape",
+            "--payment-tape",
+            "--debt-payment-tape",
+            "--bank-repayment-tape",
+            "--barter-tape",
+            "--saleability-tape",
+        ] {
+            assert_eq!(
+                run_cli(args(&[
+                    "run",
+                    "emerged-gold-issuer-repayment-fiat-tender",
+                    "--issuer-repayment-tape",
                     flag,
                 ])),
                 Err("only one tape may be selected".to_string()),

@@ -3,7 +3,7 @@ use praxsim_core::bank::Bank;
 use praxsim_core::good::{Gold, GoodId, Horizon, Stock, GOLD};
 use praxsim_core::issuer::Issuer;
 use praxsim_core::ledger::{BankId, MoneySystem};
-use praxsim_core::money::{BankRepaymentTender, PublicDebtTender};
+use praxsim_core::money::{BankRepaymentTender, IssuerRepaymentTender, PublicDebtTender};
 use praxsim_core::project::Tick;
 use praxsim_core::purpose::{CreditLender, CreditSource, DebtPurpose};
 use praxsim_core::record::{
@@ -318,6 +318,7 @@ fn bank_repayment_tender_is_independent_from_public_debt_tender() {
     ];
     let mut debt_payment_audit = Vec::new();
     let mut bank_repayment_audit = Vec::new();
+    let mut issuer_repayment_audit = Vec::new();
 
     settle_due_debts_m3(DebtSettlementM3Context {
         agents: &mut agents,
@@ -328,8 +329,10 @@ fn bank_repayment_tender_is_independent_from_public_debt_tender() {
         issuers: &mut issuers,
         public_debt_tender: PublicDebtTender::SpecieOnly,
         bank_repayment_tender: BankRepaymentTender::BankClaimsAndSpecie,
+        issuer_repayment_tender: IssuerRepaymentTender::FiatOnly,
         debt_payment_audit: &mut debt_payment_audit,
         bank_repayment_audit: &mut bank_repayment_audit,
+        issuer_repayment_audit: &mut issuer_repayment_audit,
     });
 
     let public_row = only_debt_row(&debt_payment_audit);
@@ -512,6 +515,7 @@ fn settle_bank_case(
     }];
     let mut debt_payment_audit = Vec::new();
     let mut bank_repayment_audit = Vec::new();
+    let mut issuer_repayment_audit = Vec::new();
 
     let summary = settle_due_debts_m3(DebtSettlementM3Context {
         agents: &mut agents,
@@ -522,8 +526,10 @@ fn settle_bank_case(
         issuers: &mut issuers,
         public_debt_tender: PublicDebtTender::ParAll,
         bank_repayment_tender: tender,
+        issuer_repayment_tender: IssuerRepaymentTender::FiatOnly,
         debt_payment_audit: &mut debt_payment_audit,
         bank_repayment_audit: &mut bank_repayment_audit,
+        issuer_repayment_audit: &mut issuer_repayment_audit,
     });
 
     (summary, money, banks, debts, bank_repayment_audit)

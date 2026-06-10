@@ -30,15 +30,15 @@ use crate::metrics::{
     weighted_loan_bps, MetricObservationAccumulator, MetricObservationInput,
 };
 use crate::money::{
-    BankRepaymentTender, MarketMoneyConfig, MarketMoneyState, MoneyRegime, PublicDebtTender,
-    PublicSpotTender, Regime,
+    BankRepaymentTender, IssuerRepaymentTender, MarketMoneyConfig, MarketMoneyState, MoneyRegime,
+    PublicDebtTender, PublicSpotTender, Regime,
 };
 use crate::project::{Recipe, RecipeId, Tick};
 use crate::purpose::{CreditLender, CreditSource, DebtPurpose, LoanPurpose, ProjectPlanId};
 use crate::record::{
-    BankAuditRecord, BankRepaymentAuditRecord, DebtPaymentAuditRecord, M2Record, M3Record,
-    MarketRecord, MetricObservation, MoneyAuditRecord, PaymentAuditRecord, PaymentKind,
-    RedemptionAuditRecord, RedemptionOutcome, V2Phase, V2Record,
+    BankAuditRecord, BankRepaymentAuditRecord, DebtPaymentAuditRecord, IssuerRepaymentAuditRecord,
+    M2Record, M3Record, MarketRecord, MetricObservation, MoneyAuditRecord, PaymentAuditRecord,
+    PaymentKind, RedemptionAuditRecord, RedemptionOutcome, V2Phase, V2Record,
 };
 use crate::rng::Rng;
 use crate::scenario::{
@@ -202,6 +202,7 @@ pub struct Society {
     pub payment_audit: Vec<PaymentAuditRecord>,
     pub debt_payment_audit: Vec<DebtPaymentAuditRecord>,
     pub bank_repayment_audit: Vec<BankRepaymentAuditRecord>,
+    pub issuer_repayment_audit: Vec<IssuerRepaymentAuditRecord>,
     pub barter_trades: Vec<BarterTrade>,
     pub saleability_snapshots: Vec<SaleabilitySnapshot>,
     pub v2_records: Vec<V2Record>,
@@ -237,6 +238,7 @@ pub struct Society {
     pub public_spot_tender: PublicSpotTender,
     pub public_debt_tender: PublicDebtTender,
     pub bank_repayment_tender: BankRepaymentTender,
+    pub issuer_repayment_tender: IssuerRepaymentTender,
     tick_credit_retired: Gold,
     tick_bank_credit_issued: Gold,
     tick_fiat_credit_issued: Gold,
@@ -329,6 +331,7 @@ impl Society {
             payment_audit: Vec::new(),
             debt_payment_audit: Vec::new(),
             bank_repayment_audit: Vec::new(),
+            issuer_repayment_audit: Vec::new(),
             barter_trades: Vec::new(),
             saleability_snapshots: Vec::new(),
             v2_records: Vec::new(),
@@ -363,6 +366,7 @@ impl Society {
             public_spot_tender: PublicSpotTender::ParAll,
             public_debt_tender: PublicDebtTender::ParAll,
             bank_repayment_tender: BankRepaymentTender::ParAll,
+            issuer_repayment_tender: IssuerRepaymentTender::FiatOnly,
             tick_credit_retired: Gold::ZERO,
             tick_bank_credit_issued: Gold::ZERO,
             tick_fiat_credit_issued: Gold::ZERO,
@@ -715,8 +719,10 @@ impl Society {
                 issuers: &mut self.issuers,
                 public_debt_tender: self.public_debt_tender,
                 bank_repayment_tender: self.bank_repayment_tender,
+                issuer_repayment_tender: self.issuer_repayment_tender,
                 debt_payment_audit: &mut self.debt_payment_audit,
                 bank_repayment_audit: &mut self.bank_repayment_audit,
+                issuer_repayment_audit: &mut self.issuer_repayment_audit,
             })
         };
         if let Some(snapshot) = &project_debt_payment_snapshot {
@@ -988,6 +994,9 @@ impl Society {
             }
             EventKind::SetBankRepaymentTender(policy) => {
                 self.bank_repayment_tender = policy;
+            }
+            EventKind::SetIssuerRepaymentTender(policy) => {
+                self.issuer_repayment_tender = policy;
             }
             EventKind::SetDebtDueTick { debt, due_tick } => {
                 if let Some(entry) = self.debts.iter_mut().find(|entry| entry.id == debt) {

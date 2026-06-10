@@ -155,6 +155,13 @@ pub enum BankRepaymentTender {
     BankClaimsAndSpecie,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IssuerRepaymentTender {
+    #[default]
+    FiatOnly,
+    FiatRefused,
+}
+
 impl PublicSpotTender {
     pub fn accepted_media(self) -> AcceptedMedia {
         match self {
@@ -236,6 +243,12 @@ impl BankRepaymentTender {
     }
 }
 
+impl IssuerRepaymentTender {
+    pub fn accepts_fiat(self) -> bool {
+        matches!(self, Self::FiatOnly)
+    }
+}
+
 pub fn public_spot_tender_name(tender: PublicSpotTender) -> &'static str {
     match tender {
         PublicSpotTender::ParAll => "par-all",
@@ -263,11 +276,19 @@ pub fn bank_repayment_tender_name(tender: BankRepaymentTender) -> &'static str {
     }
 }
 
+pub fn issuer_repayment_tender_name(tender: IssuerRepaymentTender) -> &'static str {
+    match tender {
+        IssuerRepaymentTender::FiatOnly => "fiat-only",
+        IssuerRepaymentTender::FiatRefused => "fiat-refused",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        bank_repayment_tender_name, public_debt_tender_name, public_spot_tender_name,
-        BankRepaymentTender, PublicDebtTender, PublicSpotTender,
+        bank_repayment_tender_name, issuer_repayment_tender_name, public_debt_tender_name,
+        public_spot_tender_name, BankRepaymentTender, IssuerRepaymentTender, PublicDebtTender,
+        PublicSpotTender,
     };
 
     #[test]
@@ -335,6 +356,28 @@ mod tests {
         assert_eq!(
             bank_repayment_tender_name(BankRepaymentTender::BankClaimsAndSpecie),
             "bank-claims-and-specie"
+        );
+    }
+
+    #[test]
+    fn issuer_repayment_fiat_only_is_default_and_formats() {
+        assert_eq!(
+            IssuerRepaymentTender::default(),
+            IssuerRepaymentTender::FiatOnly
+        );
+        assert!(IssuerRepaymentTender::FiatOnly.accepts_fiat());
+        assert_eq!(
+            issuer_repayment_tender_name(IssuerRepaymentTender::FiatOnly),
+            "fiat-only"
+        );
+    }
+
+    #[test]
+    fn issuer_repayment_fiat_refused_formats() {
+        assert!(!IssuerRepaymentTender::FiatRefused.accepts_fiat());
+        assert_eq!(
+            issuer_repayment_tender_name(IssuerRepaymentTender::FiatRefused),
+            "fiat-refused"
         );
     }
 }

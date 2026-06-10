@@ -8,10 +8,12 @@ use crate::bank::Bank;
 use crate::good::Gold;
 use crate::issuer::Issuer;
 use crate::ledger::{BankId, IssuerId, MoneyComposition, MoneySystem};
-use crate::money::{BankRepaymentTender, PublicDebtTender, Regime};
+use crate::money::{BankRepaymentTender, IssuerRepaymentTender, PublicDebtTender, Regime};
 use crate::project::Tick;
 use crate::purpose::{CreditLender, CreditSource, DebtPurpose, LoanPurpose, M2ProjectId};
-use crate::record::{BankRepaymentAuditRecord, DebtPaymentAuditRecord, DebtPaymentState};
+use crate::record::{
+    BankRepaymentAuditRecord, DebtPaymentAuditRecord, DebtPaymentState, IssuerRepaymentAuditRecord,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DebtId(pub u64);
@@ -100,8 +102,10 @@ pub struct DebtSettlementM3Context<'a> {
     pub issuers: &'a mut [Issuer],
     pub public_debt_tender: PublicDebtTender,
     pub bank_repayment_tender: BankRepaymentTender,
+    pub issuer_repayment_tender: IssuerRepaymentTender,
     pub debt_payment_audit: &'a mut Vec<DebtPaymentAuditRecord>,
     pub bank_repayment_audit: &'a mut Vec<BankRepaymentAuditRecord>,
+    pub issuer_repayment_audit: &'a mut Vec<IssuerRepaymentAuditRecord>,
 }
 
 struct BankDebtSettlementContext<'a> {
@@ -112,6 +116,24 @@ struct BankDebtSettlementContext<'a> {
     tender: BankRepaymentTender,
     audit: &'a mut Vec<BankRepaymentAuditRecord>,
     summary: &'a mut DebtSettlementSummary,
+}
+
+struct IssuerDebtSettlementContext<'a> {
+    tick: Tick,
+    money_system: &'a mut MoneySystem,
+    issuers: &'a mut [Issuer],
+    issuer_id: IssuerId,
+    tender: IssuerRepaymentTender,
+    audit: &'a mut Vec<IssuerRepaymentAuditRecord>,
+    summary: &'a mut DebtSettlementSummary,
+}
+
+struct IssuerDebtSettlementAuditContext<'a> {
+    tick: Tick,
+    issuer_id: IssuerId,
+    owed: Gold,
+    tender: IssuerRepaymentTender,
+    audit: &'a mut Vec<IssuerRepaymentAuditRecord>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1315,8 +1337,10 @@ pub fn settle_due_debts_m3(context: DebtSettlementM3Context<'_>) -> DebtSettleme
         issuers,
         public_debt_tender,
         bank_repayment_tender,
+        issuer_repayment_tender,
         debt_payment_audit,
         bank_repayment_audit,
+        issuer_repayment_audit,
     } = context;
     let mut summary = DebtSettlementSummary::default();
     for debt in debts.iter_mut() {
@@ -1353,9 +1377,19 @@ pub fn settle_due_debts_m3(context: DebtSettlementM3Context<'_>) -> DebtSettleme
                     summary: &mut summary,
                 },
             ),
-            CreditSource::FiatCredit(issuer_id) => {
-                settle_fiat_debt_m3(debt, owed, money_system, issuers, issuer_id, &mut summary)
-            }
+            CreditSource::FiatCredit(issuer_id) => settle_fiat_debt_m3(
+                debt,
+                owed,
+                IssuerDebtSettlementContext {
+                    tick,
+                    money_system,
+                    issuers,
+                    issuer_id,
+                    tender: issuer_repayment_tender,
+                    audit: issuer_repayment_audit,
+                    summary: &mut summary,
+                },
+            ),
             CreditSource::FiatFiscal(_) => {
                 debt.state = DebtState::Defaulted;
                 summary.defaulted = summary.defaulted.saturating_add(1);
@@ -1593,67 +1627,151 @@ fn bank_repayment_audit_record(
 fn settle_fiat_debt_m3(
     debt: &mut DebtContract,
     owed: Gold,
-    money_system: &mut MoneySystem,
-    issuers: &mut [Issuer],
-    issuer_id: IssuerId,
-    summary: &mut DebtSettlementSummary,
+    context: IssuerDebtSettlementContext<'_>,
 ) {
+    let IssuerDebtSettlementContext {
+        tick,
+        money_system,
+        issuers,
+        issuer_id,
+        tender,
+        audit,
+        summary,
+    } = context;
+    let mut committed_composition = MoneyComposition::default();
+    let mut committed_credit_retired = Gold::ZERO;
+
     if debt.lender != CreditLender::Issuer(issuer_id) {
         debt.state = DebtState::Defaulted;
         summary.defaulted = summary.defaulted.saturating_add(1);
         summary.unpaid = summary.unpaid.saturating_add(owed);
+        audit.push(issuer_repayment_audit_record(
+            tick,
+            debt,
+            issuer_id,
+            owed,
+            &MoneyComposition::default(),
+            Gold::ZERO,
+            tender,
+        ));
         return;
     }
+
     // Fiat-credit principal retires ONLY when fiat leaves the borrower and returns to
     // the issuer. Draw FIAT alone, never specie: specie cannot retire created fiat, so a
     // borrower holding only specie partially or fully DEFAULTS and the created fiat stays
     // in circulation as the inflation overhang. This keeps `credit_retired` meaning
-    // "money-stock contraction," matching impl-05.md's "retire the fiat principal."
-    let payment = owed.min(money_system.public_fiat(debt.borrower));
+    // "money-stock contraction," matching the concerns2 Option-A invariant.
+    let payment = if tender.accepts_fiat() {
+        owed.min(money_system.public_fiat(debt.borrower))
+    } else {
+        Gold::ZERO
+    };
     if payment > Gold::ZERO {
-        let principal_left = debt.principal.saturating_sub(debt.paid.min(debt.principal));
-        let principal_retired = principal_left.min(payment);
-        let mut staged_money = money_system.clone();
-        let mut staged_issuers = issuers.to_vec();
-        let Some(issuer_pos) = staged_issuers
-            .iter()
-            .position(|issuer| issuer.id == issuer_id)
-        else {
-            finish_settlement(debt, summary);
-            return;
-        };
-        let Some(composition) = staged_money
-            .debit_fiat_for_repayment(debt.borrower, payment)
-            .ok()
-        else {
-            finish_settlement(debt, summary);
-            return;
-        };
-        let Some(fiat_retired) = staged_money.absorb_issuer_payment(&composition).ok() else {
-            finish_settlement(debt, summary);
-            return;
-        };
-        let Some(credit_retired) = staged_issuers[issuer_pos]
-            .retire_credit_principal(principal_retired)
-            .ok()
-        else {
-            finish_settlement(debt, summary);
-            return;
-        };
-        if staged_issuers[issuer_pos]
-            .record_fiat_retirement(fiat_retired.saturating_sub(credit_retired))
-            .is_err()
+        if let Some((staged_money, staged_issuers, composition, credit_retired)) =
+            stage_issuer_fiat_repayment(debt, payment, money_system, issuers, issuer_id)
         {
-            finish_settlement(debt, summary);
-            return;
+            *money_system = staged_money;
+            issuers.clone_from_slice(&staged_issuers);
+            let paid = composition.total();
+            debug_assert_eq!(
+                paid, payment,
+                "issuer fiat-credit repayment committed amount differs from intended fiat draw"
+            );
+            debt.paid = debt.paid.checked_add(paid).unwrap_or(debt.due);
+            summary.paid = summary.paid.saturating_add(paid);
+            summary.credit_retired = summary.credit_retired.saturating_add(credit_retired);
+            committed_composition = composition;
+            committed_credit_retired = credit_retired;
         }
-        *money_system = staged_money;
-        issuers.clone_from_slice(&staged_issuers);
-        debt.paid = debt.paid.checked_add(payment).unwrap_or(debt.due);
-        summary.paid = summary.paid.saturating_add(payment);
-        summary.credit_retired = summary.credit_retired.saturating_add(credit_retired);
     }
+    let mut audit_context = IssuerDebtSettlementAuditContext {
+        tick,
+        issuer_id,
+        owed,
+        tender,
+        audit,
+    };
+    finish_issuer_debt_settlement(
+        debt,
+        summary,
+        &mut audit_context,
+        &committed_composition,
+        committed_credit_retired,
+    );
+}
+
+fn stage_issuer_fiat_repayment(
+    debt: &DebtContract,
+    payment: Gold,
+    money_system: &MoneySystem,
+    issuers: &[Issuer],
+    issuer_id: IssuerId,
+) -> Option<(MoneySystem, Vec<Issuer>, MoneyComposition, Gold)> {
+    let principal_left = debt.principal.saturating_sub(debt.paid.min(debt.principal));
+    let principal_retired = principal_left.min(payment);
+    let mut staged_money = money_system.clone();
+    let mut staged_issuers = issuers.to_vec();
+    let issuer_pos = staged_issuers
+        .iter()
+        .position(|issuer| issuer.id == issuer_id)?;
+    let composition = staged_money
+        .debit_fiat_for_repayment(debt.borrower, payment)
+        .ok()?;
+    let fiat_retired = staged_money.absorb_issuer_payment(&composition).ok()?;
+    let credit_retired = staged_issuers[issuer_pos]
+        .retire_credit_principal(principal_retired)
+        .ok()?;
+    staged_issuers[issuer_pos]
+        .record_fiat_retirement(fiat_retired.saturating_sub(credit_retired))
+        .ok()?;
+    Some((staged_money, staged_issuers, composition, credit_retired))
+}
+
+fn finish_issuer_debt_settlement(
+    debt: &mut DebtContract,
+    summary: &mut DebtSettlementSummary,
+    audit_context: &mut IssuerDebtSettlementAuditContext<'_>,
+    committed_composition: &MoneyComposition,
+    committed_credit_retired: Gold,
+) {
     finish_settlement(debt, summary);
+    audit_context.audit.push(issuer_repayment_audit_record(
+        audit_context.tick,
+        debt,
+        audit_context.issuer_id,
+        audit_context.owed,
+        committed_composition,
+        committed_credit_retired,
+        audit_context.tender,
+    ));
+}
+
+fn issuer_repayment_audit_record(
+    tick: Tick,
+    debt: &DebtContract,
+    issuer_id: IssuerId,
+    owed: Gold,
+    composition: &MoneyComposition,
+    credit_retired: Gold,
+    tender: IssuerRepaymentTender,
+) -> IssuerRepaymentAuditRecord {
+    debug_assert!(composition.claims.is_empty());
+    debug_assert_eq!(composition.specie, Gold::ZERO);
+    IssuerRepaymentAuditRecord {
+        tick: tick.0,
+        debt: debt.id.0,
+        borrower: debt.borrower,
+        issuer: issuer_id,
+        owed,
+        paid: composition.total(),
+        remaining: debt.remaining_due(),
+        public_fiat: composition.fiat,
+        public_specie: composition.specie,
+        credit_retired,
+        tender,
+        state: debt_payment_state(debt.state),
+    }
 }
 
 fn validate_bank_debt_payment(
@@ -1788,7 +1906,9 @@ mod tests {
     use crate::good::{Gold, Horizon, Stock, GOLD};
     use crate::issuer::{Issuer, IssuerPolicy};
     use crate::ledger::{BankId, IssuerId, MoneySystem};
-    use crate::money::{BankRepaymentTender, PublicDebtTender, Regime, ReserveRatioBps};
+    use crate::money::{
+        BankRepaymentTender, IssuerRepaymentTender, PublicDebtTender, Regime, ReserveRatioBps,
+    };
     use crate::project::Tick;
     use crate::purpose::{CreditLender, CreditSource, DebtPurpose, LoanPurpose};
     use crate::report::render_loan_tape;
@@ -1803,6 +1923,7 @@ mod tests {
     ) -> DebtSettlementSummary {
         let mut debt_payment_audit = Vec::new();
         let mut bank_repayment_audit = Vec::new();
+        let mut issuer_repayment_audit = Vec::new();
         super::settle_due_debts_m3(DebtSettlementM3Context {
             agents,
             debts,
@@ -1812,8 +1933,10 @@ mod tests {
             issuers,
             public_debt_tender: PublicDebtTender::ParAll,
             bank_repayment_tender: BankRepaymentTender::ParAll,
+            issuer_repayment_tender: IssuerRepaymentTender::FiatOnly,
             debt_payment_audit: &mut debt_payment_audit,
             bank_repayment_audit: &mut bank_repayment_audit,
+            issuer_repayment_audit: &mut issuer_repayment_audit,
         })
     }
 

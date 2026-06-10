@@ -4,7 +4,9 @@ use praxsim_core::cantillon::CantillonRoute;
 use praxsim_core::good::{Gold, GoodId, Horizon, Stock, GOLD};
 use praxsim_core::issuer::Issuer;
 use praxsim_core::ledger::{BankId, MoneySystem};
-use praxsim_core::money::{BankRepaymentTender, PublicDebtTender, PublicSpotTender};
+use praxsim_core::money::{
+    BankRepaymentTender, IssuerRepaymentTender, PublicDebtTender, PublicSpotTender,
+};
 use praxsim_core::project::Tick;
 use praxsim_core::purpose::{CreditLender, CreditSource, DebtPurpose};
 use praxsim_core::record::{DebtPaymentAuditRecord, DebtPaymentState};
@@ -224,6 +226,7 @@ fn par_all_commodity_debt_settlement_stays_legacy() {
     let mut issuers: Vec<Issuer> = Vec::new();
     let mut debt_payment_audit = Vec::new();
     let mut bank_repayment_audit = Vec::new();
+    let mut issuer_repayment_audit = Vec::new();
 
     let summary = settle_due_debts_m3(DebtSettlementM3Context {
         agents: &mut agents,
@@ -234,8 +237,10 @@ fn par_all_commodity_debt_settlement_stays_legacy() {
         issuers: &mut issuers,
         public_debt_tender: PublicDebtTender::ParAll,
         bank_repayment_tender: BankRepaymentTender::ParAll,
+        issuer_repayment_tender: IssuerRepaymentTender::FiatOnly,
         debt_payment_audit: &mut debt_payment_audit,
         bank_repayment_audit: &mut bank_repayment_audit,
+        issuer_repayment_audit: &mut issuer_repayment_audit,
     });
 
     assert_eq!(summary.settled, 1);

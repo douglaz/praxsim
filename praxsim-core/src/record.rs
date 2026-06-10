@@ -2,9 +2,10 @@
 
 use crate::agent::{AgentId, Role};
 use crate::good::{Gold, GoodId};
-use crate::ledger::BankId;
+use crate::ledger::{BankId, IssuerId};
 use crate::money::{
-    BankRepaymentTender, PublicDebtTender, PublicSpotTender, Regime, ReserveRatioBps,
+    BankRepaymentTender, IssuerRepaymentTender, PublicDebtTender, PublicSpotTender, Regime,
+    ReserveRatioBps,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -300,6 +301,22 @@ pub struct BankRepaymentAuditRecord {
     pub public_specie: Gold,
     pub credit_retired: Gold,
     pub tender: BankRepaymentTender,
+    pub state: DebtPaymentState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IssuerRepaymentAuditRecord {
+    pub tick: u64,
+    pub debt: u64,
+    pub borrower: AgentId,
+    pub issuer: IssuerId,
+    pub owed: Gold,
+    pub paid: Gold,
+    pub remaining: Gold,
+    pub public_fiat: Gold,
+    pub public_specie: Gold,
+    pub credit_retired: Gold,
+    pub tender: IssuerRepaymentTender,
     pub state: DebtPaymentState,
 }
 
