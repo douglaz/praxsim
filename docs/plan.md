@@ -1,0 +1,760 @@
+# Spec: `praxsim` — a praxeology-consistent agent-based society simulator (Rust CLI)
+
+## Context
+
+The goal is a Rust CLI that simulates a whole society **from the bottom up**, consistent with
+Austrian praxeology as set out in Rothbard's *Man, Economy, and State* (the wiki at
+`~/p/galtland-wiki-index`, topic `austrian-economics`, plus the `praxeology`,
+`austrian-business-cycle-theory`, `credit-expansion-dynamics`,
+`monetary-aggregates-and-credit-expansion`, `hard-money`,
+`mises-on-capital-consumption`, and Salerno's True Money Supply reference).
+
+We start from the **Crusoe model** (one acting man, labor + nature → capital → consumer goods;
+MES Ch.1 §9), let it **grow** into a society of many acting men with division of labor, money,
+capital, and a time market, and then run the headline experiment: **the end of the gold standard
+— fiat money issuance and what it does to the economy** (the Austrian boom→bust→capital-consumption
+chain, plus the Cantillon redistribution).
+
+A prior project, `~/projects/galtsim`, already models this causal chain but **aggregately**
+(formula-driven: it solves `saving_fraction(r) = investment_fraction(r)` by bisection and imputes a
+price level from the equation of exchange). The user explicitly does **not** want that as the
+template. `praxsim` is the photographic negative: every price and the interest rate are **realized
+from actual trades between individual agents**, never computed by an aggregate response function.
+galtsim is reused only for its dependency-free scaffolding (RNG, TOML-subset parser, sparkline
+renderers, CLI skeleton, invariant-test style) — never its economics.
+
+### Decisions locked with the user
+- **Markets: fully emergent / purist.** No aggregate equations anywhere. Agents post bids/asks to
+  per-good order books; prices are realized trades; interest is the realized agio of present-for-future
+  goods. Design explicitly *against* galtsim's `saving_fraction(r)` / `investment_fraction(r)` / `bisect`.
+- **Growth path: Crusoe first, society second.** M0 is an autarky harness for action, labor/leisure,
+  saving, capital formation, and capital conversion. M1 deliberately designates **gold** as the money
+  good so a small market society can be tested without first solving money emergence.
+- **Money: phased.** M1 gold is a chosen commodity-money role, not a claim that money has already
+  emerged Mengerianly. The gold→fiat transition is a scenario event. v2 retrofits endogenous
+  **Mengerian** money emergence behind a `MoneyRegime` trait so it can slot in without rewrites.
+- **Success: phased.** **M0** = Crusoe/autarky kernel. **M1** = designated-gold market society.
+  **M2** = time market and capital structure. **M2.5** = ordinal project-bundle appraisal under
+  sound commodity money. **M3** = banking, fiat, ABCT, and invariant tests.
+  **M4** = quantitative instrument (Gini/Lorenz, sectoral prices, unemployment proxy, parameter sweeps,
+  rich export).
+
+---
+
+## Core design principle: ordinal scales primary, money calculation derived
+
+This is the crux that keeps the whole model coherent and praxeologically honest.
+
+- **Value is ordinal.** Each agent holds a **value scale**: a strictly-ranked list of *wants*, each
+  being one end served by one marginal unit of a means at a given time-horizon (Now / Later). The
+  *n*-th unit of a good serves the highest-ranked still-unsatisfied want it can serve — that **is** the
+  law of diminishing marginal utility, with no utility number ever summed. **Time preference is
+  structural**: a present-oriented man simply ranks "bread now" above "bread later." There is no `θ`
+  parameter and no cardinal utility field anywhere in household logic.
+- **Money prices are the bridge.** An agent's gold-denominated reservation bid/ask is found by an
+  **ordinal rank-walk against its own gold-wants** (gold is on the scale too, because gold buys future
+  wants). The realized market price emerges between the marginal pairs. This is the *only* bridge from
+  ordinal value to money, and it is the same machinery for households and entrepreneurs.
+- **Entrepreneurial calculation in money is correct, not a cheat.** Rothbard's capitalist *calculates
+  in money*: he compares present gold outlay to expected future gold revenue and requires a premium
+  (the agio). An entrepreneur evaluating a roundabout project uses a per-agent `AgioSchedule`: a
+  reservation-quote surface derived by ordinal rank-walks between present-money wants and future-money
+  wants at specific horizons and quantities. There is no scalar free knob. Reports may render an
+  implied per-tick rate for one quoted horizon/quantity or one realized trade, but decisions consume
+  reservation quotes such as `present_value(future_gold, horizon, qty)`.
+- **The economy-wide interest rate is measured, never set.** It is the realized spread in intertemporal
+  exchanges: completed project spreads, cleared present-for-future loan trades, and factor/product
+  spreads (§ Time market). `AgioSchedule` only influences *individual* reservation prices; aggregate
+  rates and the `natural_rate_proxy` are emergent statistics in read-only metrics.
+
+Hard prohibitions (enforced by code review + module boundaries):
+- No `fn(r) -> quantity` response functions; no `sigmoid`/`bisect`-to-clear; no equation-of-exchange
+  price level fed back into decisions; no stored "structure of production" vector you can assign.
+- Any aggregate (CPI, structure length, Gini, realized interest, `natural_rate_proxy`) lives in a
+  **read-only `report`/`metrics` module** that the decision and market-clearing modules **may not
+  import** — so a decision can never depend on a precomputed aggregate. The compiler enforces purism.
+
+---
+
+## Workspace & module layout
+
+Two-crate split (mirrors `~/p/cyberkrill`: `*-core` holds all logic + tests, thin `*` binary holds
+arg-parsing/output). Proposed at `~/p/praxsim/` (name adjustable):
+
+```
+praxsim/
+  Cargo.toml                 # [workspace] resolver = "2"
+  README.md
+  praxsim-core/              # all simulation logic + tests (pure std)
+    Cargo.toml               # serde only behind optional feature "export-serde" (M4)
+    src/
+      lib.rs                 # pub mod re-exports + GLOSSARY (printed by `explain`)
+      rng.rs                 # xorshift64* — ported verbatim from galtsim src/num.rs
+      good.rs                # GoodId, Horizon, Gold (fixed-point money), FactorKind, GOLD const
+      agent.rs               # Agent, Want (ordinal scale), reservation_bid/ask, decide(), AgioSchedule derivation
+      market.rs              # Order, OrderBook (BTreeMap ladders), CDA matching, Trade, TTL/expiry
+      expect.rs              # PriceBelief — adaptive EMA expectations (NOT rational)
+      project.rs             # Project, ProjectState, Convertibility, FactorDraw, advance/abandon
+      timemarket.rs          # factor + loan auctions; realized agio; NaturalRateEstimator inputs
+      money.rs               # MoneyRegime trait + DesignatedMoney (v1 gold); MarketView/TimeMarketView ifaces
+      ledger.rs              # BaseLedger + ClaimsLedger; TMS snapshots; exact conservation checks
+      bank.rs                # Bank: reserves/deposits/time-deposits/loans; demand claims; commodity vs circulation credit
+      issuer.rs              # State/Issuer: Regime ladder (SoundGold→Fractional→Suspended→Fiat); fiat issuance
+      cantillon.rs           # routes new money to NAMED first-receiver agents (real flow, not a price lag)
+      sim.rs                 # the per-period engine (tick loop); owns the world; emits Record
+      record.rs              # Record (per-period observable snapshot) + Phase (measured, never set)
+      scenario.rs            # Scenario struct + TOML-subset parser + builtins (ported from galtsim)
+      report.rs              # sparkline/triangle/phase-timeline/csv/json renderers (ported from galtsim)
+      metrics.rs             # (M4) Gini/Lorenz, sectoral price dispersion, unemployment proxy
+      sweep.rs               # (M4) deterministic parameter-sweep driver
+    tests/
+      invariants.rs          # the cross-cutting invariant suite (the M3 definition-of-done)
+  praxsim/                   # thin CLI binary `prax`
+    Cargo.toml
+    src/main.rs              # run/scenarios/explain/help (+ M4: sweep/metrics); flag parsing; output dispatch
+  scenarios/                 # authored .toml mirroring the builtins
+```
+
+**Dependencies.** `praxsim-core` is **pure `std`** for the kernel, RNG, parser, and hand-rolled
+CSV/JSON (galtsim's stance — builds offline, fully deterministic, no hidden hashmap order). `serde` +
+`serde_json` only behind a non-default `export-serde` feature for M4 rich export. No `clap` in v1
+(hand-rolled `take()` dispatch over 4 subcommands). No external RNG crate (xorshift64* is integer-only
+and cross-platform reproducible).
+
+**Determinism strategy (load-bearing).**
+1. **Integer money.** `Gold(u64)` fixed-point (smallest unit = a "grain"; e.g. 1 oz = 1000 grains).
+   All balances and the conservation invariant are *exact*. Prices/rates are realized `f64` ratios but
+   **money stocks are never floats** (the sharpest departure from galtsim's all-`f64` money).
+2. **No `HashMap` in logic.** Agents/orders live in `Vec`s indexed by `AgentId(u32)`; maps are `BTreeMap`.
+   Order books are price-then-`seq` ordered `BTreeMap` ladders.
+3. **One seed → one `Rng`**, threaded explicitly, consumed in fixed order during world generation only
+   (not in the hot loop). Agent activation is always `agent.id` order; a global monotonic `seq` orders
+   order arrival; all ties broken deterministically.
+4. **Golden test.** A fixed scenario+seed hashes its `Record` series to a stored value (regression guard).
+   Hash only integer fields (or floats rounded to fixed decimals): realized rates/agios use `powf`, whose
+   last bits vary across libm builds, so a raw f64 hash would be falsely fragile. (M0 Records are all
+   integer and hash directly.)
+
+---
+
+## Core data model
+
+### The acting man and the ordinal value scale (`agent.rs`, `good.rs`)
+
+```rust
+pub struct GoodId(pub u16);            pub const GOLD: GoodId = GoodId(0); // money/numeraire (v1)
+pub enum Horizon { Now, Next, Later(u8) }
+pub struct Gold(pub u64);              // integer fixed-point money quantity (grains)
+
+pub enum MoneyBalance {
+    Specie(Gold),
+    DemandClaim { bank: BankId, amount: Gold },
+    Fiat(Gold),
+}
+
+pub struct AgioQuote { pub present: Gold, pub future: Gold, pub horizon: Horizon }
+pub struct AgioSchedule { /* derived from ordinal scale; no primitive utility or scalar rate */ }
+
+/// One end on the value scale: the want one marginal unit of `kind@horizon` serves.
+/// Lower index in the scale Vec == more urgent. NO cardinal magnitude — only list position.
+/// Leisure is a first-class want (so labor supply is emergent), per the M0 kernel's WantKind.
+pub enum WantKind { Good(GoodId), Leisure }
+pub struct Want { pub kind: WantKind, pub horizon: Horizon, pub need_qty: u32, pub satisfied: bool }
+
+pub struct Agent {
+    pub id: AgentId,
+    pub scale: Vec<Want>,        // strict descending urgency; diminishing-MU baked in by listing each unit
+    pub stock: Vec<u32>,         // physical goods held per GoodId; money balances are separate
+    pub money: Vec<MoneyBalance>,// spendable specie/claims/fiat; all ultimately ledger-accounted
+    pub income: Vec<u32>,        // flow endowment produced each tick (incl. labor-hours)
+    pub expect: Vec<PriceBelief>,// per-good adaptive price expectation
+    pub roles: Roles,           // may be worker / landowner / capitalist simultaneously
+    pub agio: AgioSchedule,      // derived present-vs-future money quote surface; not a knob
+}
+```
+
+Reservation prices are derived by an integer **rank-walk** (no utility math): the reservation bid for a
+unit of X is the largest gold spend `p` such that the X-want gained is still ranked above the lowest
+gold-want surrendered at spend `p`. Symmetric for asks. Leisure is a `Want` like any other, so **labor
+supply is emergent** (an agent works only when the gold-want gained outranks the leisure-want given up)
+— there is no labor-supply elasticity formula.
+
+`AgioSchedule` is a cached set of ordinally derived reservation quotes, not cardinal utility. A project
+or loan decision asks questions like `present_value(future_gold, horizon, qty)` or
+`acceptable_future_claim(present_gold, horizon)`. Compact rate displays are derived after the fact from
+one quote or one realized trade.
+
+### Per-good market: continuous double auction (`market.rs`)
+
+```rust
+pub struct Order { pub agent: AgentId, pub side: Side, pub good: GoodId,
+                   pub limit: Gold, pub qty: u32, pub seq: u64, pub expires_tick: u64 }
+pub struct OrderBook {       // one per non-money good; gold is the unit of account
+    pub bids: BTreeMap<(Reverse<Gold>, u64), Order>,   // best (highest) price, then time priority
+    pub asks: BTreeMap<(Gold, u64), Order>,            // best (lowest) price, then time priority
+    pub tape: Vec<Trade>,                               // realized trades this tick (price discovery + reporting)
+}
+pub struct Trade { pub good: GoodId, pub buyer: AgentId, pub seller: AgentId, pub price: Gold, pub qty: u32 }
+```
+
+Matching is price-then-`seq` priority. **Realized price = the resting (passive) order's limit** (the one
+fact both parties consented to; the aggressor's surplus is its gain from trade, never observed). Orders
+are GTC-with-TTL (rest 3–5 ticks → liquidity depth → convergence); agents cancel-and-repost when their
+reservation moves. Guards: skip self-trades (`buyer==seller`), reserve gold per outstanding bid (no
+insolvent fills), purge expired orders at tick start.
+
+### Expectations (`expect.rs`) — adaptive, not rational
+
+```rust
+pub struct PriceBelief { pub expected: Gold, pub step: Gold, pub last_seen: u64 }
+```
+
+Per-agent EMA toward realized prices (integer math), with a **per-tick `step` clamp**. Expectations shade
+only *order placement* (`bid = min(reservation, expected+step)`, `ask = max(reservation, expected-step)`);
+they can never push an agent to trade against its own value scale. That single invariant — placement
+shaded by expectations, but hard-bounded by the ordinal reservation — is what makes a purist CDA
+*converge* toward the marginal-pair zone instead of running away or descending into noise.
+
+### Capital & the structure of production (`project.rs`)
+
+**There is no stage vector.** The structure of production **is** the live set of `Project`s; "stages" and
+"structure length" are *derived statistics* (`fn(&[Project]) -> _`), never stored or assigned.
+
+```rust
+pub struct Project {
+    pub id: ProjectId, pub owner: AgentId, pub line: GoodId,
+    pub started_at: Tick, pub period_len: u32, pub maturity: Tick,   // roundaboutness = waiting time
+    pub input_plan: Vec<FactorDraw>,    // labor/land needed each tick of life (long plan = higher-order)
+    pub advanced_gold: Gold,            // present goods the capitalist has advanced (cost basis)
+    pub embodied: f64,                  // physical good-in-process accumulated
+    pub expected_yield: f64, pub expected_unit_price: f64,  // entrepreneur's forecast at start
+    pub convertibility: Convertibility, // salvage fraction + redeployable lines (drives malinvestment loss)
+    pub depreciation_per_tick: f64,
+    pub state: ProjectState,            // Forming | Mature | Sold | Abandoned
+}
+```
+
+An entrepreneur **starts/continues/abandons** by comparing present gold forgone to the present value of
+expected future product through *his own* `agio.present_value(...)` quotes and agent-specific forecast
+confidence — reading **realized** factor/product prices, never a global `r`. He abandons a project when
+finishing it is worth less than salvaging it now; the non-convertible remainder written off **is capital
+consumed**. No threshold constant — the cutoff is endogenous in current prices and the agent's own
+reservation schedule.
+
+### Money / banking / fiat (`money.rs`, `ledger.rs`, `bank.rs`, `issuer.rs`, `cantillon.rs`)
+
+```rust
+pub trait MoneyRegime {                 // v1 designates gold; v2 = MengerianEmergence slots in here
+    fn money_good(&self) -> Option<GoodId>;
+    fn saleability(&self, g: GoodId) -> f64;     // v1: 1.0 for gold, 0 else; v2: from realized acceptance
+    fn observe(&mut self, m: &dyn MarketView);   // v1 no-op
+}
+
+pub struct BaseLedger {
+    commodity_base: Gold,       // physical gold stock controlled by agents, banks, issuers, mines
+    fiat_base: Gold,            // unbacked base units issued under Fiat/Suspended regimes
+}
+
+pub struct ClaimsLedger {
+    demand_claims: Gold,        // notes/deposits spendable on demand by non-bank holders
+    fiduciary: Gold,            // demand claims not backed by reserves; circulation credit
+    time_deposits: Gold,        // credit claims, excluded unless demand-redeemable by scenario rule
+}
+
+pub struct MoneyStock {
+    public_specie: Gold,        // specie held by agents, not bank reserves
+    public_fiat: Gold,          // fiat held by agents
+    demand_claims: Gold,        // spendable bank notes/deposits held outside banks
+    bank_reserves: Gold,        // reported for backing, excluded from TMS while backing claims
+}
+
+pub struct Bank {                       // reserve_ratio = 1.0 => 100% reserve => CANNOT create fiduciary media
+    reserves: Gold, deposits: Gold, time_deposits: Gold, loans_outstanding: Gold,
+    fiduciary_issued: Gold, reserve_ratio: f64, convertible: bool,
+}
+// originate(from_savings, from_fiat): only `from_fiat` calls ClaimsLedger::issue_fiduciary — the clean
+//   encoding of commodity-credit (cycle-neutral) vs circulation-credit (the cycle engine).
+// repay(): retires the fiduciary portion (TMS contracts on the bust side).
+
+pub enum Regime { SoundGold, FractionalConvertible, SuspendedConvertibility, Fiat } // the gold→fiat ladder
+```
+
+Physical conservation and spendable money are different assertions. Commodity base conservation checks
+`public_specie + bank_reserves + issuer_vault + mined_unissued == commodity_base`. The TMS snapshot follows
+Rothbard/Salerno-style money proper: public specie + public fiat + demand claims held by non-bank agents;
+bank reserves are backing assets, not extra spendable public money. Time deposits are credit instruments
+and stay outside TMS unless a scenario explicitly makes them demand-redeemable.
+
+**Source of truth.** `BaseLedger` and `ClaimsLedger` are the only authoritative mutable money state;
+`MoneyStock` is a derived per-tick snapshot built from them for reporting (never written back).
+`ClaimsLedger.fiduciary` is the unbacked portion of `demand_claims` (the part exceeding bank reserves),
+kept as its own counter so issuance/retirement is explicit — assert `fiduciary <= demand_claims` every
+tick to catch double-counting.
+
+The **Cantillon router** credits newly created money or claims to **specific named first-receiver agents**
+(borrowers in a sector, named state contractors, or a per-capita helicopter control) and tags their
+`receipt_period`. Those agents then bid into the *same order books*, so the price increases fall first on
+the goods they buy — **the Cantillon redistribution emerges from realized trades and is measurable as a
+real-wealth delta**, not coded as a price-index lag.
+
+---
+
+## The period (tick) loop (`sim.rs`)
+
+Fixed phase order; all agent loops iterate in `agent.id` order; one global `seq` orders arrivals.
+
+```
+tick(t):
+  A. apply scenario events  → flip Regime / reserve ratio; compute net-new money this period
+  B. route BASE/FISCAL money → CantillonRouter credits NAMED helicopter/contractor recipients (real flow),
+                                tags receipt_period. Circulation credit is NOT routed here — it is
+                                originated inside the loan market (H), where the borrowers ARE the first receivers.
+  C. endowment/production    → add income to stock; perish/depreciate Forming projects
+  D. expire stale orders; recompute scale satisfaction (diminishing-MU walk); recompute each AgioSchedule
+  E. project planning        → capitalists post factor bids from own agio + realized/expected prices
+  F. factor market           → labor/land/capital-good bids fill; projects start/advance/abandon from fills and salvage
+  G. consumer-good markets    → matured products + consumer demand clear on the CDA; spot prices realized
+  H. loan market             → freeze the in-tick natural_rate_proxy snapshot FIRST; then originate
+                                fiduciary/fiat credit AS loans to borrowers (the Cantillon first receivers)
+                                and clear: present gold ↔ future-gold IOUs; realized loan rate read off cleared loans
+  I. update expectations from this tick's realized tape
+  J. MEASURE (read-only)     → emergent pure rate (weighted realized agio), natural_rate_proxy, market-rate gap, TMS, structure
+                                length, malinvestment, capital consumed, Cantillon early/late real wealth → Record
+```
+
+Note phases E–H are all just order-book/auction clearing; the engine **reads** realized rates and prices,
+it never solves for them. `Phase` (Coordinated/Boom/Peak/Bust/Recovery) is *detected* from measured
+quantities for display — it is not a state the engine sets.
+
+### Natural-rate proxy (`timemarket.rs`, `metrics.rs`)
+
+The simulator needs a measurable benchmark for ABCT without smuggling in a global rate setter.
+Two benchmarks, with different fidelity:
+
+1. **In-tick proxy (cheap live indicator).** At the top of the loan-market phase (tick step H),
+   *before* any bank- or fiat-created credit orders enter, build an organic time-market snapshot from
+   agents' current `AgioSchedule`s and existing commodity-credit offers, and clear it as a
+   measurement-only book; its intersection is `natural_rate_proxy`. CAVEAT: agents' schedules already
+   embed the cumulative effect of prior injections (past Cantillon receipts have shifted their balances
+   and ranks), so this proxy *drifts with the distortion* and will understate the gap exactly when
+   issuance has been running for a while. Use it for live display, not as the authoritative ABCT signal.
+2. **Market rate:** after all actual orders — including bank-created circulation credit or fiat-routed
+   credit — the realized present-for-future trades produce `market_rate`.
+3. **Gap:** `gap = natural_rate_proxy - market_rate`. A positive sustained gap is the live ABCT warning.
+4. **Shadow counterfactual (authoritative).** Replay the same seed/events with fiduciary and fiat credit
+   disabled; the rate that clears voluntary saving in that clean run is the true natural rate. The
+   invariant tests that turn on a rate gap (sound-money control, fiduciary-opens-a-gap,
+   suspension-widens-the-gap) assert against THIS counterfactual, not the contaminated in-tick proxy;
+   the proxy is in turn validated by checking it tracks the counterfactual in sound-money runs.
+
+Decision modules cannot import `NaturalRateEstimator` or read either benchmark; both are metrics-only.
+
+---
+
+## How each Austrian mechanism emerges (not formula-driven)
+
+- **Pure rate of interest** = measurement of *realized* per-tick agios on completed projects
+  (`(sale_gold/advanced_gold)^(1/period_len) − 1`) and cleared present-for-future loan trades.
+  `natural_rate_proxy` is a separate organic time-market measurement taken before fiduciary/fiat credit
+  enters the tick. Arbitrage (entrepreneurs entering high-spread buckets, bidding up their factors,
+  bidding down their products) compresses cross-sectional agio dispersion toward a common rate — the ERE
+  is the *reference*, never reached.
+- **Structure of production** grows from a Crusoe-like start: with no price history, only short projects
+  are evaluable; as they complete and post realized prices, longer projects become evaluable and new
+  saving lengthens the structure. Length stays multi-modal because heterogeneous agio schedules put
+  patient men at the long end and impatient men at the short end — no imposed stage weights.
+- **Credit expansion → boom.** A `set_reserve_ratio`/`fiduciary_expansion` event lets banks create
+  circulation credit and offer present-money loans below the organic proxy. Early-receiver capitalists bid
+  up factors and the realized loan/factor spread is pushed below `natural_rate_proxy` (a measured **gap**).
+  Longer projects now pencil out; many men independently start them → the *measured* structure lengthens.
+- **Bust → capital consumption.** A `stop` event halts net issuance; loans roll off or are called
+  (fiduciary retires, spendable claims contract); market rates reassert toward the organic proxy; the
+  *correlated* forecast error is revealed; entrepreneurs abandon the long projects; non-convertible
+  embodied capital is **consumed**; measured structure shortens. The bust is a *cluster of
+  individually-rational abandonments*, not a global trigger.
+- **Cantillon effect** is a real money/claim flow to named agents who spend into the books first (above).
+- **Economic calculation degrades under fiat**: the dispersion between agents' expected and realized
+  project P&L (and the volume of investments that turn unprofitable when market rates reassert toward the
+  organic proxy) is strictly larger in fiat runs than in the sound-money control.
+- **Fiat base vs fiat credit.** Base printing alone does not mechanically create the ABCT bust. A fiscal
+  or helicopter injection isolates Cantillon redistribution. The boom/bust channel appears when fiat or
+  unbacked claims enter through loan/factor markets and push `market_rate` below `natural_rate_proxy`.
+- **Hard vs soft money**: gold has near-zero mining flow (high stock-to-flow); fiat prints base costlessly
+  (≈∞ flow) → larger spendable-money growth variance and larger basket-specific relative-price dispersion.
+
+---
+
+## The gold→fiat experiment, scenarios & CLI
+
+The headline experiment is a **regime ladder**, runnable as separate scenarios or as events that flip the
+regime mid-timeline:
+
+1. `sound-money-100pct` — `SoundGold`, `reserve_ratio = 1.0`. **Control**: realized market rate ≈
+   `natural_rate_proxy`, zero fiduciary, no boom/bust.
+2. `fractional-reserve` — event drops `reserve_ratio` (→ `FractionalConvertible`): fiduciary appears, gap
+   opens, boom begins; redemption still leashes issuance.
+3. `suspension-of-convertibility` — event → `SuspendedConvertibility`: redemption leash cut → wider gap.
+4. `fiat-credit-expansion` — event → `Fiat`: issuer/banks create unbacked spendable money routed to
+   borrowers or bank reserves that enable circulation credit; held until a `stop` → rates reassert toward
+   the proxy → bust → capital consumed.
+5. `fiat-fiscal-cantillon` — event → `Fiat`: issuer prints to contractors or helicopter recipients with
+   **no** loan-market suppression, isolating redistribution from the cycle channel.
+6. `cantillon-isolation` — a single narrow injection with **no** rate suppression and no repeated issuance,
+   useful as the minimal redistribution test.
+
+**Scenario format** — galtsim's TOML-subset parser, verbatim in structure (comment-strip, `key=value`,
+repeated `[[event]]`, **unknown-key-is-an-error**), with a money-aware key set:
+`population, seed, periods, gold_stock, endowment_mean, endowment_sd, money_good, reserve_ratio,
+convertible, regime, mining_per_period`, and event modes
+`set_regime | set_reserve_ratio | fiduciary_expansion | fiat_print | bank_quote_spread | stop` plus a
+`recipients = "sector:capital_goods" | "agents:3,7,42" | "helicopter"` Cantillon entry-point. `bank_quote_spread`
+is a bank limit-price policy relative to its own funding/reserve conditions, not a global market-rate
+setter; it exists for stress scenarios and still clears only through actual loan orders.
+
+**CLI** `prax` (mirrors galtsim's `galt`): `run <scenario> [-p N][-s SEED][-f table|csv|json][-o FILE]`,
+`scenarios`, `explain`, `help`. M4 adds `sweep <scenario> --vary k=v1,v2,...` and `metrics <scenario>`.
+Output reuses galtsim's three formats (sparklines + Hayekian-triangle snapshots + phase timeline for
+`table`); a `--tape` mode dumps every `Trade` and a `--scale AGENTID` mode dumps one agent's value scale
+and its reservation prices, so **every printed price is auditable back to a real bilateral trade and every
+order back to an ordinal rank**.
+
+---
+
+## Invariant test suite (`tests/invariants.rs`) — the M3 definition of done
+
+Philosophy: **assert the direction and the causal chain, never the magnitude** — signs, monotone
+relations, presence/absence of phases. The one exception is **exact integer money conservation**.
+
+1. `money_is_conserved` — every tick, physical base and spendable claims both reconcile: public specie +
+   bank reserves + issuer vault + mined-unissued stock equals `BaseLedger.commodity_base`; fiat base is
+   exactly issued minus retired; TMS includes public specie, public fiat, and non-bank demand claims, but
+   excludes bank reserves backing those claims. Exact integer equality.
+2. `sound_money_has_no_cycle` (control) — 100% reserve: no sustained positive
+   rate gap vs the credit-disabled shadow counterfactual, `fiduciary == 0`, `capital_consumed == 0`, no `Bust`. True
+   *by construction* (`lending_capacity_fiduciary()==0`).
+3. `commodity_credit_is_cycle_neutral` — fractional reserve but lending only real `time_deposits` (zero
+   circulation credit): fiduciary flat, no sustained positive gap, no bust. Proves the commodity- vs
+   circulation-credit distinction.
+4. `fiduciary_expansion_opens_a_rate_gap` — mid-boom `market_rate` falls below the shadow-counterfactual
+   natural rate, `gap > 0`, fiduciary rose.
+5. `expansion_then_stop_busts_and_consumes_capital` — structure length peaks (boom) → `any(Bust)` →
+   `capital_consumed > 0` → spendable claims contract as fiduciary retires.
+6. `cantillon_early_receivers_gain_real_wealth_vs_late` — by `receipt_period` cohort, Δreal-wealth
+   measured against each cohort's *own* realized basket has early > late. Read from realized prices, no
+   lag formula or single CPI.
+7. `fiat_fiscal_injection_does_not_force_bust` — fiscal/helicopter injection with no loan-market
+   suppression changes relative prices and wealth distribution but does not mechanically trigger
+   `capital_consumed > 0` or `Bust`.
+8. `calculation_degrades_under_fiat` — fiat run's expected-vs-realized P&L error metric strictly exceeds the
+   sound run's.
+9. `hard_vs_soft_money` — fiat run's spendable-money growth variance and basket-specific relative-price
+   dispersion strictly exceed the gold run's.
+10. `fractional_then_suspension_widens_gap` — gap (vs the shadow counterfactual) under `Suspended` >
+    gap under `FractionalConvertible`.
+11. `golden_series_is_stable` — fixed scenario+seed hashes the `Record` series to a stored value.
+
+Plus inline `#[cfg(test)]` unit tests: `rng_is_deterministic`, `reservation_bid_respects_scale`,
+`agio_schedule_respects_ordinal_scale`, `cda_matches_at_resting_limit`, `no_self_trades`,
+`bank_claims_spend_like_money`, `base_ledger_excludes_bank_reserves_from_tms`,
+`natural_rate_proxy_excludes_fiduciary_orders`, `hundred_pct_reserve_lends_no_fiduciary`,
+`repayment_retires_fiduciary`, `parses_minimal_scenario`, `rejects_unknown_key`,
+`structure_length_is_derived_not_stored`.
+
+---
+
+## Milestones
+
+### M0 — Crusoe/autarky kernel
+Build order: workspace + `rng.rs` + `good.rs` + `record.rs`; `agent.rs` ordinal scale, labor/leisure,
+diminishing marginal utility, saving, capital formation, project conversion/salvage, and abandonment.
+No money, no market, no banking.
+**DoD:** deterministic Crusoe scenarios show higher-order capital formation from saving and real capital
+consumption from abandoned non-convertible projects.
+
+### M1 — designated-gold market society
+Add gold balances, `MoneyRegime::DesignatedMoney`, reservation bid/ask rank-walks, `market.rs` CDA,
+`expect.rs`, simple projects, realized prices, first `prax run`, `scenarios`, `explain`, and `help`.
+Gold is designated as the money good here; true barter-to-money emergence waits for v2.
+**DoD:** a small deterministic society discovers prices through order books; every price can be traced to
+a bilateral trade and every order to an ordinal reservation.
+
+### M2 — time market and capital structure
+Add `AgioSchedule`, present-for-future loan orders, factor auctions, project P&L, `NaturalRateEstimator`,
+commodity credit from real savings, structure-length metrics, and the sound-money controls.
+**DoD:** `prax run sound-money-100pct` shows no sustained positive gap, zero fiduciary, no bust, and no
+capital consumption from a credit cycle.
+
+### M2.5 — ordinal project-bundle appraisal
+Add `ProjectPlanId`, project-purpose loan/debt metadata, project-funding reservations, and a pure
+`bundle.rs` appraisal that compares baseline vs borrow/build/sell/repay temporal endowments without
+calling scalar `present_value`. `borrow-to-build` demonstrates a cash-poor capitalist receiving actual
+commodity credit, reserving it for the matching project, selling real output, and settling the debt.
+Banking, fiduciary media, fiat, Cantillon routing, and ABCT benchmarks remain out of scope until M3.
+**DoD:** `borrow-to-build` has project-purpose loan → later labor → maturity/sale → settlement with no
+default and conserved gold; `roundabout-capital` remains the M2 self-funded control.
+
+### M3 — banking, fiat, ABCT, and invariants
+Add `BaseLedger`, `ClaimsLedger`, `bank.rs`, `issuer.rs`, `cantillon.rs`, the regime ladder, fiat-credit
+and fiat-fiscal scenarios, `tests/invariants.rs` items 1–11, and deterministic golden series.
+**DoD:** all 11 invariants green; `prax run fiat-credit-expansion` shows gap-open → boom → stop → bust →
+capital consumed with a visible Cantillon early/late split; `prax run fiat-fiscal-cantillon` shows
+redistribution without a forced bust; pure-std build.
+
+### M4 — quantitative instrument — IMPLEMENTED (phase A `e44e9de`, phase B `79c842d`)
+A read-only measurement layer over the M3 society — observations never feed back into
+decisions (a source gate keeps `metrics`/`sweep`/M4 records out of every decision module).
+`metrics.rs` gained pure integer helpers: real wealth (spendable + non-money stock at last
+realized price), Cantillon cohorts from all receipt sources, `gini_bps`, Lorenz
+bottom-50/top-10 share, sectoral price dispersion (FOOD = consumer, WOOD/NET = capital),
+and an idle-labor proxy from the single `tick_labor_used` accumulator. Per-tick
+`MetricObservation` capture at the end of `run_m3_tick` feeds `build_m4_records` (zipped
+with `m3_records` after shadow attach). `sweep.rs` (`SweepKey`/`SweepAxis`/`SweepRecord`,
+`apply_sweep_values`, `run_sweep`) runs a deterministic Cartesian product over a small
+whitelist (`issuer-credit-per-tick`, `bank-credit-per-tick`, `reserve-ratio-bps`,
+`fiscal-print`). Bank/issuer credit origination got a pre-commit overflow guard
+(Concern 6). New CLI: `prax metrics <m3-scenario>` (table + stable CSV, rejects non-M3),
+`prax sweep <m3-scenario> --vary KEY=VALUES`, and `--money-tape` / `--bank-tape` audit
+exports (CSV, M3-only, mutually exclusive with the other tapes). `export-serde` and
+population scaling remain deferred.
+**DoD met:** deterministic sweep matrix (two runs byte-identical); `prax metrics` reports
+the per-tick distributional series; ~63 new M4 tests green; all 11 M3 invariants still hold
+and the M3 golden series (`0x27c2_820c_7db0_795a`) is unchanged — proving the capture is
+read-only. Example commands:
+```
+prax metrics fiat-credit-expansion -f table
+prax sweep   fiat-credit-expansion --vary issuer-credit-per-tick=0,1,2,3 -f csv
+prax run     fiat-credit-expansion --money-tape
+prax run     fractional-reserve    --bank-tape
+```
+
+### v2 — endogenous Mengerian money
+
+**Phase 1 (M5) — IMPLEMENTED (phase A `3c5596a`, phase B `289d2bc`).** The
+`menger-salt-money` scenario starts a ten-agent society in pure barter (zero money
+balances, no gold wants): a `BarterBook` clears reciprocal 1-for-1 goods swaps gated by
+each agent's ordinal counterfactual (`would_accept_barter_swap` — accept iff an
+unsatisfied want becomes provisioned and no higher-ranked provided want breaks); a
+`SaleabilityTracker` measures acceptance share/breadth from realized trades only (two
+acceptances per trade, unique acceptors, unique counterpart goods, integer bps); agents
+accept the provisional saleability leader *indirectly* (`IndirectFor{target}` — holding
+the more-saleable good instrumentally, never as a final want); when one good clears
+every floor with a strict lead for the stability window, promotion fires once,
+atomically converting its stock into money units and handing the society to the
+ordinary money-price CDA via dynamic money-good helpers
+(`MoneyRegime::current_money_good() -> Option<GoodId>`). In the built-in run salt
+promotes at tick 3 (5000 bps vs 2222 runner-up), 16 money units emerge and stay
+conserved, and spot trades clear in salt from tick 4. Historical note: M5 used salt as
+the proving commodity while pre-money gold stock was still unproven. Tapes:
+`--barter-tape`, `--saleability-tape`; M0–M4 byte-stable throughout (M3 golden
+unchanged).
+
+**Phase 2A (M6) — physical gold emergence — IMPLEMENTED (`b41f9dd`).** The
+`menger-gold-money` scenario proves the salt machinery generalizes to gold with no
+special-casing: every agent starts with `Agent.gold == 0` and physical gold ONLY in
+ordinary stock; `Good(GOLD)` is a stock want pre-money (the no-money seam:
+`recompute_satisfaction_with_optional_money(None)`); gold trades in barter against
+food/wood/cloth, is accepted indirectly once it has a provisional lead, and wins
+saleability against a genuine runner-up (food ties it at 5000 bps at tick 0, then gold
+leads on acceptor/counterpart breadth). The generic `promote_v2_money_good(GOLD)` path
+converts all 16 stock units into 16 conserved money units at tick 3; afterward gold is
+never spot-traded — other goods price in it, landing in the exact `Agent.gold`
+representation the legacy designated-gold scenarios use. The salt control is pinned by
+regression tests (still tick 3 / 16 units). A sound-gold emergence CONTROL — no fiat
+claims.
+
+**Phase 2B (M7) — emerged-gold M3 bridge + fiat-first displacement — IMPLEMENTED
+(`bfddc62`).** A static bridge seed encodes the exact M6 promotion-tick state (16 gold
+units across agents 1–10, zero stock gold; pinned by a test against a real
+`menger-gold-money` run — construction never executes a V2 prelude), so M3's ledgers
+now initialize from money the market itself selected. `emerged-gold-sound-control`
+proves the post-promotion economy spends SPECIE when no fiat exists (buyer 7: 4→2,
+buyer 8: 4→0). `emerged-gold-fiat-displacement` runs the end-of-standard policy
+sequence at tick 0 — `SetRegime(Fiat)` → enable fiscal → `FiatPrint(8)` to first
+receivers 7/8 — and the EXISTING ledger debit order (fiat → demand claims → specie)
+becomes the displacement mechanism: the same first purchases now spend fiat while both
+buyers retain all 4 specie. Gold is hoarded while fiat circulates (specie 16, TMS 24);
+the shadow counterfactual strips the print; M4 metrics shows the first-receiver wealth
+gap. The claim is deliberately narrow: fiat-FIRST payment composition against emerged
+gold — not legal-tender coercion, not yet fractional banking or ABCT from emergent money.
+
+**Phase 2C (M8) — emerged-gold credit ladder — IMPLEMENTED (`f28ba05`).** The full
+historical arc now runs end-to-end from first principles: market exchange selects gold
+(M6) → the state ends the standard and fiat displaces specie in payments (M7) → the
+credit institutional layer arrives on top (M8). Both credit scenarios preserve the
+EXACT 10-agent M6 bridge (pinned by a prefix test) and append a deterministic add-on
+credit-cycle cohort whose specie is accounted SEPARATELY from the 16 emerged units —
+the docs claim only "the bridge remains intact; credit is introduced on top".
+`emerged-gold-fractional-reserve`: a convertible bank's fiduciary lend orders cross
+real borrower demand — demand claims/fiduciary rise, public fiat stays zero, the
+shadow rate gap opens on active bank-credit ticks, bank-credit first receivers are
+tagged. `emerged-gold-fiat-credit-expansion`: fiat enters ONLY as issuer credit (zero
+fiscal printing every tick) — boom (gap opens, structure lengthens above the shadow) →
+stop → long projects abandoned → capital consumed → bad debt, per the pinned default
+rule. The falsification requirement makes the causal claim testable: with issuer
+credit at zero the same scenario produces NO bust, and the sweep is a clean
+dose-response (capacity 0/1/2/3 → fiat credit 0/4/8/8, peak shadow gap
+0/5000/6667/7500 bps, abandonments 0/3/6/6). The ABCT bust depends on circulation
+credit entering the loan/project channel — not on scenario shape, base money, or
+ordinary commodity credit.
+
+**Phase 2D (M9) — reserve leash + suspension of convertibility — IMPLEMENTED
+(`97ab3e7`).** The missing middle of the historical ladder, on the emerged-gold bridge
+with no fiat. `emerged-gold-reserve-leash-control`: a convertible bank with real
+reserves (`Gold(2)`, 50% ratio) — demand deposits climb to the convertible cap
+(`reserves×10000/ratio = 4`) and STICK there; the existing `convertible_deposit_capacity`
+rule is the binding constraint, made visible by the bank-audit tape (no new bank logic).
+`emerged-gold-suspension-of-convertibility`: identical until tick 4, when
+`SetRegime(Suspended)` + `SetBankConvertibility(false)` + a wider policy cut the leash —
+in the one post-suspension tick before the 5-period horizon ends, deposits break past 4
+to 6, and fiduciary and the post-suspension shadow gap exceed the control, still with
+zero fiat. The falsification holds (zero bank-credit
+capacity → no widening), so the credit expansion depends on circulation credit, not the
+regime flip alone. Bank reserve specie is accounted as an institutional balance-sheet
+layer (`commodity_base = bridge 16 + addon + reserves`; `tms` excludes reserves), never
+conflated with the emerged 16. The claim is narrow: capacity constrained by
+reserves/reserve-ratio — NOT depositor redemption requests, bank runs, or legal tender.
+
+**Phase 2E (M10) — demand-claim redemption + bank runs — IMPLEMENTED (`35dcfb9`).**
+Adds explicit redemption requests and a deterministic bank-run queue on the M9
+reserve-leashed bank, proving demand claims are not specie.
+`emerged-gold-redemption-run`: a convertible bank where all claim holders redeem in
+agent-id order — with `Gold(2)` reserves against `Gold(4)` of claims, two requests are
+honored and two hit reserve-exhausted (requested 4 / honored 2 / failed 2); reserves
+fall to zero, claims fall to 2, public specie rises by 2, and crucially `commodity_base`
+AND `tms` are unchanged — redemption is a reserve→public-specie composition transfer
+(`redeem_demand_claim_for_specie`), never `credit_specie`. `emerged-gold-suspended-
+redemption`: the same four requests after convertibility is suspended at tick 4 — every
+row refused (honored 0, failed 4), reserves retained, claims still spendable but not
+convertible. The credit-disabled shadow fabricates no claims, so it honors nothing. A
+`--redemption-tape` audits each request/outcome. The scope stays narrow: the bank "could
+not redeem all claims" / "refused under suspended convertibility" — NOT legal tender,
+forced acceptance, endogenous panic, or political bank closure.
+
+**Phase 2F (M11) — explicit spot tender: fiat refusal vs legal tender — IMPLEMENTED
+(`2a7b3fa`).** The first Gresham-style step: M3 previously treated every public medium as
+spendable at par, conflating voluntary acceptance with a forced rule. M11 adds a
+`PublicSpotTender` policy (`ParAll` default, `SpecieOnly`, `FiatAndSpecie`) that gates
+which media settle public spot trades, on the M7 emerged-gold fiat-print base (Gold(8) to
+receivers 7/8). `emerged-gold-fiat-refusal-control` (`SpecieOnly`): fiat is printed and
+sits in TMS but is refused for spot settlement — every payment is specie, gold moves,
+zero fiat payment volume. `emerged-gold-fiat-legal-tender` (`FiatAndSpecie`): the *same*
+trades settle in fiat before specie — fiat circulates, gold is retained. Identical real
+exchange, opposite settlement medium; aggregate public fiat stays Gold(8) in both (a
+composition change, never money creation). A `--payment-tape` audits which medium settled
+each trade. The policy routes only M3 spot execution (via media-filtered
+`transfer_spendable_with_media`) and bid caps; `ParAll` is byte-identical to before, so
+the M7 displacement scenario and the M3 golden are unchanged. The claim stays narrow:
+forced SPOT acceptance — NOT debt-discharge legal tender, bank-claim tender, tax
+receivability, endogenous seller psychology, or price controls.
+
+**Phase 2G (M12) — debt-discharge legal tender for commodity debts — IMPLEMENTED
+(`38eb6ed`).** Applies M11's tender pattern to where legal tender historically bites
+hardest — debt discharge — on one deliberately narrow surface: agent-to-agent commodity
+debts (`CreditSource::Commodity` + `CreditLender::Agent`), with bank/issuer/fiscal debt
+retirement explicitly untouched. A separate `PublicDebtTender` policy + a
+`SeedCommodityDebt` fixture event seed an identical Gold(4) debt (agent 7 owes agent 1)
+on the M7 fiat-print base; agent 7 holds Gold(4) printed fiat + Gold(4) bridge specie, so
+the *same* debt settles `4 specie / 0 fiat` under `emerged-gold-fiat-debt-refusal-control`
+(`SpecieOnly`) and `4 fiat / 0 specie` under `emerged-gold-fiat-debt-legal-tender`
+(`FiatAndSpecie`). Crucially the *spot* tender stays `SpecieOnly` in both, so the policy
+is debt-only — fiat debt discharge does not imply fiat spot acceptance. Aggregate public
+fiat stays Gold(8) (composition change, not money creation); a `--debt-payment-tape`
+audits each settlement. Under the `ParAll` default the commodity path is byte-identical,
+so `commodity-credit-neutral`, the M7/M11 scenarios, and the M3 golden are unchanged. The
+claim stays narrow: COMMODITY-DEBT discharge only — NOT bank-claim tender, bank/issuer
+repayment, labor wages, tax receivability, spot acceptance, or a combined crisis.
+
+**Phase 2H (M13) — bank-claim debt legal tender after suspension — IMPLEMENTED
+(`f09bb0e`).** Closes the last tender ambiguity by combining M10 (suspended redemption)
+with M12 (debt tender). On the M10 suspended-redemption base, at tick 4 the bank is
+non-convertible, credit is stopped, all four claim holders are refused redemption, and a
+seeded Gold(1) commodity debt (borrower 121, lender 1) comes due. Agent 121 holds one
+*unredeemable* claim, zero fiat, zero specie. Under `emerged-gold-bank-claim-debt-refusal-control`
+(`SpecieOnly`) it cannot pay and **defaults** (paid 0); under
+`emerged-gold-bank-claim-debt-legal-tender` (the new `PublicDebtTender::BankClaimsAndSpecie`)
+the same unredeemable claim **discharges the debt at par** (paid 1). The payment is a
+claim TRANSFER (121 → agent 1) handled by the existing media-filtered transfer — aggregate
+demand claims stay Gold(4), bank reserves stay Gold(2), TMS unchanged; no redemption, no
+reserve movement, no retirement. Spot tender stays `SpecieOnly` in both, so the proof is
+debt-only. The aggregate claim stock doesn't change — only the holder does.
+
+**Phase 2I (M14) — bank-claim spot tender after suspension — IMPLEMENTED (`30ae15f`).**
+The spot mirror of M13's debt tender, on the same M10 suspended-redemption base. After
+tick 4 (bank non-convertible, credit stopped, four redemptions refused), agent 121 holds
+one *unredeemable* claim and is offered one FOOD unit (seeded to a fresh seller, agent
+400, via the new `SeedStock` fixture event) at price Gold(1). Under
+`emerged-gold-bank-claim-spot-refusal-control` (`SpecieOnly`) it cannot post an executable
+bid and no trade occurs; under `emerged-gold-bank-claim-spot-legal-tender` (the new
+`PublicSpotTender::BankClaimsAndSpecie`) the same claim buys the food at par. The payment
+is a claim TRANSFER (121 → 400) — aggregate demand claims stay Gold(4), reserves stay
+Gold(2), TMS unchanged; no redemption, no reserve movement, no retirement. M11's spot
+machinery needed no new settlement code. The tender thread is now complete across all
+three public surfaces: spot exchange (M11), commodity debt (M12/M13), and now spot with
+bank claims (M14).
+
+**Phase 2J (M15) — bank-loan repayment tender after suspension — IMPLEMENTED (`83a4b3c`).**
+The institutional counterpart to M13/M14: those were public transfers (a claim moves
+between agents, aggregate unchanged), but repaying a *bank* with its own unredeemable
+claim is **credit contraction** — the bank takes its liability back to cancel its asset,
+*retiring* the claim. On the M10 suspended-redemption base, an already-existing bank debt
+(debt 4, `BankFiduciary(1)`, borrower 124) is accelerated to tick 4 via the new
+`SetDebtDueTick` event (no fake seed). After redemption is refused, agent 124 holds one
+unredeemable claim: under `emerged-gold-bank-loan-repayment-refusal-control` (`SpecieOnly`)
+it cannot repay and the bank debt **defaults** (claim retained); under
+`emerged-gold-bank-loan-repayment-claim-tender` (the new `BankRepaymentTender::BankClaimsAndSpecie`)
+the bank accepts its own claim back — `credit_retired 1`, and aggregate demand claims,
+fiduciary, loans outstanding, demand deposits, and TMS all fall by exactly one while bank
+reserves and public specie stay put. A separate `--bank-repayment-tape` audits it
+(distinct from the public `--debt-payment-tape`), and a separate `BankRepaymentTender`
+enum keeps it independent of public debt tender. This completes the tender thread across
+all four surfaces: spot (M11/M14), commodity debt (M12/M13), and bank-loan repayment (M15).
+
+**Phase 2K (M16) — issuer fiat-credit repayment tender — IMPLEMENTED (`8f13058`).** The
+sixth and final repayment surface, completing the tender thread. Issuer fiat-credit
+repayment is fiat-only by the `concerns2.md` Option-A rule (`credit_retired` is an honest
+money-stock-contraction metric — it moves only when fiat actually returns to the issuer;
+specie must never retire fiat credit), so the tender is binary: `FiatOnly` (default) vs
+`FiatRefused`. On the M8 `emerged-gold-fiat-credit-expansion` base, an existing fiat-credit
+debt (debt 10, `FiatCredit(1)`, borrower 212) is accelerated to tick 13 via `SetDebtDueTick`.
+Borrower 212 holds one public fiat: under `emerged-gold-issuer-repayment-fiat-refusal-control`
+the issuer refuses and the debt **defaults** (fiat overhang retained); under
+`emerged-gold-issuer-repayment-fiat-tender` the issuer accepts the returned fiat —
+`credit_retired 1`, public fiat 8→7, TMS 102→101, `fiat_credit_outstanding` −1, and
+**public specie unchanged** (the Option-A invariant). The golden scenario runs through this
+same path, so `FiatOnly` is byte-identical and the golden held.
+
+**The tender thread is complete.** Legal-tender refusal-vs-acceptance is now explicit on
+all six monetary surfaces: public spot exchange (M11 fiat, M14 bank-claim), public
+commodity-debt discharge (M12 fiat, M13 bank-claim), bank-loan repayment (M15 bank-claim),
+and issuer fiat-credit repayment (M16 fiat) — each cleanly separating *who must accept
+what* from money creation, and distinguishing public transfer (M13/M14) from credit
+contraction (M15/M16).
+
+**Possible later phases.** Labor-wage tender, tax receivability, endogenous
+depositor-panic / bank-closure reactions, a combined emerged-gold bank+fiat crisis
+scenario, a runtime V2→M3 bridge, and population scaling with `export-serde` remain open,
+deliberately out of scope so far.
+
+---
+
+## Verification
+
+- `cd ~/p/praxsim && cargo build` (pure std, offline) and `cargo test` — all invariants + unit tests green.
+- `cargo test -- --nocapture` to watch the invariant messages (each names the economic law it defends).
+- `cargo run -p praxsim -- run sound-money-100pct` — eyeball: flat rate gap, zero fiduciary, no bust
+  (the control case).
+- `cargo run -p praxsim -- run fiat-credit-expansion -f table` — eyeball the full chain: gap opens, structure
+  lengthens, TMS and prices rise with the capital/consumer Cantillon split, then `stop` → bust → capital
+  consumed.
+- `cargo run -p praxsim -- run fiat-fiscal-cantillon --tape` — audit that every printed price is a real trade;
+  confirm early-receiver real-wealth gain without a bust.
+- `cargo run -p praxsim -- run fiat-credit-expansion -f csv -o run.csv` — full per-period series for external plotting.
+- `cargo clippy -- -D warnings && cargo fmt --check` before any commit (per the repo conventions).
+
+## Key reuse / reference files
+- `~/projects/galtsim/src/num.rs` — port `Rng` (xorshift64*) **verbatim**; do **not** reuse `sigmoid`/`bisect`.
+- `~/projects/galtsim/src/scenario.rs` — port the TOML-subset parser + `[[event]]`/`EventBuilder` machinery.
+- `~/projects/galtsim/src/report.rs` — port sparkline/`triangle`/`phase_timeline`/csv/json renderers.
+- `~/projects/galtsim/src/main.rs` — CLI skeleton (`take()` flag dispatch, builtin-vs-path resolution).
+- `~/projects/galtsim/src/{agent,economy,production}.rs` — the **anti-patterns** to invert (read to know what to avoid).
+- `~/p/cyberkrill/Cargo.toml` — workspace `*-core` lib + thin `*` binary split to mirror.
