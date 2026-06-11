@@ -8,8 +8,9 @@ use crate::good::{Gold, GoodId, Horizon, Stock, CLOTH, FOOD, GOLD, NET, ORE, SAL
 use crate::issuer::IssuerPolicy;
 use crate::ledger::{BankId, IssuerId};
 use crate::money::{
-    BankRepaymentTender, DesignatedMoney, IssuerRepaymentTender, MarketMoneyConfig,
-    MengerianConfig, PublicDebtTender, PublicSpotTender, Regime, ReserveRatioBps,
+    BankRepaymentTender, DesignatedMoney, IssuerRepaymentTender, LaborWageTender,
+    MarketMoneyConfig, MengerianConfig, PublicDebtTender, PublicSpotTender, Regime,
+    ReserveRatioBps,
 };
 use crate::project::{
     build_net_template, builtin_project_templates, builtin_recipes, Project, ProjectId,
@@ -52,6 +53,8 @@ pub enum ScenarioName {
     EmergedGoldBankLoanRepaymentClaimTender,
     EmergedGoldFractionalReserve,
     EmergedGoldFiatCreditExpansion,
+    EmergedGoldFiatWageRefusalControl,
+    EmergedGoldFiatWageLegalTender,
     EmergedGoldIssuerRepaymentFiatRefusalControl,
     EmergedGoldIssuerRepaymentFiatTender,
     EmergedGoldReserveLeashControl,
@@ -240,6 +243,16 @@ pub const BUILTIN_SCENARIOS: &[ScenarioInfo] = &[
             "emerged-gold bridge with fiat credit boom, stop, bust, and capital consumption",
     },
     ScenarioInfo {
+        name: "emerged-gold-fiat-wage-refusal-control",
+        scenario: ScenarioName::EmergedGoldFiatWageRefusalControl,
+        description: "emerged-gold fiat-credit boom with specie-only labor-wage tender",
+    },
+    ScenarioInfo {
+        name: "emerged-gold-fiat-wage-legal-tender",
+        scenario: ScenarioName::EmergedGoldFiatWageLegalTender,
+        description: "emerged-gold fiat-credit boom with fiat-and-specie labor-wage tender",
+    },
+    ScenarioInfo {
         name: "emerged-gold-issuer-repayment-fiat-refusal-control",
         scenario: ScenarioName::EmergedGoldIssuerRepaymentFiatRefusalControl,
         description: "emerged-gold issuer refuses fiat repayment, credit overhang remains",
@@ -352,6 +365,7 @@ pub enum EventKind {
     SetPublicDebtTender(PublicDebtTender),
     SetBankRepaymentTender(BankRepaymentTender),
     SetIssuerRepaymentTender(IssuerRepaymentTender),
+    SetLaborWageTender(LaborWageTender),
     SetDebtDueTick {
         debt: DebtId,
         due_tick: Tick,
@@ -426,6 +440,8 @@ impl ScenarioName {
             | ScenarioName::EmergedGoldBankLoanRepaymentClaimTender
             | ScenarioName::EmergedGoldFractionalReserve
             | ScenarioName::EmergedGoldFiatCreditExpansion
+            | ScenarioName::EmergedGoldFiatWageRefusalControl
+            | ScenarioName::EmergedGoldFiatWageLegalTender
             | ScenarioName::EmergedGoldIssuerRepaymentFiatRefusalControl
             | ScenarioName::EmergedGoldIssuerRepaymentFiatTender
             | ScenarioName::EmergedGoldReserveLeashControl
@@ -468,6 +484,8 @@ impl ScenarioName {
             | ScenarioName::EmergedGoldBankLoanRepaymentClaimTender
             | ScenarioName::EmergedGoldFractionalReserve
             | ScenarioName::EmergedGoldFiatCreditExpansion
+            | ScenarioName::EmergedGoldFiatWageRefusalControl
+            | ScenarioName::EmergedGoldFiatWageLegalTender
             | ScenarioName::EmergedGoldIssuerRepaymentFiatRefusalControl
             | ScenarioName::EmergedGoldIssuerRepaymentFiatTender
             | ScenarioName::EmergedGoldReserveLeashControl
@@ -491,6 +509,8 @@ impl ScenarioName {
                 | ScenarioName::EmergedGoldFiatDebtRefusalControl
                 | ScenarioName::EmergedGoldFiatDebtLegalTender
                 | ScenarioName::EmergedGoldFiatCreditExpansion
+                | ScenarioName::EmergedGoldFiatWageRefusalControl
+                | ScenarioName::EmergedGoldFiatWageLegalTender
                 | ScenarioName::EmergedGoldIssuerRepaymentFiatRefusalControl
                 | ScenarioName::EmergedGoldIssuerRepaymentFiatTender
         )
@@ -522,6 +542,8 @@ impl ScenarioName {
             }
             ScenarioName::FiatCreditExpansion
             | ScenarioName::EmergedGoldFiatCreditExpansion
+            | ScenarioName::EmergedGoldFiatWageRefusalControl
+            | ScenarioName::EmergedGoldFiatWageLegalTender
             | ScenarioName::EmergedGoldIssuerRepaymentFiatRefusalControl
             | ScenarioName::EmergedGoldIssuerRepaymentFiatTender => {
                 ScenarioProjectLines::CreditBoomLong
@@ -575,6 +597,8 @@ pub fn builtin_scenario(name: ScenarioName) -> Scenario {
         | ScenarioName::EmergedGoldBankLoanRepaymentClaimTender
         | ScenarioName::EmergedGoldFractionalReserve
         | ScenarioName::EmergedGoldFiatCreditExpansion
+        | ScenarioName::EmergedGoldFiatWageRefusalControl
+        | ScenarioName::EmergedGoldFiatWageLegalTender
         | ScenarioName::EmergedGoldIssuerRepaymentFiatRefusalControl
         | ScenarioName::EmergedGoldIssuerRepaymentFiatTender
         | ScenarioName::EmergedGoldReserveLeashControl
@@ -628,6 +652,8 @@ pub fn builtin_market_scenario(name: ScenarioName) -> MarketScenario {
         }
         ScenarioName::EmergedGoldFractionalReserve => emerged_gold_fractional_reserve(),
         ScenarioName::EmergedGoldFiatCreditExpansion => emerged_gold_fiat_credit_expansion(),
+        ScenarioName::EmergedGoldFiatWageRefusalControl => emerged_gold_fiat_wage_refusal_control(),
+        ScenarioName::EmergedGoldFiatWageLegalTender => emerged_gold_fiat_wage_legal_tender(),
         ScenarioName::EmergedGoldIssuerRepaymentFiatRefusalControl => {
             emerged_gold_issuer_repayment_fiat_refusal_control()
         }
@@ -1820,6 +1846,34 @@ fn emerged_gold_fiat_credit_expansion() -> MarketScenario {
         ],
         money: MarketMoneyConfig::Designated(DesignatedMoney { good: GOLD }),
     }
+}
+
+fn emerged_gold_fiat_wage_with_tender(
+    scenario_name: ScenarioName,
+    tender: LaborWageTender,
+) -> MarketScenario {
+    let mut scenario = emerged_gold_fiat_credit_expansion();
+    scenario.name = scenario_info(scenario_name).name;
+    scenario.scenario = scenario_name;
+    scenario.events.push(Event {
+        tick: Tick(0),
+        kind: EventKind::SetLaborWageTender(tender),
+    });
+    scenario
+}
+
+fn emerged_gold_fiat_wage_refusal_control() -> MarketScenario {
+    emerged_gold_fiat_wage_with_tender(
+        ScenarioName::EmergedGoldFiatWageRefusalControl,
+        LaborWageTender::SpecieOnly,
+    )
+}
+
+fn emerged_gold_fiat_wage_legal_tender() -> MarketScenario {
+    emerged_gold_fiat_wage_with_tender(
+        ScenarioName::EmergedGoldFiatWageLegalTender,
+        LaborWageTender::FiatAndSpecie,
+    )
 }
 
 fn emerged_gold_issuer_repayment_with_tender(

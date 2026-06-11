@@ -345,10 +345,19 @@ Implementation requirements for the bid side (`society.rs`):
 
 - in `post_hire_for_projects`, when `m3_enabled`, additionally cap both the
   `wage_limit` computation (society.rs:2959) and the `available_gold` recheck
-  (society.rs:2975-2981) by
-  `money_system.accepted_spendable_total(owner, media)` — the reserve-based
-  free-gold logic stays untouched (reserves are amounts; the media cap composes
-  with it via `min`);
+  (society.rs:2975-2981) by a RESERVATION-AWARE accepted-media cap — the
+  reserve-based free-gold logic stays untouched, but the media cap must
+  mirror the spot tender helper's treatment: outstanding non-plan
+  reservations reduce the ACCEPTED balance, not just the aggregate
+  (Amendment A2, 2026-06-11: plain
+  `accepted_spendable_total(owner, media).min(free_gold)` is NOT sufficient —
+  with mixed media, an aggregate reserve covered by unaccepted media lets a
+  wage bid post and then spend the very medium an earlier resting order
+  reserved, an insolvent-fill hazard. Conservative attribution — subtract
+  non-plan reservations from the accepted balance — is the rule, matching
+  `spot_tender_spendable_cap_for_quote`; under-posting in odd mixed-media
+  corners is acceptable, over-committing a reserved medium is not. Under
+  `ParAll` accepted == aggregate, so this stays a provable no-op);
 - in `has_feasible_first_project_funding_step`, when `m3_enabled`, the
   positive-balance test must use the media-capped spendable, so a fiat-only
   owner under `SpecieOnly` has NO feasible first funding step and never debits
@@ -685,7 +694,17 @@ Recorded here so they are not lost; none block M17.
    work for a metrics-flavored milestone.
 2. **Bank-claim wage tender** — the M14-style fourth variant on the wage
    surface, on a suspended-redemption base where an employer holds an
-   unredeemable claim; deliberately excluded from M17.
+   unredeemable claim; deliberately excluded from M17. NOTE for that
+   milestone: M17's `SetLaborWageTender` deliberately does NOT revalidate or
+   cancel live hire orders on a mid-run policy change (they rest until TTL;
+   the settlement media guard blocks unfundable fills, and a unit test pins
+   the resting semantics). Cancellation-on-change — the `SetPublicSpotTender`
+   / `cancel_changed_live_quotes` precedent — was implemented and then
+   removed during M17 review by three-reviewer consensus, since no M17
+   scenario flips tender mid-run. A bank-claim wage milestone built on the
+   M13–M15 bases WILL flip tender at tick 4, so it must revisit this:
+   either adopt cancel-on-unfundable there or prove no hire order can be
+   live at its event tick.
 3. **Tax receivability** — the remaining named tender-adjacent surface; needs
    a fiscal levy mechanism that does not exist yet (a state that demands
    payment is new machinery, unlike the policy gates of M11–M17).

@@ -10,8 +10,10 @@ use crate::capital::{
 };
 use crate::good::{Gold, GoodId, Horizon, GOLD};
 use crate::ledger::MoneySystem;
+use crate::money::{AcceptedMedia, LaborWageTender};
 use crate::project::Tick;
 use crate::purpose::CreditLender;
+use crate::record::WagePaymentAuditRecord;
 use crate::timemarket::{DebtContract, DebtState};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,6 +180,9 @@ pub struct LaborMarketView<'a> {
     pub projects: &'a mut [M2Project],
     pub lines: &'a [ProjectLine],
     pub money_system: Option<&'a mut MoneySystem>,
+    pub wage_media: AcceptedMedia,
+    pub wage_audit: Option<&'a mut Vec<WagePaymentAuditRecord>>,
+    pub wage_tender: LaborWageTender,
 }
 
 impl LaborBook {
@@ -631,13 +636,35 @@ fn apply_labor_trade(
     }
 
     if let Some(money_system) = market.money_system.as_deref_mut() {
+        if money_system.accepted_spendable_total(hire.agent, market.wage_media) < payment {
+            return None;
+        }
         let mut staged_money = money_system.clone();
-        staged_money
-            .transfer_spendable(hire.agent, work.agent, payment)
+        let payment_composition = staged_money
+            .transfer_spendable_with_media(hire.agent, work.agent, payment, market.wage_media)
             .ok()?;
         *money_system = staged_money;
         money_system.reconcile_agent_cache_at(market.agents, employer_pos);
         money_system.reconcile_agent_cache_at(market.agents, worker_pos);
+        if let Some(wage_audit) = market.wage_audit.as_deref_mut() {
+            let demand_claims = payment_composition
+                .claims
+                .iter()
+                .fold(Gold::ZERO, |total, (_, claim)| total.saturating_add(*claim));
+            wage_audit.push(WagePaymentAuditRecord {
+                tick,
+                project: project_id,
+                employer: hire.agent,
+                worker: work.agent,
+                wage,
+                qty: fill_qty,
+                amount: payment,
+                public_fiat: payment_composition.fiat,
+                demand_claims,
+                public_specie: payment_composition.specie,
+                tender: market.wage_tender,
+            });
+        }
     } else {
         let employer_gold = market.agents[employer_pos].gold.checked_sub(payment)?;
         let worker_gold = market.agents[worker_pos].gold.checked_add(payment)?;
@@ -773,6 +800,7 @@ mod tests {
     use crate::agent::{Agent, AgentId, Role, Want, WantKind};
     use crate::capital::{build_fish_trap_line, start_project, M2ProjectId, M2ProjectState};
     use crate::good::{Gold, Horizon, Stock, GOLD};
+    use crate::money::LaborWageTender;
     use crate::project::Tick;
     use crate::purpose::{CreditLender, CreditSource, DebtPurpose};
     use crate::timemarket::{DebtContract, DebtId, DebtState};
@@ -922,6 +950,9 @@ mod tests {
             projects: &mut projects,
             lines: &lines,
             money_system: None,
+            wage_media: LaborWageTender::ParAll.accepted_media(),
+            wage_audit: None,
+            wage_tender: LaborWageTender::ParAll,
         };
         assert!(book
             .add_order(hire, Some(M2ProjectId(1)), 0, &mut market)
@@ -990,6 +1021,9 @@ mod tests {
             projects: &mut projects,
             lines: &lines,
             money_system: None,
+            wage_media: LaborWageTender::ParAll.accepted_media(),
+            wage_audit: None,
+            wage_tender: LaborWageTender::ParAll,
         };
         assert!(book
             .add_order(hire, Some(M2ProjectId(1)), 0, &mut market)
@@ -1058,6 +1092,9 @@ mod tests {
             projects: &mut projects,
             lines: &lines,
             money_system: None,
+            wage_media: LaborWageTender::ParAll.accepted_media(),
+            wage_audit: None,
+            wage_tender: LaborWageTender::ParAll,
         };
         assert!(book
             .add_order(hire, Some(M2ProjectId(1)), 0, &mut market)

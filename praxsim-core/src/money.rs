@@ -130,6 +130,14 @@ pub enum PublicSpotTender {
     BankClaimsAndSpecie,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LaborWageTender {
+    #[default]
+    ParAll,
+    SpecieOnly,
+    FiatAndSpecie,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AcceptedMedia {
     pub fiat: bool,
@@ -183,6 +191,28 @@ impl PublicSpotTender {
             Self::BankClaimsAndSpecie => AcceptedMedia {
                 fiat: false,
                 bank_claims: true,
+                specie: true,
+            },
+        }
+    }
+}
+
+impl LaborWageTender {
+    pub fn accepted_media(self) -> AcceptedMedia {
+        match self {
+            Self::ParAll => AcceptedMedia {
+                fiat: true,
+                bank_claims: true,
+                specie: true,
+            },
+            Self::SpecieOnly => AcceptedMedia {
+                fiat: false,
+                bank_claims: false,
+                specie: true,
+            },
+            Self::FiatAndSpecie => AcceptedMedia {
+                fiat: true,
+                bank_claims: false,
                 specie: true,
             },
         }
@@ -258,6 +288,14 @@ pub fn public_spot_tender_name(tender: PublicSpotTender) -> &'static str {
     }
 }
 
+pub fn labor_wage_tender_name(tender: LaborWageTender) -> &'static str {
+    match tender {
+        LaborWageTender::ParAll => "par-all",
+        LaborWageTender::SpecieOnly => "specie-only",
+        LaborWageTender::FiatAndSpecie => "fiat-and-specie",
+    }
+}
+
 pub fn public_debt_tender_name(tender: PublicDebtTender) -> &'static str {
     match tender {
         PublicDebtTender::ParAll => "par-all",
@@ -286,9 +324,9 @@ pub fn issuer_repayment_tender_name(tender: IssuerRepaymentTender) -> &'static s
 #[cfg(test)]
 mod tests {
     use super::{
-        bank_repayment_tender_name, issuer_repayment_tender_name, public_debt_tender_name,
-        public_spot_tender_name, BankRepaymentTender, IssuerRepaymentTender, PublicDebtTender,
-        PublicSpotTender,
+        bank_repayment_tender_name, issuer_repayment_tender_name, labor_wage_tender_name,
+        public_debt_tender_name, public_spot_tender_name, BankRepaymentTender,
+        IssuerRepaymentTender, LaborWageTender, PublicDebtTender, PublicSpotTender,
     };
 
     #[test]
@@ -317,6 +355,28 @@ mod tests {
         assert!(!media.fiat);
         assert!(media.bank_claims);
         assert!(media.specie);
+    }
+
+    #[test]
+    fn labor_wage_tender_default_names_and_media_match_shipped_spot_variants() {
+        assert_eq!(LaborWageTender::default(), LaborWageTender::ParAll);
+
+        for (labor, spot, name) in [
+            (LaborWageTender::ParAll, PublicSpotTender::ParAll, "par-all"),
+            (
+                LaborWageTender::SpecieOnly,
+                PublicSpotTender::SpecieOnly,
+                "specie-only",
+            ),
+            (
+                LaborWageTender::FiatAndSpecie,
+                PublicSpotTender::FiatAndSpecie,
+                "fiat-and-specie",
+            ),
+        ] {
+            assert_eq!(labor.accepted_media(), spot.accepted_media());
+            assert_eq!(labor_wage_tender_name(labor), name);
+        }
     }
 
     #[test]

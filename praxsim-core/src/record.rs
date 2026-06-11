@@ -1,11 +1,12 @@
 //! Per-tick observable snapshots.
 
 use crate::agent::{AgentId, Role};
+use crate::capital::M2ProjectId;
 use crate::good::{Gold, GoodId};
 use crate::ledger::{BankId, IssuerId};
 use crate::money::{
-    BankRepaymentTender, IssuerRepaymentTender, PublicDebtTender, PublicSpotTender, Regime,
-    ReserveRatioBps,
+    BankRepaymentTender, IssuerRepaymentTender, LaborWageTender, PublicDebtTender,
+    PublicSpotTender, Regime, ReserveRatioBps,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -263,6 +264,21 @@ pub struct PaymentAuditRecord {
     pub demand_claims: Gold,
     pub public_specie: Gold,
     pub tender: PublicSpotTender,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WagePaymentAuditRecord {
+    pub tick: u64,
+    pub project: M2ProjectId,
+    pub employer: AgentId,
+    pub worker: AgentId,
+    pub wage: Gold,
+    pub qty: u32,
+    pub amount: Gold,
+    pub public_fiat: Gold,
+    pub demand_claims: Gold,
+    pub public_specie: Gold,
+    pub tender: LaborWageTender,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

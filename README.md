@@ -72,6 +72,9 @@ directory's `plan.md`; this repository is the executable kernel.
 - M16 adds explicit issuer fiat-credit repayment tender: an already-existing
   issuer fiat-credit debt is made due, fiat tender retires returned fiat and
   issuer credit principal, and fiat refusal leaves the overhang in circulation.
+- M17 adds explicit labor-wage tender: fiat-credit employers either cannot pay
+  workers with fiat at the wage surface, severing the credit-to-structure boom,
+  or can pay fiat wages exactly as in the base run.
 
 ## V2 scenario
 
@@ -134,6 +137,8 @@ counts, capital consumption, Cantillon deltas, and the shadow rate gap.
 | `emerged-gold-fiat-credit-expansion` | Emerged-gold bridge with fiat credit boom, stop, bust, and capital consumption. | `cargo run -p praxsim -- run emerged-gold-fiat-credit-expansion -f table` |
 | `emerged-gold-issuer-repayment-fiat-refusal-control` | Issuer refuses fiat repayment, leaving the fiat-credit overhang. | `cargo run -p praxsim -- run emerged-gold-issuer-repayment-fiat-refusal-control --issuer-repayment-tape` |
 | `emerged-gold-issuer-repayment-fiat-tender` | Issuer accepts returned fiat, retiring fiat credit principal. | `cargo run -p praxsim -- run emerged-gold-issuer-repayment-fiat-tender --issuer-repayment-tape` |
+| `emerged-gold-fiat-wage-refusal-control` | Fiat-credit employers face specie-only labor-wage tender. | `cargo run -p praxsim -- run emerged-gold-fiat-wage-refusal-control --wage-payment-tape` |
+| `emerged-gold-fiat-wage-legal-tender` | Fiat-credit employers can pay fiat wages at par. | `cargo run -p praxsim -- run emerged-gold-fiat-wage-legal-tender --wage-payment-tape` |
 | `emerged-gold-reserve-leash-control` | Emerged-gold bridge with a reserve-ratio-constrained convertible bank. | `cargo run -p praxsim -- run emerged-gold-reserve-leash-control -f table` |
 | `emerged-gold-suspension-of-convertibility` | Emerged-gold bridge where suspended redemption widens bank credit. | `cargo run -p praxsim -- run emerged-gold-suspension-of-convertibility -f table` |
 | `emerged-gold-redemption-run` | Emerged-gold bank run where demand-claim redemption exhausts reserves. | `cargo run -p praxsim -- run emerged-gold-redemption-run --redemption-tape` |
@@ -320,6 +325,33 @@ cargo run -p praxsim -- run emerged-gold-issuer-repayment-fiat-tender --issuer-r
 cargo run -p praxsim -- run emerged-gold-issuer-repayment-fiat-tender --loan-tape
 ```
 
+### Emerged-gold labor-wage tender
+
+The labor-wage tender pair starts from `emerged-gold-fiat-credit-expansion`.
+In that base, every credit-boom wage is borrowed fiat: the project-cluster
+capitalists hold zero specie, zero demand claims, and zero stock, so issuer
+fiat credit enters the real economy only by paying workers.
+
+`emerged-gold-fiat-wage-refusal-control` sets labor wages to `specie-only`.
+The issuer still creates fiat credit and the loan-rate channel still opens, but
+fiat-only employers cannot post executable wage bids. No labor trade clears, no
+structure lengthens, no boom or bust project consumes capital, and the unspent
+fiat remains with the borrowers until maturity, where it repays and retires its
+own issuer debt. `emerged-gold-fiat-wage-legal-tender` sets labor wages to
+`fiat-and-specie`; because the base has no bank claims and wages are already
+paid in fiat, it reproduces the base boom/bust byte-for-byte. The
+`--wage-payment-tape` shows the committed wage-settlement media.
+
+M17 is labor-wage tender only. Bank-claim wages and tax receivability are not
+modeled here.
+
+```bash
+cargo run -p praxsim -- run emerged-gold-fiat-wage-refusal-control --wage-payment-tape
+cargo run -p praxsim -- run emerged-gold-fiat-wage-legal-tender --wage-payment-tape
+cargo run -p praxsim -- run emerged-gold-fiat-wage-refusal-control --labor-tape
+cargo run -p praxsim -- run emerged-gold-fiat-wage-refusal-control -f table
+```
+
 ### Emerged-gold credit ladder
 
 M8 keeps agents 1 through 10 exactly equal to `emerged_gold_bridge_agents()`.
@@ -447,6 +479,8 @@ cargo run -p praxsim -- run emerged-gold-fractional-reserve --loan-tape
 cargo run -p praxsim -- run emerged-gold-fiat-credit-expansion -f table
 cargo run -p praxsim -- run emerged-gold-fiat-credit-expansion --money-tape
 cargo run -p praxsim -- run emerged-gold-fiat-credit-expansion --loan-tape
+cargo run -p praxsim -- run emerged-gold-fiat-wage-refusal-control --wage-payment-tape
+cargo run -p praxsim -- run emerged-gold-fiat-wage-legal-tender --wage-payment-tape
 cargo run -p praxsim -- run emerged-gold-reserve-leash-control -f table
 cargo run -p praxsim -- run emerged-gold-reserve-leash-control --bank-tape
 cargo run -p praxsim -- run emerged-gold-suspension-of-convertibility -f table

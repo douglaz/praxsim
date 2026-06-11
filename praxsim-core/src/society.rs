@@ -30,8 +30,8 @@ use crate::metrics::{
     weighted_loan_bps, MetricObservationAccumulator, MetricObservationInput,
 };
 use crate::money::{
-    BankRepaymentTender, IssuerRepaymentTender, MarketMoneyConfig, MarketMoneyState, MoneyRegime,
-    PublicDebtTender, PublicSpotTender, Regime,
+    BankRepaymentTender, IssuerRepaymentTender, LaborWageTender, MarketMoneyConfig,
+    MarketMoneyState, MoneyRegime, PublicDebtTender, PublicSpotTender, Regime,
 };
 use crate::project::{Recipe, RecipeId, Tick};
 use crate::purpose::{CreditLender, CreditSource, DebtPurpose, LoanPurpose, ProjectPlanId};
@@ -39,6 +39,7 @@ use crate::record::{
     BankAuditRecord, BankRepaymentAuditRecord, DebtPaymentAuditRecord, IssuerRepaymentAuditRecord,
     M2Record, M3Record, MarketRecord, MetricObservation, MoneyAuditRecord, PaymentAuditRecord,
     PaymentKind, RedemptionAuditRecord, RedemptionOutcome, V2Phase, V2Record,
+    WagePaymentAuditRecord,
 };
 use crate::rng::Rng;
 use crate::scenario::{
@@ -200,6 +201,7 @@ pub struct Society {
     pub bank_audit: Vec<BankAuditRecord>,
     pub redemption_audit: Vec<RedemptionAuditRecord>,
     pub payment_audit: Vec<PaymentAuditRecord>,
+    pub wage_payment_audit: Vec<WagePaymentAuditRecord>,
     pub debt_payment_audit: Vec<DebtPaymentAuditRecord>,
     pub bank_repayment_audit: Vec<BankRepaymentAuditRecord>,
     pub issuer_repayment_audit: Vec<IssuerRepaymentAuditRecord>,
@@ -239,6 +241,7 @@ pub struct Society {
     pub public_debt_tender: PublicDebtTender,
     pub bank_repayment_tender: BankRepaymentTender,
     pub issuer_repayment_tender: IssuerRepaymentTender,
+    pub labor_wage_tender: LaborWageTender,
     tick_credit_retired: Gold,
     tick_bank_credit_issued: Gold,
     tick_fiat_credit_issued: Gold,
@@ -329,6 +332,7 @@ impl Society {
             bank_audit: Vec::new(),
             redemption_audit: Vec::new(),
             payment_audit: Vec::new(),
+            wage_payment_audit: Vec::new(),
             debt_payment_audit: Vec::new(),
             bank_repayment_audit: Vec::new(),
             issuer_repayment_audit: Vec::new(),
@@ -367,6 +371,7 @@ impl Society {
             public_debt_tender: PublicDebtTender::ParAll,
             bank_repayment_tender: BankRepaymentTender::ParAll,
             issuer_repayment_tender: IssuerRepaymentTender::FiatOnly,
+            labor_wage_tender: LaborWageTender::ParAll,
             tick_credit_retired: Gold::ZERO,
             tick_bank_credit_issued: Gold::ZERO,
             tick_fiat_credit_issued: Gold::ZERO,
@@ -997,6 +1002,9 @@ impl Society {
             }
             EventKind::SetIssuerRepaymentTender(policy) => {
                 self.issuer_repayment_tender = policy;
+            }
+            EventKind::SetLaborWageTender(policy) => {
+                self.labor_wage_tender = policy;
             }
             EventKind::SetDebtDueTick { debt, due_tick } => {
                 if let Some(entry) = self.debts.iter_mut().find(|entry| entry.id == debt) {
@@ -2631,6 +2639,7 @@ impl Society {
                 line,
                 input_cost_basis,
                 present_value,
+                None,
             ) {
                 continue;
             }
@@ -2729,16 +2738,22 @@ impl Society {
         }) {
             return false;
         }
-        if line.required_labor > 0
-            && self.free_gold_for_project_plan(plan.owner, plan.id) == Gold::ZERO
-        {
-            return false;
-        }
         let input_cost_basis = input_cost_basis(
             &self.agents[agent_index],
             &line.input_goods,
             Some(money_good),
         );
+        let first_step_value =
+            input_cost_basis.saturating_add(Gold(u64::from(line.required_labor)));
+        if !self.has_feasible_first_project_funding_step(
+            agent_index,
+            &line,
+            input_cost_basis,
+            first_step_value,
+            Some(plan_id),
+        ) {
+            return false;
+        }
         let Some(_input_debits) =
             self.commit_project_inputs(agent_index, &input_goods, money_good, Some(plan_id))
         else {
@@ -2884,6 +2899,7 @@ impl Society {
         line: &ProjectLine,
         input_cost_basis: Gold,
         present_value: Gold,
+        plan_id: Option<ProjectPlanId>,
     ) -> bool {
         if line.required_labor == 0 {
             return true;
@@ -2903,7 +2919,15 @@ impl Society {
         // free balance is enough to take the next funding step. This prevents
         // input debit with no funding path while avoiding an all-labor-upfront
         // requirement.
-        self.free_gold_after_all_reserves(owner) > Gold::ZERO
+        let free_gold = plan_id
+            .map(|plan| self.free_gold_for_project_plan(owner, plan))
+            .unwrap_or_else(|| self.free_gold_after_all_reserves(owner));
+        let wage_funding = if self.m3_enabled {
+            free_gold.min(self.wage_tender_spendable_cap(owner, plan_id))
+        } else {
+            free_gold
+        };
+        wage_funding > Gold::ZERO
     }
 
     fn owner_has_project(&self, owner: AgentId) -> bool {
@@ -2952,11 +2976,16 @@ impl Society {
             if max_wage == Gold::ZERO {
                 continue;
             }
-            let free_gold = self
-                .project_plan_for_project(project_id)
+            let plan_id = self.project_plan_for_project(project_id);
+            let free_gold = plan_id
                 .map(|plan| self.free_gold_for_project_plan(owner, plan))
                 .unwrap_or_else(|| self.free_gold_after_all_reserves(owner));
-            let wage_limit = max_wage.min(free_gold);
+            let wage_funding = if self.m3_enabled {
+                free_gold.min(self.wage_tender_spendable_cap(owner, plan_id))
+            } else {
+                free_gold
+            };
+            let wage_limit = max_wage.min(wage_funding);
             if wage_limit == Gold::ZERO {
                 continue;
             }
@@ -2972,19 +3001,26 @@ impl Society {
             let Some(amount) = order.wage_limit.mul_qty(order.qty) else {
                 continue;
             };
-            let available_gold = self
-                .project_plan_for_project(project_id)
-                .map(|plan| self.free_gold_for_project_plan(owner, plan))
-                .unwrap_or_else(|| self.free_gold_after_all_reserves(owner));
-            if available_gold < amount {
+            if wage_funding < amount {
                 continue;
             }
             if !self.labor_reservations.reserve_order(&self.agents, &order) {
                 continue;
             }
             let trades = {
+                let wage_tender = self.labor_wage_tender;
+                let wage_media = if self.m3_enabled {
+                    wage_tender.accepted_media()
+                } else {
+                    LaborWageTender::ParAll.accepted_media()
+                };
                 let money_system = if self.m3_enabled {
                     self.money_system.as_mut()
+                } else {
+                    None
+                };
+                let wage_audit = if self.m3_enabled {
+                    Some(&mut self.wage_payment_audit)
                 } else {
                     None
                 };
@@ -2994,6 +3030,9 @@ impl Society {
                     projects: &mut self.m2_projects,
                     lines: &self.project_lines,
                     money_system,
+                    wage_media,
+                    wage_audit,
+                    wage_tender,
                 };
                 self.labor_book
                     .add_order(order, Some(project_id), self.tick.0, &mut market)
@@ -3109,8 +3148,19 @@ impl Society {
                 continue;
             }
             let trades = {
+                let wage_tender = self.labor_wage_tender;
+                let wage_media = if self.m3_enabled {
+                    wage_tender.accepted_media()
+                } else {
+                    LaborWageTender::ParAll.accepted_media()
+                };
                 let money_system = if self.m3_enabled {
                     self.money_system.as_mut()
+                } else {
+                    None
+                };
+                let wage_audit = if self.m3_enabled {
+                    Some(&mut self.wage_payment_audit)
                 } else {
                     None
                 };
@@ -3120,6 +3170,9 @@ impl Society {
                     projects: &mut self.m2_projects,
                     lines: &self.project_lines,
                     money_system,
+                    wage_media,
+                    wage_audit,
+                    wage_tender,
                 };
                 self.labor_book
                     .add_order(order, None, self.tick.0, &mut market)
@@ -4289,6 +4342,16 @@ impl Society {
             .saturating_sub(self.reserved_gold_all(agent))
     }
 
+    fn wage_tender_spendable_cap(&self, agent: AgentId, plan_id: Option<ProjectPlanId>) -> Gold {
+        let Some(money_system) = &self.money_system else {
+            return Gold::ZERO;
+        };
+        let accepted =
+            money_system.accepted_spendable_total(agent, self.labor_wage_tender.accepted_media());
+        let reserved = self.reserved_gold_all_except_plan(agent, plan_id);
+        accepted.saturating_sub(reserved)
+    }
+
     fn free_spot_tender_after_all_reserves_for_quote(
         &self,
         agent: AgentId,
@@ -4341,16 +4404,9 @@ impl Society {
         let Some(index) = self.agent_index_for(owner) else {
             return Gold::ZERO;
         };
-        let non_project_reserved = self
-            .reservations
-            .reserved_gold(owner)
-            .saturating_add(self.loan_reservations.reserved_gold(owner))
-            .saturating_add(self.labor_reservations.reserved_gold(owner))
-            .saturating_add(
-                self.reserved_project_gold(owner)
-                    .saturating_sub(self.reserved_project_gold_for_plan(plan_id)),
-            );
-        self.agents[index].gold.saturating_sub(non_project_reserved)
+        self.agents[index]
+            .gold
+            .saturating_sub(self.reserved_gold_all_except_plan(owner, Some(plan_id)))
     }
 
     fn project_plan_for_project(&self, project_id: M2ProjectId) -> Option<ProjectPlanId> {
@@ -5293,7 +5349,9 @@ mod tests {
     use crate::capital::{borrow_to_build_line, dry_fish_short_line, ProjectLineId};
     use crate::expect::PriceBelief;
     use crate::good::{Gold, Horizon, Stock, FOOD, GOLD, SALT, WOOD};
-    use crate::money::{DesignatedMoney, MarketMoneyConfig, MengerianConfig, ReserveRatioBps};
+    use crate::money::{
+        DesignatedMoney, LaborWageTender, MarketMoneyConfig, MengerianConfig, ReserveRatioBps,
+    };
     use crate::purpose::ProjectPlanId;
     use crate::scenario::{builtin_market_scenario, MarketScenario, ScenarioName};
 
@@ -7438,6 +7496,193 @@ mod tests {
         assert!(filled.is_empty());
         assert!(society.live_quotes.is_empty());
         assert_eq!(society.books[0].live_order_counts().0, 0);
+    }
+
+    #[test]
+    fn m3_wage_tender_cap_composes_media_with_amount_reserves() {
+        let employer = redemption_agent(1, Gold::ZERO);
+        let mut society = test_m3_society(employer, GOLD, Vec::new());
+        let money_system = society
+            .money_system
+            .as_mut()
+            .expect("M3 ledger is initialized");
+        money_system
+            .credit_specie(AgentId(1), Gold(5))
+            .expect("specie credit succeeds");
+        money_system
+            .credit_fiat(AgentId(1), Gold(5))
+            .expect("fiat credit succeeds");
+        society
+            .money_system
+            .as_ref()
+            .expect("M3 ledger is initialized")
+            .reconcile_agent_cache(&mut society.agents);
+        society.labor_wage_tender = LaborWageTender::SpecieOnly;
+
+        let spot_bid = Order {
+            agent: AgentId(1),
+            side: OrderSide::Bid,
+            good: FOOD,
+            limit: Gold(4),
+            qty: 1,
+            seq: 1,
+            expires_tick: 3,
+        };
+        assert!(society
+            .reservations
+            .reserve_order(&society.agents, &spot_bid));
+
+        assert_eq!(society.free_gold_after_all_reserves(AgentId(1)), Gold(6));
+        assert_eq!(society.wage_tender_spendable_cap(AgentId(1), None), Gold(1));
+
+        society.reservations.release_order(&spot_bid);
+        let larger_spot_bid = Order {
+            limit: Gold(7),
+            seq: 2,
+            ..spot_bid
+        };
+        assert!(society
+            .reservations
+            .reserve_order(&society.agents, &larger_spot_bid));
+
+        assert_eq!(society.free_gold_after_all_reserves(AgentId(1)), Gold(3));
+        assert_eq!(
+            society.wage_tender_spendable_cap(AgentId(1), None),
+            Gold::ZERO
+        );
+
+        society.reservations.release_order(&larger_spot_bid);
+        society
+            .project_funding_plans
+            .push(funding_plan(1, AgentId(1), ProjectLineId(99), Gold(7)));
+
+        assert_eq!(
+            society.wage_tender_spendable_cap(AgentId(1), None),
+            Gold::ZERO
+        );
+        assert_eq!(
+            society.wage_tender_spendable_cap(AgentId(1), Some(ProjectPlanId(1))),
+            Gold(5)
+        );
+    }
+
+    #[test]
+    fn wage_tender_policy_change_leaves_live_hire_order_resting() {
+        let mut employer = test_capitalist(Stock::new(3));
+        employer.gold = Gold::ZERO;
+        let mut worker = redemption_agent(2, Gold::ZERO);
+        worker.labor_capacity = 1;
+        let mut society = Society::from_scenario(MarketScenario {
+            name: "wage-tender-live-order",
+            scenario: ScenarioName::CommodityCreditNeutral,
+            seed: 1,
+            periods: 1,
+            agents: vec![employer, worker],
+            recipes: Vec::new(),
+            events: Vec::new(),
+            money: MarketMoneyConfig::Designated(DesignatedMoney { good: GOLD }),
+        });
+        let line = dry_fish_short_line();
+        society.project_lines = vec![line.clone()];
+        society.m2_projects.push(start_project(
+            AgentId(1),
+            &line,
+            M2ProjectId(1),
+            Tick(0),
+            Gold(10),
+            Gold::ZERO,
+        ));
+        {
+            let money_system = society
+                .money_system
+                .as_mut()
+                .expect("M3 ledger is initialized");
+            money_system.credit_fiat(AgentId(1), Gold(5)).unwrap();
+            money_system.reconcile_agent_cache(&mut society.agents);
+        }
+        society.labor_wage_tender = LaborWageTender::FiatAndSpecie;
+
+        let hire = LaborOrder {
+            agent: AgentId(1),
+            side: FactorSide::Hire,
+            wage_limit: Gold(5),
+            qty: 1,
+            seq: 1,
+            expires_tick: 3,
+        };
+        assert!(society
+            .labor_reservations
+            .reserve_order(&society.agents, &hire));
+        {
+            let mut market = LaborMarketView {
+                agents: &mut society.agents,
+                reservations: &mut society.labor_reservations,
+                projects: &mut society.m2_projects,
+                lines: &society.project_lines,
+                money_system: society.money_system.as_mut(),
+                wage_media: society.labor_wage_tender.accepted_media(),
+                wage_audit: Some(&mut society.wage_payment_audit),
+                wage_tender: society.labor_wage_tender,
+            };
+            assert!(society
+                .labor_book
+                .add_order(hire, Some(M2ProjectId(1)), 0, &mut market)
+                .is_empty());
+        }
+        assert_eq!(
+            society.labor_reservations.reserved_gold(AgentId(1)),
+            Gold(5)
+        );
+
+        society.apply_event_kind(EventKind::SetLaborWageTender(LaborWageTender::SpecieOnly));
+
+        let unchanged = society
+            .labor_book
+            .live_order(AgentId(1), FactorSide::Hire)
+            .expect("hire order remains live");
+        assert_eq!(unchanged.wage_limit, Gold(5));
+        assert_eq!(unchanged.qty, 1);
+        assert_eq!(
+            society.labor_reservations.reserved_gold(AgentId(1)),
+            Gold(5)
+        );
+
+        let work = LaborOrder {
+            agent: AgentId(2),
+            side: FactorSide::Work,
+            wage_limit: Gold(1),
+            qty: 1,
+            seq: 2,
+            expires_tick: 3,
+        };
+        assert!(society
+            .labor_reservations
+            .reserve_order(&society.agents, &work));
+        let trades = {
+            let mut market = LaborMarketView {
+                agents: &mut society.agents,
+                reservations: &mut society.labor_reservations,
+                projects: &mut society.m2_projects,
+                lines: &society.project_lines,
+                money_system: society.money_system.as_mut(),
+                wage_media: society.labor_wage_tender.accepted_media(),
+                wage_audit: Some(&mut society.wage_payment_audit),
+                wage_tender: society.labor_wage_tender,
+            };
+            society.labor_book.add_order(work, None, 0, &mut market)
+        };
+
+        assert!(trades.is_empty());
+        assert!(society.wage_payment_audit.is_empty());
+        let still_resting = society
+            .labor_book
+            .live_order(AgentId(1), FactorSide::Hire)
+            .expect("unfunded hire order keeps resting");
+        assert_eq!(still_resting.wage_limit, Gold(5));
+        assert_eq!(
+            society.labor_reservations.reserved_gold(AgentId(1)),
+            Gold(5)
+        );
     }
 
     #[test]

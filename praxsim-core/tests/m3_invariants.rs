@@ -30,6 +30,8 @@ fn money_ledgers_reconcile_every_tick() {
         ScenarioName::EmergedGoldFiatDebtLegalTender,
         ScenarioName::EmergedGoldFractionalReserve,
         ScenarioName::EmergedGoldFiatCreditExpansion,
+        ScenarioName::EmergedGoldFiatWageRefusalControl,
+        ScenarioName::EmergedGoldFiatWageLegalTender,
         ScenarioName::EmergedGoldIssuerRepaymentFiatRefusalControl,
         ScenarioName::EmergedGoldIssuerRepaymentFiatTender,
         ScenarioName::EmergedGoldReserveLeashControl,

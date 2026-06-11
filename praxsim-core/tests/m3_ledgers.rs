@@ -23,6 +23,8 @@ const M3_SCENARIOS: &[ScenarioName] = &[
     ScenarioName::EmergedGoldFiatDebtLegalTender,
     ScenarioName::EmergedGoldFractionalReserve,
     ScenarioName::EmergedGoldFiatCreditExpansion,
+    ScenarioName::EmergedGoldFiatWageRefusalControl,
+    ScenarioName::EmergedGoldFiatWageLegalTender,
     ScenarioName::EmergedGoldIssuerRepaymentFiatRefusalControl,
     ScenarioName::EmergedGoldIssuerRepaymentFiatTender,
     ScenarioName::EmergedGoldReserveLeashControl,
@@ -78,6 +80,8 @@ fn money_ledgers_reconcile_every_tick() {
                     | ScenarioName::EmergedGoldFiatDebtRefusalControl
                     | ScenarioName::EmergedGoldFiatDebtLegalTender
                     | ScenarioName::EmergedGoldFiatCreditExpansion
+                    | ScenarioName::EmergedGoldFiatWageRefusalControl
+                    | ScenarioName::EmergedGoldFiatWageLegalTender
                     | ScenarioName::EmergedGoldIssuerRepaymentFiatRefusalControl
                     | ScenarioName::EmergedGoldIssuerRepaymentFiatTender
             ) {
@@ -179,6 +183,8 @@ fn expected_regime_for_tick(name: ScenarioName, tick: u64) -> Regime {
         | ScenarioName::EmergedGoldFiatDebtRefusalControl
         | ScenarioName::EmergedGoldFiatDebtLegalTender
         | ScenarioName::EmergedGoldFiatCreditExpansion
+        | ScenarioName::EmergedGoldFiatWageRefusalControl
+        | ScenarioName::EmergedGoldFiatWageLegalTender
         | ScenarioName::EmergedGoldIssuerRepaymentFiatRefusalControl
         | ScenarioName::EmergedGoldIssuerRepaymentFiatTender => Regime::Fiat,
         ScenarioName::CommodityCreditNeutral | ScenarioName::EmergedGoldSoundControl => {

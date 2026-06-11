@@ -723,14 +723,32 @@ the issuer refuses and the debt **defaults** (fiat overhang retained); under
 **public specie unchanged** (the Option-A invariant). The golden scenario runs through this
 same path, so `FiatOnly` is byte-identical and the golden held.
 
-**The tender thread is complete.** Legal-tender refusal-vs-acceptance is now explicit on
-all six monetary surfaces: public spot exchange (M11 fiat, M14 bank-claim), public
-commodity-debt discharge (M12 fiat, M13 bank-claim), bank-loan repayment (M15 bank-claim),
-and issuer fiat-credit repayment (M16 fiat) — each cleanly separating *who must accept
-what* from money creation, and distinguishing public transfer (M13/M14) from credit
-contraction (M15/M16).
+**Phase 2L (M17) — labor-wage tender — IMPLEMENTED (current change).** Makes the wage
+surface explicit on the M8 `emerged-gold-fiat-credit-expansion` base. A new
+`LaborWageTender` policy (`ParAll` default, `SpecieOnly`, `FiatAndSpecie`) gates only
+M3 wage settlement, the hire-bid funding caps, and the first project-funding feasibility
+check. The base's silent default is now named `ParAll` and remains byte-identical: the
+M3 golden hash stays `0x27c2_820c_7db0_795a`.
 
-**Possible later phases.** Labor-wage tender, tax receivability, endogenous
+The proof pair isolates the transmission channel. In the base, the project-cluster
+capitalists hold no specie, no claims, and no stock; every wage they pay is borrowed
+issuer fiat. `emerged-gold-fiat-wage-refusal-control` sets labor wages to `SpecieOnly`:
+issuer credit still issues, but fiat-only employers cannot fund a wage bid, no labor
+trade clears, structure length stays zero, no bust consumes capital, and the unspent fiat
+round-trips to the issuer at maturity. `emerged-gold-fiat-wage-legal-tender` sets wages
+to `FiatAndSpecie` and reproduces the base run byte-for-byte, with the new
+`--wage-payment-tape` proving each committed wage is paid in fiat. M17 is not bank-claim
+wage tender, tax receivability, spot tender, debt tender, bank or issuer repayment
+tender, redemption, worker psychology, or a price-control model.
+
+**The tender thread is complete.** Legal-tender refusal-vs-acceptance is now explicit on
+all seven monetary surfaces: public spot exchange (M11 fiat, M14 bank-claim), public
+commodity-debt discharge (M12 fiat, M13 bank-claim), bank-loan repayment (M15 bank-claim),
+issuer fiat-credit repayment (M16 fiat), and labor wages (M17 fiat) — each cleanly
+separating *who must accept what* from money creation, and distinguishing public transfer
+(M13/M14/M17) from credit contraction (M15/M16).
+
+**Possible later phases.** Tax receivability, bank-claim wage tender, endogenous
 depositor-panic / bank-closure reactions, a combined emerged-gold bank+fiat crisis
 scenario, a runtime V2→M3 bridge, and population scaling with `export-serde` remain open,
 deliberately out of scope so far.
