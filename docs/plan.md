@@ -723,7 +723,7 @@ the issuer refuses and the debt **defaults** (fiat overhang retained); under
 **public specie unchanged** (the Option-A invariant). The golden scenario runs through this
 same path, so `FiatOnly` is byte-identical and the golden held.
 
-**Phase 2L (M17) — labor-wage tender — IMPLEMENTED (current change).** Makes the wage
+**Phase 2L (M17) — labor-wage tender — IMPLEMENTED (`727d08a`).** Makes the wage
 surface explicit on the M8 `emerged-gold-fiat-credit-expansion` base. A new
 `LaborWageTender` policy (`ParAll` default, `SpecieOnly`, `FiatAndSpecie`) gates only
 M3 wage settlement, the hire-bid funding caps, and the first project-funding feasibility
