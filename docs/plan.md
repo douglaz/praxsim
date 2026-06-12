@@ -748,7 +748,7 @@ issuer fiat-credit repayment (M16 fiat), and labor wages (M17 fiat) — each cle
 separating *who must accept what* from money creation, and distinguishing public transfer
 (M13/M14/M17) from credit contraction (M15/M16).
 
-**Phase 2M (M18) — emergence-robustness harness — IMPLEMENTED.** A measurement
+**Phase 2M (M18) — emergence-robustness harness — IMPLEMENTED (`22fc25c`).** A measurement
 milestone in the M4 tradition, not a tuning milestone. Every Mengerian result so far
 (M5 salt, M6 gold) ran on a hand-built ten-agent cast; M18 builds the instrument that
 asks whether commodity money emerges from the *unchanged* barter/saleability/promotion
