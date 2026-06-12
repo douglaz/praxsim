@@ -81,6 +81,12 @@ directory's `plan.md`; this repository is the executable kernel.
   and correctly fails to emerge on degenerate worlds. Measurement only — it
   changes no promotion rule and asserts no target on the rate (see
   [Emergence robustness](#emergence-robustness)).
+- M19 adds the emergence-conditions study: a `--vary` Cartesian sweep mode and a
+  new demand-breadth-skew worldgen axis, used to map the dose-response of money
+  emergence across promotion floors, patience, demand asymmetry, and time budget.
+  Still measurement only — nothing re-defaults; the M18 baseline reproduces
+  bit-for-bit. Findings and the recommended G5 envelope are written up in
+  [`docs/emergence-study.md`](docs/emergence-study.md).
 
 ## V2 scenario
 
@@ -187,6 +193,64 @@ baseline rate is therefore a property of the kernel's preference/saleability mec
 not a prediction about a spatial economy. Its game-side analogue is `game-spec.md`
 §10.3's G5 gate, which re-runs this same emergence measurement under those frictions and
 applies a post-tuning acceptance target (M18 itself applies none).
+
+### Emergence-conditions study (`--vary`)
+
+M19 extends the harness with a deterministic Cartesian sweep mode that answers
+M18's open question — **under what conditions does money emerge?** — without
+changing any default. Every studied variation flows through `--vary KEY=V1,V2,...`
+(repeatable); the shipped defaults still reproduce the M18 baseline bit-for-bit.
+
+```bash
+cargo run -p praxsim -- emergence --vary demand-breadth-skew-bps=0,2500,5000,7500 -f csv
+cargo run -p praxsim -- emergence --vary promotion-threshold-bps=1500,2500,3500,4500 --vary lead-margin-bps=500,1000,1500 -f csv
+```
+
+`--vary` keys: `promotion-threshold-bps`, `lead-margin-bps`,
+`min-counterpart-goods`, `stability-ticks`, `indirect-min-share-bps`,
+`min-total-acceptances-floor`, `min-acceptor-share-bps`, `future-want-share-bps`,
+`demand-breadth-skew-bps`, `periods`. Combos run in deterministic Cartesian order;
+every combo uses the **same** master seed and world count (paired comparison) and
+is paired with an automatic 50-world degenerate control. `--vary` emits one combo
+row per combination:
+
+```text
+<combo key=value columns>, worlds, in_envelope, promoted, emergence_rate_bps,
+distinct_winners, promotion_tick_median, promotion_tick_p90,
+money_use_share_bps, winner_share_median_bps, degenerate_promotions,
+conservation_failures
+```
+
+The new `demand-breadth-skew-bps` axis (default 0 → zero extra RNG draws → M18
+worlds byte-identical) boosts, per world, one **randomly drawn** good's appearance
+in want scales — a saleability differential, no good designated globally. The skew
+target and per-want redirect rolls are drawn from an **isolated** RNG stream, so
+positive-skew worlds stay paired world-for-world with the skew-0 baseline (only
+redirected want values differ). The two
+quality aggregates (`money_use_share_bps`, `winner_share_median_bps`) are the
+Goodhart guards over promoted in-envelope worlds; empty-promotion combos report
+blank quality fields, not zeros.
+
+**Headline curves** (seed 18, in-envelope rate in bps; full tables and verdicts in
+[`docs/emergence-study.md`](docs/emergence-study.md)):
+
+| Hypothesis (axis) | dose → response | verdict |
+| --- | --- | --- |
+| H1 floors (promotion-threshold 4500→2500) | 1050 → 2000 | supported (Goodhart-risk lever) |
+| H2 patience (future-want-share 0→9000) | 1050 = 1050 = 1050 = 1050 | refuted (null) |
+| H3 asymmetry (demand-breadth-skew 0→7500) | 1050 → 2250 (monotone), winner==target ≥96% | supported (Goodhart-safe lever) |
+| H4 time (periods 40→160) | 1050 = 1050 = 1050 | refuted |
+
+H3 is a clean monotone dose-response: the skew target and redirect rolls are drawn
+from an isolated stream, so positive-skew worlds are paired world-for-world with
+the skew-0 baseline and the rate change is attributable to demand asymmetry alone.
+H3 × H1 is roughly additive: strict floors **and** symmetric (Mengerian-desert)
+worlds both depress the baseline, independently. Recommended G5 starting envelope:
+a `demand-breadth-skew` floor of 5000–7500 (which roughly doubles the rate to
+**2380 bps** at 500 worlds while *improving* promotion quality), default config
+floors, 40 ticks. See [`docs/emergence-study.md`](docs/emergence-study.md) for the dose-response
+tables, per-hypothesis verdicts, the H3×H1 reading, quality trajectories, the
+recommended envelope, and future work.
 
 ## M3 scenarios
 
@@ -613,10 +677,19 @@ cargo run -p praxsim -- sweep fiat-credit-expansion --vary issuer-credit-per-tic
 cargo run -p praxsim -- emergence --worlds 200 -s 18 -f table
 cargo run -p praxsim -- emergence --worlds 50 --family degenerate -f table
 cargo run -p praxsim -- emergence --worlds 200 -s 18 -f csv -o emergence-baseline.csv
+cargo run -p praxsim -- emergence --vary demand-breadth-skew-bps=0,2500,5000,7500 -f csv
+cargo run -p praxsim -- emergence --vary promotion-threshold-bps=2500,4500 --vary lead-margin-bps=500,1500 -f csv
 ```
 
 Sweep keys are `issuer-credit-per-tick`, `bank-credit-per-tick`,
 `reserve-ratio-bps`, and `fiscal-print`. The `emergence` command takes no
 scenario argument — it owns its world generation — and rejects the `run` tape
 flags; its envelope, families, and calibration baseline are documented under
-[Emergence robustness](#emergence-robustness).
+[Emergence robustness](#emergence-robustness). The `emergence --vary` study mode
+(M19) Cartesian-sweeps a whitelisted parameter set
+(`promotion-threshold-bps`, `lead-margin-bps`, `min-counterpart-goods`,
+`stability-ticks`, `indirect-min-share-bps`, `min-total-acceptances-floor`,
+`min-acceptor-share-bps`, `future-want-share-bps`, `demand-breadth-skew-bps`,
+`periods`) and emits one summary row per combo; the dose-response findings are in
+[`docs/emergence-study.md`](docs/emergence-study.md). `--vary` is incompatible with
+`--family` (it drives its own random corpus plus a degenerate control).

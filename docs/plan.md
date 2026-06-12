@@ -796,6 +796,56 @@ prax emergence --worlds 50 --family degenerate -f table
 prax emergence --worlds 200 -s 18 -f csv -o emergence-baseline.csv
 ```
 
+**Phase 2N (M19) — emergence-conditions study — IMPLEMENTED.** A STUDY milestone, not
+a tuning one: it extends the M18 instrument with a `--vary` Cartesian sweep mode and one
+new worldgen axis (`demand-breadth-skew-bps`), runs a structured dose-response experiment
+over four falsification-shaped hypotheses, and writes up the findings with a recommended
+G5 worldgen envelope in `docs/emergence-study.md`. It changes **no default**: an
+`EmergenceTuning` overrides struct (all `None` = today's pinned values) threads through
+`generate_world`/`run_emergence_corpus` so the M18 baseline reproduces bit-for-bit
+(golden-pinned over the default 200-world per-world rows). The new skew axis consumes
+**zero** RNG draws at its default 0 — the sharp RNG-stream invariant — and at skew > 0
+boosts one per-world *randomly drawn* good's appearance in want scales (a saleability
+differential; no good designated globally) using an **isolated** RNG stream for the
+target and redirect rolls, so the main generation stream is untouched and positive-skew
+worlds are paired world-for-world with the skew-0 baseline. Each combo runs at the
+**same** master seed (paired comparison) plus an automatic 50-world degenerate control,
+and reports two
+additive quality aggregates (`money_use_share_bps`, `winner_share_median_bps`) over
+promoted in-envelope worlds; empty statistics stay empty.
+
+**Study findings (seed 18, in-envelope rate in bps).** **H1 (floors): supported** —
+relaxing the promotion threshold (4500 → 2500) or the acceptor-share quorum (3000 → 1000)
+each roughly doubles the rate (1050 → ~2000–2200), but spends quality (winner-share
+median drifts down); the lead margin is secondary and the total-acceptances floor nearly
+inert. **H2 (patience): refuted (null)** — `future-want-share` 0 → 9000 leaves the
+rate unchanged at 1050 bps (the store-of-value want lands on a uniform-random good,
+so it concentrates saleability on none). **H3 (asymmetry, the Mengerian hypothesis): supported, monotone** — the rate
+rises at every step with skew (1050 → 1400 → 1550 → 2250 at 200 worlds; 1200 → 2380 at 500),
+the winner *is* the skew target in ≥96% of promoted worlds at skew ≥ 5000 (200w; ~85–91% at
+500w), all six goods appear as targets, and quality *rises* (money-use → 100%, winner-share
+median → 5000) — asymmetry is the Goodhart-**safe** lever, floor-relaxation the
+Goodhart-risk one. The dose-response is clean because the skew target and redirect rolls are
+drawn from an isolated stream, so positive-skew worlds are paired world-for-world with the
+skew-0 baseline. **H4 (time): refuted** —
+`periods` 40/80/160 give byte-identical results; emergence is settled by tick 6 (p90).
+**H3 × H1** is roughly additive: the baseline 10.5% is low for *both* reasons — strict
+floors *and* near-symmetric (Mengerian-desert) worlds — independently. **Recommended G5
+starting envelope:** a demand-breadth-skew floor of 5000–7500 (measured 2380 bps / 23.8%
+at 500 worlds with quality intact), default config floors, 40 ticks — far below the game
+§10.3's ≥80% target, the remaining gap being the game's spatial/encounter frictions, not a
+lab re-tuning. **DoD met:** 10 acceptance tests in `m19_emergence_study.rs` (golden
+baseline, sweep determinism, parser discipline, Cartesian coverage, paired-world identity,
+skew-zero no-draw, random-target, monotone breadth, well-formed quality aggregates,
+default-path identity); full suite green; M3 golden `0x27c2_820c_7db0_795a` and the M5/M6
+pins unchanged. The study document is the deliverable; the follow-up re-defaulting (if
+any) cites it. Example:
+```
+prax emergence --vary demand-breadth-skew-bps=0,2500,5000,7500 -f csv
+prax emergence --vary promotion-threshold-bps=1500,2500,3500,4500 --vary lead-margin-bps=500,1000,1500 -f csv
+prax emergence --worlds 500 -s 18 --vary demand-breadth-skew-bps=0,5000,7500 -f csv
+```
+
 **Possible later phases.** Tax receivability, bank-claim wage tender, endogenous
 depositor-panic / bank-closure reactions, a combined emerged-gold bank+fiat crisis
 scenario, a runtime V2→M3 bridge, and `export-serde` remain open, deliberately out of

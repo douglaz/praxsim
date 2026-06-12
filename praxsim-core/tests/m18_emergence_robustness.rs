@@ -332,6 +332,10 @@ fn baseline_calibration_is_pinned() {
 }
 
 // Guard: the winner histogram counts only goods that actually won, in id order.
+// The histogram is scoped to in-envelope promotions (it shares the rate's
+// denominator); this `total_histogram == total_promoted` identity therefore holds
+// exactly because the seed-18 baseline is 100% in-envelope (no out-of-envelope
+// promotion exists to diverge the two counts).
 #[test]
 fn winner_histogram_matches_promotions() {
     let (outcomes, summary) = run_emergence_corpus(

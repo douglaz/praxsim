@@ -61,6 +61,38 @@ impl Default for WorldEnvelope {
     }
 }
 
+/// Per-run overrides for the emergence STUDY (M19). Every field is `None` by
+/// default; `EmergenceTuning::default()` reproduces the M18 instrument exactly,
+/// bit-for-bit. The study's `--vary` sweep is the *only* way variation enters:
+/// nothing here re-defaults the worldgen envelope, the pinned `MengerianConfig`
+/// constants, the floor formulas, or the 40-tick budget.
+///
+/// The two floor FORMULAS are parameterized through these fields only:
+///   `min_total_acceptances = max(floor, population)`            (floor default 12)
+///   `min_acceptor_agents   = max(3, population * share_bps / 10_000)` (share default 3000)
+/// With the defaults these are bit-identical to the `build_scenario` helper today.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EmergenceTuning {
+    // Generated-world `MengerianConfig` overrides (`None` = pinned value).
+    pub promotion_threshold_bps: Option<u16>,
+    pub lead_margin_bps: Option<u16>,
+    pub min_counterpart_goods: Option<u16>,
+    pub stability_ticks: Option<u32>,
+    pub indirect_min_share_bps: Option<u16>,
+    /// The pinned `12` in `min_total_acceptances = max(12, population)`.
+    pub min_total_acceptances_floor: Option<u32>,
+    /// The pinned `3000` (= 3/10) in `min_acceptor_agents = max(3, pop * bps / 10000)`.
+    pub min_acceptor_share_bps: Option<u16>,
+    // Envelope overrides.
+    pub future_want_share_bps: Option<u16>,
+    /// NEW axis (H3): per-world demand-breadth skew toward one randomly drawn
+    /// good. Pinned `0`. At `0` the generator consumes ZERO additional RNG
+    /// draws, so every M18 world is byte-identical (golden-guarded).
+    pub demand_breadth_skew_bps: Option<u16>,
+    // Run budget.
+    pub periods: Option<u64>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorldFamily {
     Random,
@@ -105,6 +137,11 @@ pub struct WorldProfile {
     pub candidate_goods: u8,
     pub surplus_goods: u8,
     pub class: WorldClass,
+    /// The randomly drawn demand-breadth skew target (H3), or `None` when
+    /// `demand_breadth_skew_bps == 0` (the default). It is per-world random,
+    /// drawn from this world's own candidate subset; no good is designated
+    /// globally. At skew 0 it is always `None` and no draw is consumed.
+    pub skew_target: Option<GoodId>,
 }
 
 #[derive(Clone, Debug)]
@@ -135,14 +172,34 @@ pub fn generate_world(
     family: WorldFamily,
     envelope: &WorldEnvelope,
 ) -> GeneratedWorld {
-    let world_seed = sub_seed(master_seed, world_index);
-    generate_world_from_seed(world_seed, family, envelope)
+    generate_world_tuned(
+        master_seed,
+        world_index,
+        family,
+        envelope,
+        &EmergenceTuning::default(),
+    )
 }
 
-pub(crate) fn generate_world_from_seed(
+/// Tuned variant of [`generate_world`]: applies the M19 [`EmergenceTuning`]
+/// overrides. With `EmergenceTuning::default()` it is byte-identical to
+/// [`generate_world`].
+pub fn generate_world_tuned(
+    master_seed: u64,
+    world_index: u32,
+    family: WorldFamily,
+    envelope: &WorldEnvelope,
+    tuning: &EmergenceTuning,
+) -> GeneratedWorld {
+    let world_seed = sub_seed(master_seed, world_index);
+    generate_world_from_seed_tuned(world_seed, family, envelope, tuning)
+}
+
+pub(crate) fn generate_world_from_seed_tuned(
     world_seed: u64,
     family: WorldFamily,
     envelope: &WorldEnvelope,
+    tuning: &EmergenceTuning,
 ) -> GeneratedWorld {
     let mut rng = Rng::new(world_seed);
 
@@ -159,15 +216,51 @@ pub(crate) fn generate_world_from_seed(
         u64::from(envelope.population.1),
     ) as u16;
 
+    let future_want_share_bps = tuning
+        .future_want_share_bps
+        .unwrap_or(envelope.future_want_share_bps);
+    let future_want_share_is_swept = tuning.future_want_share_bps.is_some();
+    let skew_bps = tuning.demand_breadth_skew_bps.unwrap_or(0);
+
     let agent_stock_slots = max_good_id(&GOOD_POOL);
-    let agents = match family {
-        WorldFamily::Random => generate_random_agents(&mut rng, population, &candidates, envelope),
-        WorldFamily::Degenerate => generate_degenerate_agents(
-            &mut rng,
-            population,
-            &candidates,
-            envelope,
-            agent_stock_slots,
+    let (agents, skew_target) = match family {
+        WorldFamily::Random => {
+            // The skew target is drawn ONLY when skewing is active, from an
+            // ISOLATED per-world stream that never touches the main `rng`. So at
+            // skew 0 no draw is consumed (M18 golden), and at skew > 0 the main
+            // stream stays byte-identical to skew 0 — population, candidates,
+            // endowments and base wants are all PAIRED across every skew level
+            // for the same seed; only redirected near-want VALUES differ.
+            let skew_target = if skew_bps > 0 {
+                let mut skew_rng = Rng::new(skew_world_seed(world_seed));
+                Some(candidates[draw_index(&mut skew_rng, candidates.len())])
+            } else {
+                None
+            };
+            let agents = generate_random_agents(
+                &mut rng,
+                population,
+                &candidates,
+                envelope,
+                RandomAgentTuning {
+                    future_want_share_bps,
+                    future_want_share_is_swept,
+                    world_seed,
+                    skew_target,
+                    skew_bps,
+                },
+            );
+            (agents, skew_target)
+        }
+        WorldFamily::Degenerate => (
+            generate_degenerate_agents(
+                &mut rng,
+                population,
+                &candidates,
+                envelope,
+                agent_stock_slots,
+            ),
+            None,
         ),
     };
 
@@ -182,9 +275,10 @@ pub(crate) fn generate_world_from_seed(
         candidate_goods: u8::try_from(candidates.len()).unwrap_or(u8::MAX),
         surplus_goods: surplus,
         class,
+        skew_target,
     };
 
-    let scenario = build_scenario(world_seed, population, agents, candidates);
+    let scenario = build_scenario(world_seed, population, agents, candidates, tuning);
     GeneratedWorld {
         world_seed,
         scenario,
@@ -197,6 +291,7 @@ fn generate_random_agents(
     population: u16,
     candidates: &[GoodId],
     envelope: &WorldEnvelope,
+    tuning: RandomAgentTuning,
 ) -> Vec<Agent> {
     let mut agents = Vec::with_capacity(usize::from(population));
     let stock_slots = max_good_id(&GOOD_POOL);
@@ -236,9 +331,37 @@ fn generate_random_agents(
             u64::from(envelope.wants_per_agent.0),
             u64::from(envelope.wants_per_agent.1),
         ) as usize;
+
+        // Demand-breadth skew (H3): the redirect DECISION is taken from an
+        // ISOLATED per-agent stream so the main `rng` draws exactly one uniform
+        // want per slot, byte-identical to skew 0. Endowments, want counts and
+        // future wants therefore stay paired across every skew level for the same
+        // seed; only the value of a redirected near-want changes. Across positive
+        // skew levels the isolated stream is identical (it is seeded from the
+        // world+agent, not the bps), so more bps -> a superset of redirected
+        // wants — monotone by construction.
+        let mut skew_rng =
+            (tuning.skew_bps > 0).then(|| Rng::new(skew_agent_seed(tuning.world_seed, id)));
         let mut scale = Vec::new();
         for _ in 0..want_count {
-            let good = want_pool[draw_index(rng, want_pool.len())];
+            let drawn = want_pool[draw_index(rng, want_pool.len())];
+            let good = match (&mut skew_rng, tuning.skew_target) {
+                (Some(skew_rng), Some(target)) => {
+                    // Redirect to the target only when it is genuinely demandable
+                    // for this agent (in the want pool of non-held goods).
+                    // Redirecting onto an already-held good would make a
+                    // self-satisfied want — inert, no demand — so the boost
+                    // concentrates REAL demand breadth, the cleanest test of the
+                    // saleability-differential hypothesis.
+                    let roll = draw_in_range(skew_rng, 0, 9_999) as u16;
+                    if roll < tuning.skew_bps && want_pool.contains(&target) {
+                        target
+                    } else {
+                        drawn
+                    }
+                }
+                _ => drawn,
+            };
             scale.push(near_want(good));
         }
 
@@ -246,26 +369,103 @@ fn generate_random_agents(
         // larger Later-horizon want on a randomly drawn good — the demand for
         // a store of value, randomized so the winner varies.
         let roll = draw_in_range(rng, 0, 9_999) as u16;
-        if roll < envelope.future_want_share_bps {
-            let good = candidates[draw_index(rng, candidates.len())];
-            let need = draw_in_range(
+        if tuning.future_want_share_is_swept {
+            add_swept_future_wants(
                 rng,
-                u64::from(FUTURE_NEED_QTY.0),
-                u64::from(FUTURE_NEED_QTY.1),
-            ) as usize;
-            let horizon = draw_in_range(
-                rng,
-                u64::from(FUTURE_HORIZON.0),
-                u64::from(FUTURE_HORIZON.1),
-            ) as u8;
-            for _ in 0..need {
-                scale.push(future_want(good, horizon));
-            }
+                &mut scale,
+                candidates,
+                envelope.future_want_share_bps,
+                tuning.future_want_share_bps,
+                roll,
+                tuning.world_seed,
+                id,
+            );
+        } else if roll < tuning.future_want_share_bps {
+            let (good, need, horizon) = draw_future_want_details(rng, candidates);
+            add_future_wants(&mut scale, good, need, horizon);
         }
 
         agents.push(build_agent(id, stock, scale, stock_slots));
     }
     agents
+}
+
+#[derive(Clone, Copy)]
+struct RandomAgentTuning {
+    future_want_share_bps: u16,
+    future_want_share_is_swept: bool,
+    world_seed: u64,
+    skew_target: Option<GoodId>,
+    skew_bps: u16,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_swept_future_wants(
+    rng: &mut Rng,
+    scale: &mut Vec<Want>,
+    candidates: &[GoodId],
+    stream_anchor_bps: u16,
+    future_want_share_bps: u16,
+    roll: u16,
+    world_seed: u64,
+    agent_id: u16,
+) {
+    let add_future = roll < future_want_share_bps;
+    if roll < stream_anchor_bps {
+        // Burn exactly the draws the pinned envelope default would have consumed.
+        // This keeps explicit `--vary future-want-share-bps=<default>` identical
+        // to the M18 default while lower values only remove Later wants.
+        let (good, need, horizon) = draw_future_want_details(rng, candidates);
+        if add_future {
+            add_future_wants(scale, good, need, horizon);
+        }
+    } else if add_future {
+        // Above the pinned stream anchor, add patience demand from an isolated
+        // per-agent stream so higher future-share values do not shift later
+        // agents' endowments or near wants.
+        let mut future_rng = Rng::new(future_want_seed(world_seed, agent_id));
+        let (good, need, horizon) = draw_future_want_details(&mut future_rng, candidates);
+        add_future_wants(scale, good, need, horizon);
+    }
+}
+
+fn draw_future_want_details(rng: &mut Rng, candidates: &[GoodId]) -> (GoodId, usize, u8) {
+    let good = candidates[draw_index(rng, candidates.len())];
+    let need = draw_in_range(
+        rng,
+        u64::from(FUTURE_NEED_QTY.0),
+        u64::from(FUTURE_NEED_QTY.1),
+    ) as usize;
+    let horizon = draw_in_range(
+        rng,
+        u64::from(FUTURE_HORIZON.0),
+        u64::from(FUTURE_HORIZON.1),
+    ) as u8;
+    (good, need, horizon)
+}
+
+fn add_future_wants(scale: &mut Vec<Want>, good: GoodId, need: usize, horizon: u8) {
+    for _ in 0..need {
+        scale.push(future_want(good, horizon));
+    }
+}
+
+fn future_want_seed(world_seed: u64, agent_id: u16) -> u64 {
+    world_seed ^ 0xA076_1D64_78BD_642F ^ u64::from(agent_id).wrapping_mul(0xE703_7ED1_A0B4_28DB)
+}
+
+/// Isolated world-level stream that picks the demand-breadth skew target without
+/// drawing from the main generation `rng`, so the skew axis is paired against the
+/// skew-0 baseline (main stream untouched).
+fn skew_world_seed(world_seed: u64) -> u64 {
+    world_seed ^ 0x9E37_79B9_7F4A_7C15
+}
+
+/// Isolated per-agent stream for skew redirect rolls. Seeded from world+agent
+/// (NOT the bps value) so the roll sequence is identical across skew levels — the
+/// guarantee that makes demand breadth monotone in the bps.
+fn skew_agent_seed(world_seed: u64, agent_id: u16) -> u64 {
+    world_seed ^ 0x2545_F491_4F6C_DD1D ^ u64::from(agent_id).wrapping_mul(0xBF58_476D_1CE4_E5B9)
 }
 
 fn generate_degenerate_agents(
@@ -342,27 +542,30 @@ fn build_scenario(
     population: u16,
     agents: Vec<Agent>,
     candidates: Vec<GoodId>,
+    tuning: &EmergenceTuning,
 ) -> MarketScenario {
+    // Pinned floor formulas (recorded in the calibration report); the M19
+    // overrides parameterize the constants, with `None` reproducing them
+    // bit-for-bit:
+    //   min_total_acceptances = max(floor, population)         (floor default 12)
+    //   min_acceptor_agents   = max(3, population * share / 10000) (share default 3000)
+    let acceptance_floor = tuning.min_total_acceptances_floor.unwrap_or(12);
     let config = MengerianConfig {
         candidate_goods: candidates,
-        // Floors scale with population so a 40-agent world cannot promote on a
-        // 6-agent quorum. Pinned formulas (recorded in the calibration report):
-        //   min_total_acceptances = max(12, population)
-        //   min_acceptor_agents   = max(3, population * 3 / 10)
-        min_total_acceptances: u32::from(population).max(12),
-        promotion_threshold_bps: 4_500,
-        lead_margin_bps: 1_500,
-        min_acceptor_agents: min_acceptor_agents(population),
-        min_counterpart_goods: 2,
-        stability_ticks: 2,
-        indirect_min_acceptance_share_bps: 3_000,
+        min_total_acceptances: u32::from(population).max(acceptance_floor),
+        promotion_threshold_bps: tuning.promotion_threshold_bps.unwrap_or(4_500),
+        lead_margin_bps: tuning.lead_margin_bps.unwrap_or(1_500),
+        min_acceptor_agents: min_acceptor_agents(population, tuning.min_acceptor_share_bps),
+        min_counterpart_goods: tuning.min_counterpart_goods.unwrap_or(2),
+        stability_ticks: tuning.stability_ticks.unwrap_or(2),
+        indirect_min_acceptance_share_bps: tuning.indirect_min_share_bps.unwrap_or(3_000),
     };
 
     MarketScenario {
         name: GENERATED_WORLD_NAME,
         scenario: ScenarioName::MengerGoldMoney,
         seed: world_seed,
-        periods: WORLD_PERIODS,
+        periods: tuning.periods.unwrap_or(WORLD_PERIODS),
         agents,
         recipes: Vec::new(),
         events: Vec::new(),
@@ -370,8 +573,14 @@ fn build_scenario(
     }
 }
 
-fn min_acceptor_agents(population: u16) -> u16 {
-    let scaled = u32::from(population) * 3 / 10;
+/// `max(3, population * share_bps / 10_000)`. `None` uses the pinned `3/10`
+/// formula literally so the default config is bit-identical to M18; `Some(3000)`
+/// yields the same value but is the explicit-sweep form.
+fn min_acceptor_agents(population: u16, share_bps: Option<u16>) -> u16 {
+    let scaled = match share_bps {
+        None => u32::from(population) * 3 / 10,
+        Some(bps) => u32::from(population) * u32::from(bps) / 10_000,
+    };
     u16::try_from(scaled.max(3)).unwrap_or(u16::MAX)
 }
 

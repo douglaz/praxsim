@@ -2,7 +2,10 @@ use std::env;
 use std::fs;
 use std::process;
 
-use praxsim_core::emergence::{render_emergence, run_emergence_corpus, EmergenceFormat};
+use praxsim_core::emergence::{
+    parse_emergence_axis, render_emergence, render_emergence_sweep, run_emergence_corpus,
+    run_emergence_sweep, EmergenceFormat, EmergenceSweepAxis,
+};
 use praxsim_core::metrics::build_m4_records;
 use praxsim_core::report::{
     render, render_bank_repayment_tape, render_bank_tape, render_barter_tape,
@@ -213,13 +216,19 @@ fn run_sweep(args: &[String]) -> Result<(), String> {
 fn run_emergence(args: &[String]) -> Result<(), String> {
     let mut worlds = 200u32;
     let mut seed = 18u64;
-    let mut family = WorldFamily::Random;
+    let mut family = None;
     let mut format = EmergenceFormat::Table;
     let mut output_file = None;
+    let mut axes: Vec<EmergenceSweepAxis> = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--vary" => {
+                let value = take_value(args, i, "--vary", false)?;
+                axes.push(parse_emergence_axis(value)?);
+                i += 2;
+            }
             "--worlds" => {
                 let value = take_value(args, i, "--worlds", false)?;
                 worlds = value
@@ -239,8 +248,9 @@ fn run_emergence(args: &[String]) -> Result<(), String> {
             }
             "--family" => {
                 let value = take_value(args, i, "--family", false)?;
-                family =
-                    WorldFamily::parse(value).ok_or_else(|| format!("unknown family '{value}'"))?;
+                family = Some(
+                    WorldFamily::parse(value).ok_or_else(|| format!("unknown family '{value}'"))?,
+                );
                 i += 2;
             }
             "-f" => {
@@ -261,8 +271,24 @@ fn run_emergence(args: &[String]) -> Result<(), String> {
     }
 
     let envelope = WorldEnvelope::default();
-    let (outcomes, summary) = run_emergence_corpus(seed, worlds, family, &envelope);
-    let rendered = render_emergence(&outcomes, &summary, format);
+    let rendered = if axes.is_empty() {
+        // No-vary mode: the M18 instrument, byte-for-byte unchanged.
+        let (outcomes, summary) = run_emergence_corpus(
+            seed,
+            worlds,
+            family.unwrap_or(WorldFamily::Random),
+            &envelope,
+        );
+        render_emergence(&outcomes, &summary, format)
+    } else {
+        // --vary STUDY mode: combo rows only. The random corpus and its automatic
+        // degenerate control are driven internally; --family does not apply.
+        if family.is_some() {
+            return Err("--family cannot be combined with --vary".to_string());
+        }
+        let rows = run_emergence_sweep(seed, worlds, &envelope, &axes)?;
+        render_emergence_sweep(&axes, &rows, format)
+    };
 
     if let Some(path) = output_file {
         fs::write(path, rendered).map_err(|err| err.to_string())?;
@@ -659,7 +685,9 @@ fn help_text() -> String {
         "  prax metrics <scenario> [-p PERIODS] [-s SEED] [-f table|csv] [-o FILE]",
         "  prax sweep <scenario> --vary KEY=VALUES [--vary KEY=VALUES ...] [-p PERIODS] [-s SEED] [-f table|csv] [-o FILE]",
         "  prax emergence [--worlds N] [-s SEED] [--family random|degenerate] [-f table|csv] [-o FILE]",
+        "  prax emergence --vary KEY=VALUES [--vary KEY=VALUES ...] [--worlds N] [-s SEED] [-f table|csv] [-o FILE]",
         "  sweep keys: issuer-credit-per-tick, bank-credit-per-tick, reserve-ratio-bps, fiscal-print",
+        "  emergence --vary keys: promotion-threshold-bps, lead-margin-bps, min-counterpart-goods, stability-ticks, indirect-min-share-bps, min-total-acceptances-floor, min-acceptor-share-bps, future-want-share-bps, demand-breadth-skew-bps, periods",
         "  note: built-ins do not draw random numbers; -s is accepted for seed plumbing.",
         "",
         "examples:",
@@ -713,6 +741,8 @@ fn help_text() -> String {
         "  prax emergence --worlds 200 -s 18 -f table",
         "  prax emergence --worlds 50 --family degenerate -f table",
         "  prax emergence --worlds 200 -s 18 -f csv -o emergence-baseline.csv",
+        "  prax emergence --vary demand-breadth-skew-bps=0,2500,5000,7500 -f csv",
+        "  prax emergence --vary promotion-threshold-bps=1500,2500,3500,4500 --vary lead-margin-bps=500,1000,1500 -f csv",
         "",
     ]
     .join("\n")
@@ -2521,7 +2551,7 @@ mod tests {
             Some("world_index,world_seed,family,class,population,candidate_goods,surplus_goods,promoted,winner,promotion_tick,winner_share_bps,runner_up_share_bps,money_units,money_conserved,barter_trades,post_promotion_spot_trades")
         );
         assert!(output.contains(
-            "\nworlds,in_envelope,out_of_envelope,degenerate,promoted_in_envelope,emergence_rate_bps,distinct_winners,promotion_tick_median,promotion_tick_p90,degenerate_promotions,conservation_failures\n"
+            "\nworlds,in_envelope,out_of_envelope,degenerate,promoted_in_envelope,emergence_rate_bps,distinct_winners,promotion_tick_median,promotion_tick_p90,money_use_share_bps,winner_share_median_bps,degenerate_promotions,conservation_failures\n"
         ));
         assert!(output.contains("\nwinner,promotions\n"));
         // First data row carries the random family and the index 0.
@@ -2602,5 +2632,124 @@ mod tests {
         assert!(help_text().contains(
             "prax emergence [--worlds N] [-s SEED] [--family random|degenerate] [-f table|csv] [-o FILE]"
         ));
+    }
+
+    #[test]
+    fn help_lists_emergence_vary_command() {
+        assert!(help_text().contains(
+            "prax emergence --vary KEY=VALUES [--vary KEY=VALUES ...] [--worlds N] [-s SEED] [-f table|csv] [-o FILE]"
+        ));
+        assert!(help_text().contains("demand-breadth-skew-bps"));
+    }
+
+    #[test]
+    fn emergence_vary_csv_header_lists_axis_and_quality_columns() {
+        let output = run_to_temp(
+            &[
+                "emergence",
+                "--worlds",
+                "20",
+                "-s",
+                "18",
+                "--vary",
+                "demand-breadth-skew-bps=0,5000",
+                "-f",
+                "csv",
+            ],
+            "emergence-vary-csv",
+        );
+        let mut lines = output.lines();
+        assert_eq!(
+            lines.next(),
+            Some("demand-breadth-skew-bps,worlds,in_envelope,promoted,emergence_rate_bps,distinct_winners,promotion_tick_median,promotion_tick_p90,money_use_share_bps,winner_share_median_bps,degenerate_promotions,conservation_failures")
+        );
+        // One combo row per swept value; the first column carries the axis value.
+        assert!(output
+            .lines()
+            .nth(1)
+            .expect("first combo")
+            .starts_with("0,"));
+        assert!(output
+            .lines()
+            .nth(2)
+            .expect("second combo")
+            .starts_with("5000,"));
+    }
+
+    #[test]
+    fn emergence_vary_is_deterministic() {
+        let a = run_to_temp(
+            &[
+                "emergence",
+                "--worlds",
+                "24",
+                "-s",
+                "18",
+                "--vary",
+                "promotion-threshold-bps=2500,4500",
+                "-f",
+                "csv",
+            ],
+            "emergence-vary-det-1",
+        );
+        let b = run_to_temp(
+            &[
+                "emergence",
+                "--worlds",
+                "24",
+                "-s",
+                "18",
+                "--vary",
+                "promotion-threshold-bps=2500,4500",
+                "-f",
+                "csv",
+            ],
+            "emergence-vary-det-2",
+        );
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn emergence_vary_rejects_unknown_and_malformed_axes() {
+        assert_eq!(
+            run_cli(args(&["emergence", "--vary", "bogus-key=1,2"])),
+            Err("unknown emergence sweep key 'bogus-key'".to_string())
+        );
+        assert_eq!(
+            run_cli(args(&["emergence", "--vary", "periods="])),
+            Err("empty emergence sweep value list".to_string())
+        );
+        assert_eq!(
+            run_cli(args(&["emergence", "--vary", "periods=4,x"])),
+            Err("invalid emergence sweep value".to_string())
+        );
+        assert_eq!(
+            run_cli(args(&["emergence", "--vary", "periods=4,-1"])),
+            Err("emergence sweep values must be unsigned integers".to_string())
+        );
+        assert_eq!(
+            run_cli(args(&[
+                "emergence",
+                "--vary",
+                "periods=40",
+                "--vary",
+                "periods=80",
+            ])),
+            Err("duplicate emergence sweep key 'periods'".to_string())
+        );
+    }
+
+    #[test]
+    fn emergence_vary_rejects_family_combination() {
+        assert_eq!(
+            run_cli(args(&[
+                "emergence",
+                "--vary",
+                "periods=40",
+                "--family",
+                "degenerate",
+            ])),
+            Err("--family cannot be combined with --vary".to_string())
+        );
     }
 }
