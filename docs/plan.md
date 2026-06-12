@@ -863,7 +863,7 @@ pairing), and its golden + semantic calibration moved intact to
 Reproduction note: the M19 study's H1/H2/H4 tables were measured against the skew-0
 baseline; after M20 those commands need an explicit `--vary demand-breadth-skew-bps=0`.
 
-**Phase 2P (M21) — tax receivability (impl-23.md).** The state's counter-lever and the
+**Phase 2P (M21) — tax receivability — IMPLEMENTED (`d837ab3`, impl-23.md).** The state's counter-lever and the
 chartalist experiment the lab's open list has carried since M3: a tax liability, payable
 only in the media the state names, levied per-agent on subjects who never agreed to
 anything. The tax is an ordinary `DebtContract` (issuer lender, `principal = ZERO`, the
