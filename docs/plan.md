@@ -846,7 +846,7 @@ prax emergence --vary promotion-threshold-bps=1500,2500,3500,4500 --vary lead-ma
 prax emergence --worlds 500 -s 18 --vary demand-breadth-skew-bps=0,5000,7500 -f csv
 ```
 
-**Phase 2O (M20) — adopt the recommended emergence envelope — IMPLEMENTED.** The
+**Phase 2O (M20) — adopt the recommended emergence envelope — IMPLEMENTED (`e83e019`).** The
 deliberately tiny re-defaulting milestone M19 deferred, taken after the project owner
 accepted the study's recommendation (2026-06-12). One constant moves:
 `DEFAULT_DEMAND_BREADTH_SKEW_BPS = 7500` becomes the `demand_breadth_skew_bps` fallback
