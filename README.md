@@ -84,9 +84,15 @@ directory's `plan.md`; this repository is the executable kernel.
 - M19 adds the emergence-conditions study: a `--vary` Cartesian sweep mode and a
   new demand-breadth-skew worldgen axis, used to map the dose-response of money
   emergence across promotion floors, patience, demand asymmetry, and time budget.
-  Still measurement only — nothing re-defaults; the M18 baseline reproduces
-  bit-for-bit. Findings and the recommended G5 envelope are written up in
-  [`docs/emergence-study.md`](docs/emergence-study.md).
+  Still measurement only — nothing re-defaults in M19 itself; the M18 baseline
+  reproduces bit-for-bit. Findings and the recommended G5 envelope are written
+  up in [`docs/emergence-study.md`](docs/emergence-study.md).
+- M20 adopts the study's recommended envelope as the harness default: the
+  demand-breadth skew fallback becomes 7500 bps (rate 2250 bps with quality
+  intact and zero false positives) while every promotion floor, formula, and
+  the tick budget stay untouched. The M18 symmetric baseline remains
+  reachable byte-for-byte via an explicit `--vary demand-breadth-skew-bps=0`
+  and keeps its own golden.
 - M21 adds tax receivability, the state's counter-lever: a per-agent tax
   liability payable only in the media the state names, levied on agents who
   never agreed to anything. The tax is an ordinary `DebtContract` (issuer
