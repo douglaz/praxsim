@@ -76,6 +76,8 @@ fn bank_claims_and_specie_debt_tender_uses_claims_before_specie_and_never_fiat()
         debt_payment_audit: &mut debt_payment_audit,
         bank_repayment_audit: &mut bank_repayment_audit,
         issuer_repayment_audit: &mut issuer_repayment_audit,
+        tax_receivability: praxsim_core::money::TaxReceivability::SpecieOnly,
+        tax_audit: &mut Vec::new(),
     });
 
     assert_eq!(summary.settled, 1);

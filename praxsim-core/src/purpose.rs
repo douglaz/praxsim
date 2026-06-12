@@ -17,6 +17,11 @@ pub enum CreditSource {
     BankFiduciary(BankId),
     FiatFiscal(IssuerId),
     FiatCredit(IssuerId),
+    /// A tax liability owed to the named issuer. The contract carries
+    /// `principal = Gold::ZERO` (no loan was made); only the `due` levy is
+    /// owed. Settlement routes through `settle_tax_debt_m3`, never the credit
+    /// paths, so tax receipts never touch `fiat_credit_outstanding`.
+    Tax(IssuerId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -39,6 +44,8 @@ pub enum DebtPurpose {
         plan: ProjectPlanId,
         project: Option<M2ProjectId>,
     },
+    /// A levied tax liability (M21). Carries no project linkage.
+    TaxLiability,
 }
 
 impl LoanPurpose {
@@ -53,14 +60,14 @@ impl LoanPurpose {
 impl DebtPurpose {
     pub fn project_plan(&self) -> Option<ProjectPlanId> {
         match self {
-            DebtPurpose::Consumption => None,
+            DebtPurpose::Consumption | DebtPurpose::TaxLiability => None,
             DebtPurpose::ProjectFunding { plan, .. } => Some(*plan),
         }
     }
 
     pub fn linked_project(&self) -> Option<M2ProjectId> {
         match self {
-            DebtPurpose::Consumption => None,
+            DebtPurpose::Consumption | DebtPurpose::TaxLiability => None,
             DebtPurpose::ProjectFunding { project, .. } => *project,
         }
     }
@@ -82,6 +89,7 @@ impl fmt::Display for CreditSource {
             CreditSource::BankFiduciary(bank) => write!(f, "BankFiduciary({})", bank.0),
             CreditSource::FiatFiscal(issuer) => write!(f, "FiatFiscal({})", issuer.0),
             CreditSource::FiatCredit(issuer) => write!(f, "FiatCredit({})", issuer.0),
+            CreditSource::Tax(issuer) => write!(f, "Tax({})", issuer.0),
         }
     }
 }

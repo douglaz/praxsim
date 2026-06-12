@@ -342,8 +342,15 @@ interesting, visible, and true.
   toggles with the lab's exact balance-sheet behavior, including
   deterministic redemption runs.
 - The state: the player's government is an in-ledger agent with a treasury.
-  Taxation requires the **tax receivability mechanism — to be proven in the
-  lab first** (§13), and this blocks more than late-game finance: the FIRST
+  Taxation requires the **tax receivability mechanism — now proven in the lab
+  (M21)**: a per-agent tax is an ordinary issuer debt (zero principal, the levy
+  as due) gated by a `TaxReceivability` policy, and the lab's headline closes a
+  full chartalist circuit — a fiat-only tax pulls a leisured worker into
+  fiat-wage labor and makes fiat circulate and return to the issuer, while its
+  falsification twin (the levy removed) leaves the worker idle. What the lab has
+  NOT yet built is the treasury-spending loop (receipts retire or vault, not
+  fund works), broad/sectoral levies, or media-targeted acquisition (§13), and
+  this still blocks more than late-game finance: the FIRST
   state-funded public work needs a funded treasury. The funding ladder is
   therefore explicit per era: Forager-era community projects use direct
   labor (no money exists); money-era public works are commissioned as
@@ -615,9 +622,15 @@ The lab stays the clean-room: mechanisms are proven there against the
 invariant suite, then ported into `econ`. Lab milestones the game needs,
 in order of urgency:
 
-1. **Tax receivability** (blocks the first STATE-funded public work, not
-   just G8 finance — see §5.9's funding ladder; already on the lab's open
-   list, and the chartalist experiment is scientifically next anyway).
+1. **Tax receivability** — **DONE (M21).** The lab proved the chartalist
+   circuit: a per-agent tax is an issuer debt gated by a `TaxReceivability`
+   policy, and a fiat-only levy alone pulls a leisured worker into fiat-wage
+   labor and makes fiat circulate and return to the issuer (falsified by the
+   tax-free twin). What still blocks the first STATE-funded public work
+   (§5.9's funding ladder) is the **treasury-spending loop**: M21 receipts
+   retire or vault rather than fund works, so the Cantillon-routed
+   treasury-spend mechanism — plus broad/sectoral levies and media-targeted
+   acquisition — is the next lab rung for the state.
 2. **Runtime V2→M3 bridge** (blocks G8): today the engine joins the
    emergent-money runtime (`step_v2`) to the banking/finance runtime only
    through a static bridge seed. The game's whole arc — the world

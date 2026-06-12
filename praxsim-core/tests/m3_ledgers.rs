@@ -37,6 +37,14 @@ const M3_SCENARIOS: &[ScenarioName] = &[
     ScenarioName::EmergedGoldBankClaimSpotLegalTender,
     ScenarioName::EmergedGoldBankLoanRepaymentRefusalControl,
     ScenarioName::EmergedGoldBankLoanRepaymentClaimTender,
+    // M21: only the fiat-receivable tax scenarios are listed here. The
+    // specie-only control (EmergedGoldTaxSpecieControl) intentionally vaults
+    // specie into the issuer, moving it out of public circulation, which the
+    // `public_specie + bank_reserves == commodity_base` equality below forbids;
+    // it is covered by the vault-aware reconciliation sweep in m3_invariants.
+    ScenarioName::EmergedGoldTaxFiatUnpayableDefaults,
+    ScenarioName::EmergedGoldTaxDrivesFiatLabor,
+    ScenarioName::EmergedGoldNoTaxIdleControl,
 ];
 
 #[test]
@@ -84,6 +92,9 @@ fn money_ledgers_reconcile_every_tick() {
                     | ScenarioName::EmergedGoldFiatWageLegalTender
                     | ScenarioName::EmergedGoldIssuerRepaymentFiatRefusalControl
                     | ScenarioName::EmergedGoldIssuerRepaymentFiatTender
+                    | ScenarioName::EmergedGoldTaxFiatUnpayableDefaults
+                    | ScenarioName::EmergedGoldTaxDrivesFiatLabor
+                    | ScenarioName::EmergedGoldNoTaxIdleControl
             ) {
                 assert_eq!(
                     record.tms,
@@ -186,7 +197,10 @@ fn expected_regime_for_tick(name: ScenarioName, tick: u64) -> Regime {
         | ScenarioName::EmergedGoldFiatWageRefusalControl
         | ScenarioName::EmergedGoldFiatWageLegalTender
         | ScenarioName::EmergedGoldIssuerRepaymentFiatRefusalControl
-        | ScenarioName::EmergedGoldIssuerRepaymentFiatTender => Regime::Fiat,
+        | ScenarioName::EmergedGoldIssuerRepaymentFiatTender
+        | ScenarioName::EmergedGoldTaxFiatUnpayableDefaults
+        | ScenarioName::EmergedGoldTaxDrivesFiatLabor
+        | ScenarioName::EmergedGoldNoTaxIdleControl => Regime::Fiat,
         ScenarioName::CommodityCreditNeutral | ScenarioName::EmergedGoldSoundControl => {
             Regime::SoundGold
         }

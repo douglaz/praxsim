@@ -145,6 +145,18 @@ pub struct AcceptedMedia {
     pub specie: bool,
 }
 
+/// Media the state names as acceptable to discharge a levied tax liability
+/// (M21). `SpecieOnly` is the default: a commodity-money state taxes in the
+/// money of the realm, so every existing scenario — none of which levies a
+/// tax — keeps the default inert. Bank claims are never accepted for taxes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TaxReceivability {
+    #[default]
+    SpecieOnly,
+    FiatOnly,
+    FiatAndSpecie,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PublicDebtTender {
     #[default]
@@ -279,6 +291,28 @@ impl IssuerRepaymentTender {
     }
 }
 
+impl TaxReceivability {
+    pub fn accepted_media(self) -> AcceptedMedia {
+        match self {
+            Self::SpecieOnly => AcceptedMedia {
+                fiat: false,
+                bank_claims: false,
+                specie: true,
+            },
+            Self::FiatOnly => AcceptedMedia {
+                fiat: true,
+                bank_claims: false,
+                specie: false,
+            },
+            Self::FiatAndSpecie => AcceptedMedia {
+                fiat: true,
+                bank_claims: false,
+                specie: true,
+            },
+        }
+    }
+}
+
 pub fn public_spot_tender_name(tender: PublicSpotTender) -> &'static str {
     match tender {
         PublicSpotTender::ParAll => "par-all",
@@ -321,12 +355,21 @@ pub fn issuer_repayment_tender_name(tender: IssuerRepaymentTender) -> &'static s
     }
 }
 
+pub fn tax_receivability_name(receivability: TaxReceivability) -> &'static str {
+    match receivability {
+        TaxReceivability::SpecieOnly => "specie-only",
+        TaxReceivability::FiatOnly => "fiat-only",
+        TaxReceivability::FiatAndSpecie => "fiat-and-specie",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         bank_repayment_tender_name, issuer_repayment_tender_name, labor_wage_tender_name,
-        public_debt_tender_name, public_spot_tender_name, BankRepaymentTender,
-        IssuerRepaymentTender, LaborWageTender, PublicDebtTender, PublicSpotTender,
+        public_debt_tender_name, public_spot_tender_name, tax_receivability_name,
+        BankRepaymentTender, IssuerRepaymentTender, LaborWageTender, PublicDebtTender,
+        PublicSpotTender, TaxReceivability,
     };
 
     #[test]
@@ -439,6 +482,40 @@ mod tests {
             issuer_repayment_tender_name(IssuerRepaymentTender::FiatRefused),
             "fiat-refused"
         );
+    }
+
+    #[test]
+    fn tax_receivability_default_is_specie_only() {
+        assert_eq!(TaxReceivability::default(), TaxReceivability::SpecieOnly);
+    }
+
+    #[test]
+    fn tax_receivability_names_match_policy() {
+        for (receivability, name) in [
+            (TaxReceivability::SpecieOnly, "specie-only"),
+            (TaxReceivability::FiatOnly, "fiat-only"),
+            (TaxReceivability::FiatAndSpecie, "fiat-and-specie"),
+        ] {
+            assert_eq!(tax_receivability_name(receivability), name);
+        }
+    }
+
+    #[test]
+    fn tax_receivability_media_table_never_accepts_bank_claims() {
+        let specie = TaxReceivability::SpecieOnly.accepted_media();
+        assert!(!specie.fiat);
+        assert!(!specie.bank_claims);
+        assert!(specie.specie);
+
+        let fiat = TaxReceivability::FiatOnly.accepted_media();
+        assert!(fiat.fiat);
+        assert!(!fiat.bank_claims);
+        assert!(!fiat.specie);
+
+        let both = TaxReceivability::FiatAndSpecie.accepted_media();
+        assert!(both.fiat);
+        assert!(!both.bank_claims);
+        assert!(both.specie);
     }
 }
 

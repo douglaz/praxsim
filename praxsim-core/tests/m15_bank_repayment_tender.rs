@@ -333,6 +333,8 @@ fn bank_repayment_tender_is_independent_from_public_debt_tender() {
         debt_payment_audit: &mut debt_payment_audit,
         bank_repayment_audit: &mut bank_repayment_audit,
         issuer_repayment_audit: &mut issuer_repayment_audit,
+        tax_receivability: praxsim_core::money::TaxReceivability::SpecieOnly,
+        tax_audit: &mut Vec::new(),
     });
 
     let public_row = only_debt_row(&debt_payment_audit);
@@ -530,6 +532,8 @@ fn settle_bank_case(
         debt_payment_audit: &mut debt_payment_audit,
         bank_repayment_audit: &mut bank_repayment_audit,
         issuer_repayment_audit: &mut issuer_repayment_audit,
+        tax_receivability: praxsim_core::money::TaxReceivability::SpecieOnly,
+        tax_audit: &mut Vec::new(),
     });
 
     (summary, money, banks, debts, bank_repayment_audit)

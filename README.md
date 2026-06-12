@@ -87,6 +87,18 @@ directory's `plan.md`; this repository is the executable kernel.
   Still measurement only — nothing re-defaults; the M18 baseline reproduces
   bit-for-bit. Findings and the recommended G5 envelope are written up in
   [`docs/emergence-study.md`](docs/emergence-study.md).
+- M21 adds tax receivability, the state's counter-lever: a per-agent tax
+  liability payable only in the media the state names, levied on agents who
+  never agreed to anything. The tax is an ordinary `DebtContract` (issuer
+  lender, zero principal, the levy as `due`), so the existing payables view is
+  the demand mechanism — no parallel liability system. The headline scenario
+  closes a full chartalist circuit by composition of already-proven parts: the
+  issuer prints fiat to an employer, spot tender refuses fiat everywhere, wages
+  may settle in fiat, and a fiat-only tax falls due on a worker who would
+  otherwise stay leisured — pulling them into fiat-wage work that makes fiat
+  circulate and return to the issuer. Remove the tax and the worker never works
+  (the falsification twin). See [Emerged-gold tax
+  receivability](#emerged-gold-tax-receivability).
 
 ## V2 scenario
 
@@ -297,6 +309,10 @@ counts, capital consumption, Cantillon deltas, and the shadow rate gap.
 | `emerged-gold-issuer-repayment-fiat-tender` | Issuer accepts returned fiat, retiring fiat credit principal. | `cargo run -p praxsim -- run emerged-gold-issuer-repayment-fiat-tender --issuer-repayment-tape` |
 | `emerged-gold-fiat-wage-refusal-control` | Fiat-credit employers face specie-only labor-wage tender. | `cargo run -p praxsim -- run emerged-gold-fiat-wage-refusal-control --wage-payment-tape` |
 | `emerged-gold-fiat-wage-legal-tender` | Fiat-credit employers can pay fiat wages at par. | `cargo run -p praxsim -- run emerged-gold-fiat-wage-legal-tender --wage-payment-tape` |
+| `emerged-gold-tax-specie-control` | Specie-only tax settles into the issuer vault; public specie and TMS fall, the commodity base is conserved. | `cargo run -p praxsim -- run emerged-gold-tax-specie-control --tax-tape` |
+| `emerged-gold-tax-fiat-unpayable-defaults` | Fiat-only tax defaults on a specie-rich, fiat-less agent: receivability, not wealth, gates discharge. | `cargo run -p praxsim -- run emerged-gold-tax-fiat-unpayable-defaults --tax-tape` |
+| `emerged-gold-tax-drives-fiat-labor` | A fiat-only tax pulls a leisured worker into fiat-wage labor; the wage and the tax settle in fiat and the fiat returns to the issuer. | `cargo run -p praxsim -- run emerged-gold-tax-drives-fiat-labor --tax-tape` |
+| `emerged-gold-no-tax-idle-control` | The falsification twin: with the levy removed and nothing else changed, the worker stays idle and the employer's fiat sits unused. | `cargo run -p praxsim -- run emerged-gold-no-tax-idle-control --labor-tape` |
 | `emerged-gold-reserve-leash-control` | Emerged-gold bridge with a reserve-ratio-constrained convertible bank. | `cargo run -p praxsim -- run emerged-gold-reserve-leash-control -f table` |
 | `emerged-gold-suspension-of-convertibility` | Emerged-gold bridge where suspended redemption widens bank credit. | `cargo run -p praxsim -- run emerged-gold-suspension-of-convertibility -f table` |
 | `emerged-gold-redemption-run` | Emerged-gold bank run where demand-claim redemption exhausts reserves. | `cargo run -p praxsim -- run emerged-gold-redemption-run --redemption-tape` |
@@ -510,6 +526,63 @@ cargo run -p praxsim -- run emerged-gold-fiat-wage-refusal-control --labor-tape
 cargo run -p praxsim -- run emerged-gold-fiat-wage-refusal-control -f table
 ```
 
+### Emerged-gold tax receivability
+
+M21 adds the state's counter-lever to the voluntary-exchange tender surfaces: a
+**tax liability**, payable only in the media the state names, levied per-agent
+on subjects who never agreed to anything. A tax is an ordinary `DebtContract`
+with the issuer as lender, `principal = ZERO` (no loan was made), and the levy
+as `due`. Entering it into the debt book with the taxed agent as borrower feeds
+the **existing** payables-accounting labor behaviour (the same machinery that
+makes an agent earn to cover a future debt) with no new decision logic. The
+`TaxReceivability` policy (`specie-only` default, `fiat-only`, `fiat-and-specie`;
+bank claims are never accepted) gates discharge at the due tick; the `--tax-tape`
+records `tick,debt,agent,issuer,owed,paid,remaining,paid_fiat,paid_specie,receivability,state`.
+Fiat receipts return to the issuer and leave circulation; specie receipts vault.
+A default moves no money and triggers no enforcement — a measurable policy
+weakness, not a TODO. Tax receipts never touch `credit_retired` or
+`fiat_credit_outstanding`: a tax is not credit.
+
+`emerged-gold-tax-specie-control` levies a specie-only tax on a specie holder.
+At the due tick the levy settles into the issuer gold vault: public specie and
+TMS fall by exactly the levy, the commodity base is conserved, and no fiat
+moves. `emerged-gold-tax-fiat-unpayable-defaults` levies a fiat-only tax on a
+specie-rich, fiat-less agent under specie-only spot tender: the agent is wealthy
+and still defaults, because receivability — not ability to pay — gates discharge.
+
+`emerged-gold-tax-drives-fiat-labor` is the headline chartalist circuit, produced
+entirely by composing already-proven gates. The issuer prints fiat to a fixture
+employer that holds nothing else; spot tender is `specie-only`, so fiat is
+refused in every market; the wage tender keeps its `par-all` default, which
+admits fiat; and a fiat-only tax falls due on a fixture worker whose single
+future-money want is provisioned by one held specie unit, so absent the levy it
+stays leisured. The levy pushes the worker's future money capacity below the
+want, the existing payable-accounting behaviour posts a labor ask, the
+fiat-only employer's fiat-first wage settles in fiat, the wage pays the tax, and
+the fiat returns to the issuer (TMS falls by the levy). No spot trade settles
+fiat anywhere in the run. `emerged-gold-no-tax-idle-control` is the falsification
+twin: identical to the headline except the `LevyTax` event is removed, and with
+it the worker never works, holds no fiat, and the employer's printed fiat sits
+idle. The tax is the only difference between labor and leisure — the colonial
+hut-tax mechanism, by composition.
+
+**Known seam (declared, not hidden):** the payable-accounting labor pull is
+amount-based; media enter only at settlement. The worker works to cover the
+levy's *amount* and is paid in fiat solely because the employer holds nothing
+else and the ledger debit order is fiat-first — the demand-for-fiat is real but
+flows through cast construction plus the debit order, not through any
+media-aware planning. An agent earning specie wages against a fiat-only tax
+would default. Media-targeted acquisition — an agent *seeking* the tax medium —
+is endogenous-acceptance territory and out of M21 scope.
+
+```bash
+cargo run -p praxsim -- run emerged-gold-tax-specie-control --tax-tape
+cargo run -p praxsim -- run emerged-gold-tax-fiat-unpayable-defaults --tax-tape
+cargo run -p praxsim -- run emerged-gold-tax-drives-fiat-labor --tax-tape
+cargo run -p praxsim -- run emerged-gold-tax-drives-fiat-labor --labor-tape
+cargo run -p praxsim -- run emerged-gold-no-tax-idle-control --labor-tape
+```
+
 ### Emerged-gold credit ladder
 
 M8 keeps agents 1 through 10 exactly equal to `emerged_gold_bridge_agents()`.
@@ -639,6 +712,11 @@ cargo run -p praxsim -- run emerged-gold-fiat-credit-expansion --money-tape
 cargo run -p praxsim -- run emerged-gold-fiat-credit-expansion --loan-tape
 cargo run -p praxsim -- run emerged-gold-fiat-wage-refusal-control --wage-payment-tape
 cargo run -p praxsim -- run emerged-gold-fiat-wage-legal-tender --wage-payment-tape
+cargo run -p praxsim -- run emerged-gold-tax-specie-control --tax-tape
+cargo run -p praxsim -- run emerged-gold-tax-fiat-unpayable-defaults --tax-tape
+cargo run -p praxsim -- run emerged-gold-tax-drives-fiat-labor --tax-tape
+cargo run -p praxsim -- run emerged-gold-tax-drives-fiat-labor --labor-tape
+cargo run -p praxsim -- run emerged-gold-no-tax-idle-control --labor-tape
 cargo run -p praxsim -- run emerged-gold-reserve-leash-control -f table
 cargo run -p praxsim -- run emerged-gold-reserve-leash-control --bank-tape
 cargo run -p praxsim -- run emerged-gold-suspension-of-convertibility -f table

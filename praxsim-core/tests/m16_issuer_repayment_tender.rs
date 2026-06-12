@@ -335,6 +335,8 @@ fn issuer_repayment_tender_is_independent_from_public_debt_and_bank_repayment_te
         debt_payment_audit: &mut debt_payment_audit,
         bank_repayment_audit: &mut bank_repayment_audit,
         issuer_repayment_audit: &mut issuer_repayment_audit,
+        tax_receivability: praxsim_core::money::TaxReceivability::SpecieOnly,
+        tax_audit: &mut Vec::new(),
     });
 
     let issuer_row = only_issuer_repayment_row(&issuer_repayment_audit);
@@ -474,6 +476,8 @@ fn issuer_repayment_lender_mismatch_defaults_with_zero_paid_audit_row() {
         debt_payment_audit: &mut debt_payment_audit,
         bank_repayment_audit: &mut bank_repayment_audit,
         issuer_repayment_audit: &mut issuer_repayment_audit,
+        tax_receivability: praxsim_core::money::TaxReceivability::SpecieOnly,
+        tax_audit: &mut Vec::new(),
     });
 
     assert_eq!(summary.defaulted, 1);
@@ -626,6 +630,8 @@ fn settle_issuer_case(
         debt_payment_audit: &mut debt_payment_audit,
         bank_repayment_audit: &mut bank_repayment_audit,
         issuer_repayment_audit: &mut issuer_repayment_audit,
+        tax_receivability: praxsim_core::money::TaxReceivability::SpecieOnly,
+        tax_audit: &mut Vec::new(),
     });
 
     (summary, money, issuers, debts, issuer_repayment_audit)
@@ -662,6 +668,10 @@ fn issuer_with_credit(amount: Gold) -> Issuer {
             loan_horizon: 4,
             loan_future_due: Gold(1),
         },
+        taxes_levied: Gold::ZERO,
+        tax_receipts_fiat: Gold::ZERO,
+        tax_receipts_specie: Gold::ZERO,
+        taxes_defaulted: Gold::ZERO,
     };
     issuer.record_credit_loan(Regime::Fiat, amount).unwrap();
     issuer

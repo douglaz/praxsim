@@ -10,7 +10,7 @@ use crate::ledger::{BankId, IssuerId};
 use crate::money::{
     BankRepaymentTender, DesignatedMoney, IssuerRepaymentTender, LaborWageTender,
     MarketMoneyConfig, MengerianConfig, PublicDebtTender, PublicSpotTender, Regime,
-    ReserveRatioBps,
+    ReserveRatioBps, TaxReceivability,
 };
 use crate::project::{
     build_net_template, builtin_project_templates, builtin_recipes, Project, ProjectId,
@@ -61,6 +61,10 @@ pub enum ScenarioName {
     EmergedGoldSuspensionOfConvertibility,
     EmergedGoldRedemptionRun,
     EmergedGoldSuspendedRedemption,
+    EmergedGoldTaxSpecieControl,
+    EmergedGoldTaxFiatUnpayableDefaults,
+    EmergedGoldTaxDrivesFiatLabor,
+    EmergedGoldNoTaxIdleControl,
     MengerSaltMoney,
     MengerGoldMoney,
 }
@@ -283,6 +287,26 @@ pub const BUILTIN_SCENARIOS: &[ScenarioInfo] = &[
         description: "emerged-gold suspended redemption refuses demand-claim conversion",
     },
     ScenarioInfo {
+        name: "emerged-gold-tax-specie-control",
+        scenario: ScenarioName::EmergedGoldTaxSpecieControl,
+        description: "emerged-gold specie-only tax settles into the issuer vault",
+    },
+    ScenarioInfo {
+        name: "emerged-gold-tax-fiat-unpayable-defaults",
+        scenario: ScenarioName::EmergedGoldTaxFiatUnpayableDefaults,
+        description: "fiat-only tax defaults on a specie-rich, fiat-less agent",
+    },
+    ScenarioInfo {
+        name: "emerged-gold-tax-drives-fiat-labor",
+        scenario: ScenarioName::EmergedGoldTaxDrivesFiatLabor,
+        description: "a fiat-only tax pulls a leisured worker into fiat-wage labor",
+    },
+    ScenarioInfo {
+        name: "emerged-gold-no-tax-idle-control",
+        scenario: ScenarioName::EmergedGoldNoTaxIdleControl,
+        description: "the tax-free falsification twin: the worker stays idle",
+    },
+    ScenarioInfo {
         name: "menger-salt-money",
         scenario: ScenarioName::MengerSaltMoney,
         description:
@@ -366,6 +390,12 @@ pub enum EventKind {
     SetBankRepaymentTender(BankRepaymentTender),
     SetIssuerRepaymentTender(IssuerRepaymentTender),
     SetLaborWageTender(LaborWageTender),
+    SetTaxReceivability(TaxReceivability),
+    LevyTax {
+        agent: AgentId,
+        amount: Gold,
+        due_tick: Tick,
+    },
     SetDebtDueTick {
         debt: DebtId,
         due_tick: Tick,
@@ -447,7 +477,11 @@ impl ScenarioName {
             | ScenarioName::EmergedGoldReserveLeashControl
             | ScenarioName::EmergedGoldSuspensionOfConvertibility
             | ScenarioName::EmergedGoldRedemptionRun
-            | ScenarioName::EmergedGoldSuspendedRedemption => ScenarioKind::MarketM3,
+            | ScenarioName::EmergedGoldSuspendedRedemption
+            | ScenarioName::EmergedGoldTaxSpecieControl
+            | ScenarioName::EmergedGoldTaxFiatUnpayableDefaults
+            | ScenarioName::EmergedGoldTaxDrivesFiatLabor
+            | ScenarioName::EmergedGoldNoTaxIdleControl => ScenarioKind::MarketM3,
             ScenarioName::MengerSaltMoney | ScenarioName::MengerGoldMoney => ScenarioKind::MarketV2,
         }
     }
@@ -458,7 +492,10 @@ impl ScenarioName {
             ScenarioName::SuspensionOfConvertibility => Regime::FractionalConvertible,
             ScenarioName::FiatCreditExpansion
             | ScenarioName::FiatFiscalCantillon
-            | ScenarioName::CantillonIsolation => Regime::Fiat,
+            | ScenarioName::CantillonIsolation
+            | ScenarioName::EmergedGoldTaxFiatUnpayableDefaults
+            | ScenarioName::EmergedGoldTaxDrivesFiatLabor
+            | ScenarioName::EmergedGoldNoTaxIdleControl => Regime::Fiat,
             ScenarioName::CrusoeSurvival
             | ScenarioName::CrusoeCapital
             | ScenarioName::CrusoeAbandon
@@ -492,6 +529,7 @@ impl ScenarioName {
             | ScenarioName::EmergedGoldSuspensionOfConvertibility
             | ScenarioName::EmergedGoldRedemptionRun
             | ScenarioName::EmergedGoldSuspendedRedemption
+            | ScenarioName::EmergedGoldTaxSpecieControl
             | ScenarioName::MengerSaltMoney
             | ScenarioName::MengerGoldMoney => Regime::SoundGold,
         }
@@ -513,6 +551,10 @@ impl ScenarioName {
                 | ScenarioName::EmergedGoldFiatWageLegalTender
                 | ScenarioName::EmergedGoldIssuerRepaymentFiatRefusalControl
                 | ScenarioName::EmergedGoldIssuerRepaymentFiatTender
+                | ScenarioName::EmergedGoldTaxSpecieControl
+                | ScenarioName::EmergedGoldTaxFiatUnpayableDefaults
+                | ScenarioName::EmergedGoldTaxDrivesFiatLabor
+                | ScenarioName::EmergedGoldNoTaxIdleControl
         )
     }
 
@@ -523,7 +565,11 @@ impl ScenarioName {
             | ScenarioName::EmergedGoldFiatRefusalControl
             | ScenarioName::EmergedGoldFiatLegalTender
             | ScenarioName::EmergedGoldFiatDebtRefusalControl
-            | ScenarioName::EmergedGoldFiatDebtLegalTender => ScenarioProjectLines::None,
+            | ScenarioName::EmergedGoldFiatDebtLegalTender
+            | ScenarioName::EmergedGoldTaxSpecieControl
+            | ScenarioName::EmergedGoldTaxFiatUnpayableDefaults => ScenarioProjectLines::None,
+            ScenarioName::EmergedGoldTaxDrivesFiatLabor
+            | ScenarioName::EmergedGoldNoTaxIdleControl => ScenarioProjectLines::BorrowToBuild,
             ScenarioName::BorrowToBuild
             | ScenarioName::FractionalReserve
             | ScenarioName::SuspensionOfConvertibility
@@ -605,6 +651,10 @@ pub fn builtin_scenario(name: ScenarioName) -> Scenario {
         | ScenarioName::EmergedGoldSuspensionOfConvertibility
         | ScenarioName::EmergedGoldRedemptionRun
         | ScenarioName::EmergedGoldSuspendedRedemption
+        | ScenarioName::EmergedGoldTaxSpecieControl
+        | ScenarioName::EmergedGoldTaxFiatUnpayableDefaults
+        | ScenarioName::EmergedGoldTaxDrivesFiatLabor
+        | ScenarioName::EmergedGoldNoTaxIdleControl
         | ScenarioName::MengerSaltMoney
         | ScenarioName::MengerGoldMoney => {
             panic!("market scenarios use builtin_market_scenario")
@@ -666,6 +716,12 @@ pub fn builtin_market_scenario(name: ScenarioName) -> MarketScenario {
         }
         ScenarioName::EmergedGoldRedemptionRun => emerged_gold_redemption_run(),
         ScenarioName::EmergedGoldSuspendedRedemption => emerged_gold_suspended_redemption(),
+        ScenarioName::EmergedGoldTaxSpecieControl => emerged_gold_tax_specie_control(),
+        ScenarioName::EmergedGoldTaxFiatUnpayableDefaults => {
+            emerged_gold_tax_fiat_unpayable_defaults()
+        }
+        ScenarioName::EmergedGoldTaxDrivesFiatLabor => emerged_gold_tax_drives_fiat_labor(),
+        ScenarioName::EmergedGoldNoTaxIdleControl => emerged_gold_no_tax_idle_control(),
         ScenarioName::FractionalReserve => fractional_reserve(),
         ScenarioName::MengerSaltMoney => menger_salt_money(),
         ScenarioName::MengerGoldMoney => menger_gold_money(),
@@ -1919,6 +1975,184 @@ fn emerged_gold_issuer_repayment_fiat_tender() -> MarketScenario {
         ScenarioName::EmergedGoldIssuerRepaymentFiatTender,
         IssuerRepaymentTender::FiatOnly,
     )
+}
+
+// --- M21 tax-receivability scenarios -------------------------------------
+//
+// Known Seam (see README / impl-23.md): the payable-accounting labor pull is
+// AMOUNT-based. The headline worker works to cover the levy's amount and is
+// paid in whatever the employer's fiat-first debit order yields — fiat, because
+// the employer holds nothing else. No media-aware planning is involved; the
+// demand-for-fiat is produced by cast construction plus the debit order.
+
+const TAX_PAYER: AgentId = AgentId(50);
+const TAX_EMPLOYER: AgentId = AgentId(60);
+const TAX_WORKER: AgentId = AgentId(61);
+
+/// A pure money holder: holds `gold` specie and rests on a single leisure want,
+/// so it neither trades nor spends — a controlled tax subject.
+fn tax_specie_holder(id: AgentId, gold: u64) -> Agent {
+    bridge_agent(
+        id.0,
+        gold,
+        0,
+        0,
+        0,
+        0,
+        scale(&[(WantKind::Leisure, Horizon::Now, 1)]),
+    )
+}
+
+fn emerged_gold_tax_specie_control() -> MarketScenario {
+    let mut scenario = emerged_gold_sound_control();
+    scenario.name = scenario_info(ScenarioName::EmergedGoldTaxSpecieControl).name;
+    scenario.scenario = ScenarioName::EmergedGoldTaxSpecieControl;
+    scenario.agents.push(tax_specie_holder(TAX_PAYER, 3));
+    scenario.events = vec![
+        Event {
+            tick: Tick(0),
+            kind: EventKind::SetTaxReceivability(TaxReceivability::SpecieOnly),
+        },
+        Event {
+            tick: Tick(0),
+            kind: EventKind::LevyTax {
+                agent: TAX_PAYER,
+                amount: Gold(2),
+                due_tick: Tick(2),
+            },
+        },
+    ];
+    scenario
+}
+
+fn emerged_gold_tax_fiat_unpayable_defaults() -> MarketScenario {
+    let mut scenario = emerged_gold_fiat_displacement();
+    scenario.name = scenario_info(ScenarioName::EmergedGoldTaxFiatUnpayableDefaults).name;
+    scenario.scenario = ScenarioName::EmergedGoldTaxFiatUnpayableDefaults;
+    // A specie-rich, fiat-less subject with no fiat income path: spot tender is
+    // specie-only, so the printed fiat held by others cannot reach this agent.
+    scenario.agents.push(tax_specie_holder(TAX_PAYER, 5));
+    scenario.events.extend([
+        Event {
+            tick: Tick(0),
+            kind: EventKind::SetPublicSpotTender(PublicSpotTender::SpecieOnly),
+        },
+        Event {
+            tick: Tick(0),
+            kind: EventKind::SetTaxReceivability(TaxReceivability::FiatOnly),
+        },
+        Event {
+            tick: Tick(0),
+            kind: EventKind::LevyTax {
+                agent: TAX_PAYER,
+                amount: Gold(2),
+                due_tick: Tick(2),
+            },
+        },
+    ]);
+    scenario
+}
+
+/// A capitalist who holds only printed fiat and forms a one-labor project,
+/// posting a standing hire each tick (the open hire path).
+fn fiat_employer(id: AgentId) -> Agent {
+    Agent {
+        labor_capacity: 0,
+        roles: vec![Role::Capitalist],
+        ..v2_agent(
+            id.0,
+            emerged_gold_bridge_stock(0, 0, 0, 0),
+            // The future-money want exceeds the printed-fiat endowment so the
+            // capitalist has unprovided later money and therefore lending
+            // quotes — the ordinal valuation the project formation requires. It
+            // never reserves the fiat, which stays free to fund wages.
+            scale(&[(WantKind::Good(GOLD), Horizon::Later(6), 30)]),
+        )
+    }
+}
+
+/// A worker whose single future-money want is provisioned by one held specie
+/// unit, so absent a payable it stays leisured; a levied tax pushes its future
+/// money capacity below the want and it posts a labor ask for the levy.
+fn leisure_default_worker(id: AgentId) -> Agent {
+    Agent {
+        gold: Gold(1),
+        labor_capacity: 1,
+        roles: vec![Role::Household],
+        ..v2_agent(
+            id.0,
+            emerged_gold_bridge_stock(0, 0, 0, 0),
+            scale(&[
+                (WantKind::Good(GOLD), Horizon::Later(6), 1),
+                (WantKind::Leisure, Horizon::Now, 1),
+            ]),
+        )
+    }
+}
+
+fn emerged_gold_tax_labor_scenario(name: ScenarioName, levy_tax: bool) -> MarketScenario {
+    let mut agents = emerged_gold_bridge_agents();
+    agents.push(fiat_employer(TAX_EMPLOYER));
+    agents.push(leisure_default_worker(TAX_WORKER));
+    let mut events = vec![
+        Event {
+            tick: Tick(0),
+            kind: EventKind::SetRegime(Regime::Fiat),
+        },
+        Event {
+            tick: Tick(0),
+            kind: EventKind::SetIssuerPolicy {
+                issuer: IssuerId(1),
+                policy: fiscal_issuer_policy(Gold(8)),
+            },
+        },
+        Event {
+            tick: Tick(0),
+            kind: EventKind::FiatPrint {
+                issuer: IssuerId(1),
+                amount: Gold(8),
+                route: CantillonRoute::Agents(vec![TAX_EMPLOYER]),
+            },
+        },
+        // Spot markets refuse fiat outright; only specie clears a purchase.
+        Event {
+            tick: Tick(0),
+            kind: EventKind::SetPublicSpotTender(PublicSpotTender::SpecieOnly),
+        },
+        // The wage tender keeps its ParAll default, which admits fiat.
+        Event {
+            tick: Tick(0),
+            kind: EventKind::SetTaxReceivability(TaxReceivability::FiatOnly),
+        },
+    ];
+    if levy_tax {
+        events.push(Event {
+            tick: Tick(0),
+            kind: EventKind::LevyTax {
+                agent: TAX_WORKER,
+                amount: Gold(2),
+                due_tick: Tick(5),
+            },
+        });
+    }
+    MarketScenario {
+        name: scenario_info(name).name,
+        scenario: name,
+        seed: 55,
+        periods: 8,
+        agents,
+        recipes: Vec::new(),
+        events,
+        money: MarketMoneyConfig::Designated(DesignatedMoney { good: GOLD }),
+    }
+}
+
+fn emerged_gold_tax_drives_fiat_labor() -> MarketScenario {
+    emerged_gold_tax_labor_scenario(ScenarioName::EmergedGoldTaxDrivesFiatLabor, true)
+}
+
+fn emerged_gold_no_tax_idle_control() -> MarketScenario {
+    emerged_gold_tax_labor_scenario(ScenarioName::EmergedGoldNoTaxIdleControl, false)
 }
 
 fn time_market_basic() -> MarketScenario {

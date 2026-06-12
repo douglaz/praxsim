@@ -31,14 +31,14 @@ use crate::metrics::{
 };
 use crate::money::{
     BankRepaymentTender, IssuerRepaymentTender, LaborWageTender, MarketMoneyConfig,
-    MarketMoneyState, MoneyRegime, PublicDebtTender, PublicSpotTender, Regime,
+    MarketMoneyState, MoneyRegime, PublicDebtTender, PublicSpotTender, Regime, TaxReceivability,
 };
 use crate::project::{Recipe, RecipeId, Tick};
 use crate::purpose::{CreditLender, CreditSource, DebtPurpose, LoanPurpose, ProjectPlanId};
 use crate::record::{
     BankAuditRecord, BankRepaymentAuditRecord, DebtPaymentAuditRecord, IssuerRepaymentAuditRecord,
     M2Record, M3Record, MarketRecord, MetricObservation, MoneyAuditRecord, PaymentAuditRecord,
-    PaymentKind, RedemptionAuditRecord, RedemptionOutcome, V2Phase, V2Record,
+    PaymentKind, RedemptionAuditRecord, RedemptionOutcome, TaxAuditRecord, V2Phase, V2Record,
     WagePaymentAuditRecord,
 };
 use crate::rng::Rng;
@@ -205,6 +205,7 @@ pub struct Society {
     pub debt_payment_audit: Vec<DebtPaymentAuditRecord>,
     pub bank_repayment_audit: Vec<BankRepaymentAuditRecord>,
     pub issuer_repayment_audit: Vec<IssuerRepaymentAuditRecord>,
+    pub tax_audit: Vec<TaxAuditRecord>,
     pub barter_trades: Vec<BarterTrade>,
     pub saleability_snapshots: Vec<SaleabilitySnapshot>,
     pub v2_records: Vec<V2Record>,
@@ -242,6 +243,7 @@ pub struct Society {
     pub bank_repayment_tender: BankRepaymentTender,
     pub issuer_repayment_tender: IssuerRepaymentTender,
     pub labor_wage_tender: LaborWageTender,
+    pub tax_receivability: TaxReceivability,
     tick_credit_retired: Gold,
     tick_bank_credit_issued: Gold,
     tick_fiat_credit_issued: Gold,
@@ -336,6 +338,7 @@ impl Society {
             debt_payment_audit: Vec::new(),
             bank_repayment_audit: Vec::new(),
             issuer_repayment_audit: Vec::new(),
+            tax_audit: Vec::new(),
             barter_trades: Vec::new(),
             saleability_snapshots: Vec::new(),
             v2_records: Vec::new(),
@@ -372,6 +375,7 @@ impl Society {
             bank_repayment_tender: BankRepaymentTender::ParAll,
             issuer_repayment_tender: IssuerRepaymentTender::FiatOnly,
             labor_wage_tender: LaborWageTender::ParAll,
+            tax_receivability: TaxReceivability::SpecieOnly,
             tick_credit_retired: Gold::ZERO,
             tick_bank_credit_issued: Gold::ZERO,
             tick_fiat_credit_issued: Gold::ZERO,
@@ -725,9 +729,11 @@ impl Society {
                 public_debt_tender: self.public_debt_tender,
                 bank_repayment_tender: self.bank_repayment_tender,
                 issuer_repayment_tender: self.issuer_repayment_tender,
+                tax_receivability: self.tax_receivability,
                 debt_payment_audit: &mut self.debt_payment_audit,
                 bank_repayment_audit: &mut self.bank_repayment_audit,
                 issuer_repayment_audit: &mut self.issuer_repayment_audit,
+                tax_audit: &mut self.tax_audit,
             })
         };
         if let Some(snapshot) = &project_debt_payment_snapshot {
@@ -1006,6 +1012,16 @@ impl Society {
             EventKind::SetLaborWageTender(policy) => {
                 self.labor_wage_tender = policy;
             }
+            EventKind::SetTaxReceivability(policy) => {
+                self.tax_receivability = policy;
+            }
+            EventKind::LevyTax {
+                agent,
+                amount,
+                due_tick,
+            } => {
+                self.apply_levy_tax(agent, amount, due_tick);
+            }
             EventKind::SetDebtDueTick { debt, due_tick } => {
                 if let Some(entry) = self.debts.iter_mut().find(|entry| entry.id == debt) {
                     entry.due_tick = due_tick;
@@ -1100,6 +1116,48 @@ impl Society {
             .next_debt_id
             .checked_add(1)
             .expect("seeded debt id overflow");
+    }
+
+    /// Levies a tax (M21): seeds a `DebtContract` with the scenario's single
+    /// issuer as lender, zero principal, and the levy as `due`. No money moves
+    /// at levy time — the liability appears in the borrower's payables view and
+    /// the existing earn-to-cover behavior does the rest. Without exactly one
+    /// issuer the event is a no-op (no debt, no panic).
+    fn apply_levy_tax(&mut self, agent: AgentId, amount: Gold, due_tick: Tick) {
+        // `LevyTax` intentionally carries no issuer id in M21: the controlled
+        // tax scenarios have one state issuer. Future multi-issuer taxes need
+        // an explicit event field instead of guessing which issuer receives it.
+        let mut issuer_ids = self.issuers.iter().map(|issuer| issuer.id);
+        let Some(issuer_id) = issuer_ids.next() else {
+            return;
+        };
+        if issuer_ids.next().is_some() {
+            return;
+        }
+        self.debts.push(DebtContract {
+            id: DebtId(self.next_debt_id),
+            lender: CreditLender::Issuer(issuer_id),
+            borrower: agent,
+            opened_tick: self.tick,
+            due_tick,
+            principal: Gold::ZERO,
+            due: amount,
+            paid: Gold::ZERO,
+            state: DebtState::Open,
+            purpose: DebtPurpose::TaxLiability,
+            funding: CreditSource::Tax(issuer_id),
+        });
+        self.next_debt_id = self
+            .next_debt_id
+            .checked_add(1)
+            .expect("levied tax debt id overflow");
+        if let Some(issuer) = self
+            .issuers
+            .iter_mut()
+            .find(|issuer| issuer.id == issuer_id)
+        {
+            issuer.record_tax_levied(amount);
+        }
     }
 
     fn apply_seed_stock(&mut self, agent: AgentId, good: GoodId, qty: u32) {
@@ -5013,6 +5071,10 @@ pub(crate) fn issuers_for_scenario(scenario: crate::scenario::ScenarioName) -> V
             fiat_retired: Gold::ZERO,
             fiat_credit_outstanding: Gold::ZERO,
             policy: IssuerPolicy::default(),
+            taxes_levied: Gold::ZERO,
+            tax_receipts_fiat: Gold::ZERO,
+            tax_receipts_specie: Gold::ZERO,
+            taxes_defaulted: Gold::ZERO,
         }]
     } else {
         Vec::new()

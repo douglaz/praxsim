@@ -863,10 +863,41 @@ pairing), and its golden + semantic calibration moved intact to
 Reproduction note: the M19 study's H1/H2/H4 tables were measured against the skew-0
 baseline; after M20 those commands need an explicit `--vary demand-breadth-skew-bps=0`.
 
-**Possible later phases.** Tax receivability, bank-claim wage tender, endogenous
-depositor-panic / bank-closure reactions, a combined emerged-gold bank+fiat crisis
-scenario, a runtime V2→M3 bridge, and `export-serde` remain open, deliberately out of
-scope so far. The lab-side population-scaling question now has its instrument — M18's
+**Phase 2P (M21) — tax receivability (impl-23.md).** The state's counter-lever and the
+chartalist experiment the lab's open list has carried since M3: a tax liability, payable
+only in the media the state names, levied per-agent on subjects who never agreed to
+anything. The tax is an ordinary `DebtContract` (issuer lender, `principal = ZERO`, the
+levy as `due`); entering it with the taxed agent as borrower feeds the **existing**
+payables-accounting labor behaviour (`agent_debt_views` → `wage_needed_for_money_rank`),
+so there is no parallel liability system and no new decision logic. A new
+`TaxReceivability` policy (`specie-only` default, `fiat-only`, `fiat-and-specie`; bank
+claims never accepted) plus `SetTaxReceivability` / `LevyTax` events (both M0-ignored and
+shadow-preserved) drive a `settle_tax_debt_m3` arm: fiat receipts return to the issuer via
+`record_fiat_retirement` + `absorb_issuer_payment` and leave circulation, specie receipts
+vault, defaults move no money and trigger no enforcement, and `credit_retired` /
+`fiat_credit_outstanding` are never touched (concerns2 Option-A). Four scenarios:
+`emerged-gold-tax-specie-control` (specie levy → vault, TMS ↓, commodity base conserved),
+`emerged-gold-tax-fiat-unpayable-defaults` (a wealthy but fiat-less agent defaults —
+receivability, not ability, gates discharge), the headline
+`emerged-gold-tax-drives-fiat-labor` (a fiat-only tax pulls a leisured worker into
+fiat-wage labor; the wage and tax settle in fiat, the fiat returns to the issuer, and no
+spot trade settles fiat), and its falsification twin `emerged-gold-no-tax-idle-control`
+(headline minus exactly the `LevyTax` event → the worker stays idle and the employer's
+fiat sits unused). New `--tax-tape` (M3-only, one-tape exclusion). The default
+`SpecieOnly` plus no existing scenario levying a tax keeps every series, emergence, and
+anchor golden inert. Known seam, documented not engineered around: the labor pull is
+amount-based and media enter only at settlement; the demand-for-fiat flows through cast
+construction plus the fiat-first debit order, never media-aware planning. Out of scope:
+endogenous media-targeted acquisition, broad/sectoral levies, tax-funded spending
+(receipts retire or vault), bank-claim receivability, and enforcement beyond the default
+state.
+
+**Possible later phases.** Endogenous media-targeted tax acquisition (the
+endogenous-acceptance milestone), tax-funded spending (the treasury loop / G8),
+broad/sectoral levies, bank-claim wage tender, endogenous depositor-panic / bank-closure
+reactions, a combined emerged-gold bank+fiat crisis scenario, a runtime V2→M3 bridge, and
+`export-serde` remain open, deliberately out of scope so far. The lab-side
+population-scaling question now has its instrument — M18's
 `prax emergence` harness measures emergence over untuned multi-agent casts — so what
 remains is the game's spatial-scale gate (`game-spec.md` §10.3's G5), which re-runs this
 measurement under encounter topology, spoilage, and transport frictions the lab kernel

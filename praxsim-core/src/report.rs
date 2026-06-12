@@ -7,13 +7,13 @@ use crate::market::Trade;
 use crate::menger::SaleabilitySnapshot;
 use crate::money::{
     bank_repayment_tender_name, issuer_repayment_tender_name, labor_wage_tender_name,
-    public_debt_tender_name, public_spot_tender_name,
+    public_debt_tender_name, public_spot_tender_name, tax_receivability_name,
 };
 use crate::record::{
     BankAuditRecord, BankRepaymentAuditRecord, DebtPaymentAuditRecord, DebtPaymentState,
     IssuerRepaymentAuditRecord, M2Record, M3Record, M4Record, MarketRecord, MoneyAuditRecord,
-    PaymentAuditRecord, PaymentKind, Record, RedemptionAuditRecord, RedemptionOutcome, V2Phase,
-    V2Record, WagePaymentAuditRecord,
+    PaymentAuditRecord, PaymentKind, Record, RedemptionAuditRecord, RedemptionOutcome,
+    TaxAuditRecord, V2Phase, V2Record, WagePaymentAuditRecord,
 };
 use crate::sweep::{SweepKey, SweepRecord};
 use crate::timemarket::LoanTrade;
@@ -325,6 +325,33 @@ pub fn render_issuer_repayment_tape(records: &[IssuerRepaymentAuditRecord]) -> S
             record.public_specie.0,
             record.credit_retired.0,
             issuer_repayment_tender_name(record.tender),
+            debt_payment_state_name(record.state)
+        ));
+    }
+    out
+}
+
+pub fn render_tax_tape(records: &[TaxAuditRecord]) -> String {
+    let mut sorted = records.to_vec();
+    sorted.sort_by_key(|record| (record.tick, record.debt, record.agent, record.issuer));
+
+    let mut out = String::new();
+    out.push_str(
+        "tick,debt,agent,issuer,owed,paid,remaining,paid_fiat,paid_specie,receivability,state\n",
+    );
+    for record in sorted {
+        out.push_str(&format!(
+            "{},{},{},{},{},{},{},{},{},{},{}\n",
+            record.tick,
+            record.debt,
+            record.agent.0,
+            record.issuer.0,
+            record.owed.0,
+            record.paid.0,
+            record.remaining.0,
+            record.paid_fiat.0,
+            record.paid_specie.0,
+            tax_receivability_name(record.receivability),
             debt_payment_state_name(record.state)
         ));
     }

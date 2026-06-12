@@ -6,7 +6,7 @@ use crate::good::{Gold, GoodId};
 use crate::ledger::{BankId, IssuerId};
 use crate::money::{
     BankRepaymentTender, IssuerRepaymentTender, LaborWageTender, PublicDebtTender,
-    PublicSpotTender, Regime, ReserveRatioBps,
+    PublicSpotTender, Regime, ReserveRatioBps, TaxReceivability,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -333,6 +333,23 @@ pub struct IssuerRepaymentAuditRecord {
     pub public_specie: Gold,
     pub credit_retired: Gold,
     pub tender: IssuerRepaymentTender,
+    pub state: DebtPaymentState,
+}
+
+/// One due tax liability, settled or defaulted (M21). `paid_fiat` and
+/// `paid_specie` decompose the receipt; neither ever feeds a credit metric.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaxAuditRecord {
+    pub tick: u64,
+    pub debt: u64,
+    pub agent: AgentId,
+    pub issuer: IssuerId,
+    pub owed: Gold,
+    pub paid: Gold,
+    pub remaining: Gold,
+    pub paid_fiat: Gold,
+    pub paid_specie: Gold,
+    pub receivability: TaxReceivability,
     pub state: DebtPaymentState,
 }
 

@@ -11,6 +11,14 @@ pub struct Issuer {
     pub fiat_retired: Gold,
     pub fiat_credit_outstanding: Gold,
     pub policy: IssuerPolicy,
+    /// M21 tax-receivability counters. These are pure observability: they
+    /// never feed `fiat_credit_outstanding` or `credit_retired`. `taxes_levied`
+    /// counts liabilities raised by `LevyTax`; the receipt and default counters
+    /// move only in `settle_tax_debt_m3`.
+    pub taxes_levied: Gold,
+    pub tax_receipts_fiat: Gold,
+    pub tax_receipts_specie: Gold,
+    pub taxes_defaulted: Gold,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,6 +134,25 @@ impl Issuer {
             .ok_or(IssuerError::Overflow)?;
         Ok(())
     }
+
+    /// Records a tax liability raised against this issuer at levy time. No money
+    /// moves; this is the levy-side observability counter only.
+    pub fn record_tax_levied(&mut self, amount: Gold) {
+        self.taxes_levied = self.taxes_levied.saturating_add(amount);
+    }
+
+    /// Records the fiat and specie a settled (or partially paid) tax returned to
+    /// the issuer. Never touches `fiat_credit_outstanding` or any credit metric.
+    pub fn record_tax_receipt(&mut self, fiat: Gold, specie: Gold) {
+        self.tax_receipts_fiat = self.tax_receipts_fiat.saturating_add(fiat);
+        self.tax_receipts_specie = self.tax_receipts_specie.saturating_add(specie);
+    }
+
+    /// Records the unpaid remainder of a defaulted tax. No money moves and no
+    /// enforcement follows — a defaulted tax is a measured policy weakness.
+    pub fn record_tax_default(&mut self, unpaid: Gold) {
+        self.taxes_defaulted = self.taxes_defaulted.saturating_add(unpaid);
+    }
 }
 
 #[cfg(test)]
@@ -154,6 +181,10 @@ mod tests {
                 loan_horizon: 4,
                 loan_future_due: Gold(1),
             },
+            taxes_levied: Gold::ZERO,
+            tax_receipts_fiat: Gold::ZERO,
+            tax_receipts_specie: Gold::ZERO,
+            taxes_defaulted: Gold::ZERO,
         }
     }
 
@@ -217,6 +248,22 @@ mod tests {
         assert_eq!(retired, Gold(2));
         assert_eq!(issuer.fiat_credit_outstanding, Gold(1));
         assert_eq!(issuer.fiat_retired, Gold(2));
+    }
+
+    #[test]
+    fn tax_counters_accumulate_without_touching_credit() {
+        let mut issuer = issuer();
+        issuer.record_tax_levied(Gold(5));
+        issuer.record_tax_receipt(Gold(3), Gold(1));
+        issuer.record_tax_default(Gold(1));
+
+        assert_eq!(issuer.taxes_levied, Gold(5));
+        assert_eq!(issuer.tax_receipts_fiat, Gold(3));
+        assert_eq!(issuer.tax_receipts_specie, Gold(1));
+        assert_eq!(issuer.taxes_defaulted, Gold(1));
+        // Tax accounting never moves the credit-contraction metrics.
+        assert_eq!(issuer.fiat_credit_outstanding, Gold::ZERO);
+        assert_eq!(issuer.fiat_retired, Gold::ZERO);
     }
 
     #[test]

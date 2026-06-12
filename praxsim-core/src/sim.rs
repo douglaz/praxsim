@@ -172,6 +172,10 @@ impl World {
             | EventKind::FiatPrint { .. }
             | EventKind::SetIssuerPolicy { .. }
             | EventKind::StopIssuerCredit { .. } => {}
+            EventKind::SetTaxReceivability(_) | EventKind::LevyTax { .. } => {
+                // Tax receivability is an M3-only policy surface; M0 keeps the
+                // events shadow-preserved but intentionally inert.
+            }
         }
     }
 

@@ -44,6 +44,10 @@ fn money_ledgers_reconcile_every_tick() {
         ScenarioName::EmergedGoldBankClaimSpotLegalTender,
         ScenarioName::EmergedGoldBankLoanRepaymentRefusalControl,
         ScenarioName::EmergedGoldBankLoanRepaymentClaimTender,
+        ScenarioName::EmergedGoldTaxSpecieControl,
+        ScenarioName::EmergedGoldTaxFiatUnpayableDefaults,
+        ScenarioName::EmergedGoldTaxDrivesFiatLabor,
+        ScenarioName::EmergedGoldNoTaxIdleControl,
     ] {
         let scenario = builtin_market_scenario(name);
         let society = run_m3_with_shadow(scenario);

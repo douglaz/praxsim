@@ -8,11 +8,15 @@ use crate::bank::Bank;
 use crate::good::Gold;
 use crate::issuer::Issuer;
 use crate::ledger::{BankId, IssuerId, MoneyComposition, MoneySystem};
-use crate::money::{BankRepaymentTender, IssuerRepaymentTender, PublicDebtTender, Regime};
+use crate::money::{
+    AcceptedMedia, BankRepaymentTender, IssuerRepaymentTender, PublicDebtTender, Regime,
+    TaxReceivability,
+};
 use crate::project::Tick;
 use crate::purpose::{CreditLender, CreditSource, DebtPurpose, LoanPurpose, M2ProjectId};
 use crate::record::{
     BankRepaymentAuditRecord, DebtPaymentAuditRecord, DebtPaymentState, IssuerRepaymentAuditRecord,
+    TaxAuditRecord,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -103,9 +107,11 @@ pub struct DebtSettlementM3Context<'a> {
     pub public_debt_tender: PublicDebtTender,
     pub bank_repayment_tender: BankRepaymentTender,
     pub issuer_repayment_tender: IssuerRepaymentTender,
+    pub tax_receivability: TaxReceivability,
     pub debt_payment_audit: &'a mut Vec<DebtPaymentAuditRecord>,
     pub bank_repayment_audit: &'a mut Vec<BankRepaymentAuditRecord>,
     pub issuer_repayment_audit: &'a mut Vec<IssuerRepaymentAuditRecord>,
+    pub tax_audit: &'a mut Vec<TaxAuditRecord>,
 }
 
 struct BankDebtSettlementContext<'a> {
@@ -134,6 +140,16 @@ struct IssuerDebtSettlementAuditContext<'a> {
     owed: Gold,
     tender: IssuerRepaymentTender,
     audit: &'a mut Vec<IssuerRepaymentAuditRecord>,
+}
+
+struct TaxDebtSettlementContext<'a> {
+    tick: Tick,
+    money_system: &'a mut MoneySystem,
+    issuers: &'a mut [Issuer],
+    issuer_id: IssuerId,
+    receivability: TaxReceivability,
+    audit: &'a mut Vec<TaxAuditRecord>,
+    summary: &'a mut DebtSettlementSummary,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -314,7 +330,8 @@ impl LoanReservations {
                 CreditSource::FiatCredit(issuer) => {
                     self.release_issuer_fiat_credit_order(issuer, order);
                 }
-                CreditSource::FiatFiscal(_) => {}
+                // Taxes are never loan orders, so there is no reservation to release.
+                CreditSource::FiatFiscal(_) | CreditSource::Tax(_) => {}
             },
             LoanSide::Borrow => self.release_future(order.agent, order.horizon, order.future_limit),
         }
@@ -1090,7 +1107,8 @@ fn apply_loan_trade(
             settlement.reservations.release_filled(lend);
             settlement.reservations.release_filled(borrow);
         }
-        CreditSource::FiatFiscal(_) => return None,
+        // Taxes are not lent into existence; `LevyTax` seeds them directly.
+        CreditSource::FiatFiscal(_) | CreditSource::Tax(_) => return None,
     }
 
     *settlement.next_debt_id = next_debt_id;
@@ -1338,9 +1356,11 @@ pub fn settle_due_debts_m3(context: DebtSettlementM3Context<'_>) -> DebtSettleme
         public_debt_tender,
         bank_repayment_tender,
         issuer_repayment_tender,
+        tax_receivability,
         debt_payment_audit,
         bank_repayment_audit,
         issuer_repayment_audit,
+        tax_audit,
     } = context;
     let mut summary = DebtSettlementSummary::default();
     for debt in debts.iter_mut() {
@@ -1387,6 +1407,19 @@ pub fn settle_due_debts_m3(context: DebtSettlementM3Context<'_>) -> DebtSettleme
                     issuer_id,
                     tender: issuer_repayment_tender,
                     audit: issuer_repayment_audit,
+                    summary: &mut summary,
+                },
+            ),
+            CreditSource::Tax(issuer_id) => settle_tax_debt_m3(
+                debt,
+                owed,
+                TaxDebtSettlementContext {
+                    tick,
+                    money_system,
+                    issuers,
+                    issuer_id,
+                    receivability: tax_receivability,
+                    audit: tax_audit,
                     summary: &mut summary,
                 },
             ),
@@ -1774,6 +1807,134 @@ fn issuer_repayment_audit_record(
     }
 }
 
+// A levied tax (M21) is a `DebtContract` with `principal = ZERO` whose lender
+// is the issuer. Discharge is gated by `TaxReceivability`, never by the credit
+// tenders. Fiat receipts return to the issuer via `absorb_issuer_payment` +
+// `record_fiat_retirement`, and specie receipts vault — so `credit_retired`
+// and `fiat_credit_outstanding` are untouched (concerns2 Option-A). A fully
+// unpaid default moves no money; a partial payment first commits accepted
+// media, then defaults only the unpaid remainder. Defaults trigger no
+// enforcement. Bank claims are never accepted, so no claim ever appears in a
+// tax composition (the receivability media table forbids it).
+fn settle_tax_debt_m3(debt: &mut DebtContract, owed: Gold, context: TaxDebtSettlementContext<'_>) {
+    let TaxDebtSettlementContext {
+        tick,
+        money_system,
+        issuers,
+        issuer_id,
+        receivability,
+        audit,
+        summary,
+    } = context;
+    let mut committed = MoneyComposition::default();
+
+    if debt.lender != CreditLender::Issuer(issuer_id) {
+        debt.state = DebtState::Defaulted;
+        summary.defaulted = summary.defaulted.saturating_add(1);
+        summary.unpaid = summary.unpaid.saturating_add(owed);
+        if let Some(issuer) = issuers.iter_mut().find(|issuer| issuer.id == issuer_id) {
+            issuer.record_tax_default(owed);
+        }
+        audit.push(tax_audit_record(
+            tick,
+            debt,
+            issuer_id,
+            owed,
+            &committed,
+            receivability,
+        ));
+        return;
+    }
+
+    let accepted = receivability.accepted_media();
+    let payment = owed.min(money_system.accepted_spendable_total(debt.borrower, accepted));
+    if payment > Gold::ZERO {
+        if let Some((staged_money, staged_issuers, composition)) =
+            stage_tax_payment(debt, payment, accepted, money_system, issuers, issuer_id)
+        {
+            *money_system = staged_money;
+            issuers.clone_from_slice(&staged_issuers);
+            let paid = composition.total();
+            debug_assert_eq!(
+                paid, payment,
+                "tax payment staging must draw the accepted spendable amount"
+            );
+            debt.paid = debt.paid.checked_add(paid).unwrap_or(debt.due);
+            summary.paid = summary.paid.saturating_add(paid);
+            committed = composition;
+        }
+    }
+
+    finish_settlement(debt, summary);
+    if debt.state == DebtState::Defaulted {
+        if let Some(issuer) = issuers.iter_mut().find(|issuer| issuer.id == issuer_id) {
+            issuer.record_tax_default(debt.remaining_due());
+        }
+    }
+    audit.push(tax_audit_record(
+        tick,
+        debt,
+        issuer_id,
+        owed,
+        &committed,
+        receivability,
+    ));
+}
+
+fn stage_tax_payment(
+    debt: &DebtContract,
+    payment: Gold,
+    accepted: AcceptedMedia,
+    money_system: &MoneySystem,
+    issuers: &[Issuer],
+    issuer_id: IssuerId,
+) -> Option<(MoneySystem, Vec<Issuer>, MoneyComposition)> {
+    let mut staged_money = money_system.clone();
+    let mut staged_issuers = issuers.to_vec();
+    let issuer_pos = staged_issuers
+        .iter()
+        .position(|issuer| issuer.id == issuer_id)?;
+    // Claim limits are empty: `TaxReceivability` never accepts bank claims, so
+    // the media-gated debit draws only fiat and/or specie in that order.
+    let composition = staged_money
+        .debit_for_repayment_with_media_and_claim_limits(debt.borrower, payment, accepted, &[])
+        .ok()?;
+    debug_assert!(
+        composition.claims.is_empty(),
+        "tax receipts never include bank claims"
+    );
+    let fiat_retired = staged_money.absorb_issuer_payment(&composition).ok()?;
+    staged_issuers[issuer_pos]
+        .record_fiat_retirement(fiat_retired)
+        .ok()?;
+    staged_issuers[issuer_pos].record_tax_receipt(composition.fiat, composition.specie);
+    Some((staged_money, staged_issuers, composition))
+}
+
+fn tax_audit_record(
+    tick: Tick,
+    debt: &DebtContract,
+    issuer_id: IssuerId,
+    owed: Gold,
+    composition: &MoneyComposition,
+    receivability: TaxReceivability,
+) -> TaxAuditRecord {
+    debug_assert!(composition.claims.is_empty());
+    TaxAuditRecord {
+        tick: tick.0,
+        debt: debt.id.0,
+        agent: debt.borrower,
+        issuer: issuer_id,
+        owed,
+        paid: composition.total(),
+        remaining: debt.remaining_due(),
+        paid_fiat: composition.fiat,
+        paid_specie: composition.specie,
+        receivability,
+        state: debt_payment_state(debt.state),
+    }
+}
+
 fn validate_bank_debt_payment(
     money_system: &MoneySystem,
     banks: &[Bank],
@@ -1908,6 +2069,7 @@ mod tests {
     use crate::ledger::{BankId, IssuerId, MoneySystem};
     use crate::money::{
         BankRepaymentTender, IssuerRepaymentTender, PublicDebtTender, Regime, ReserveRatioBps,
+        TaxReceivability,
     };
     use crate::project::Tick;
     use crate::purpose::{CreditLender, CreditSource, DebtPurpose, LoanPurpose};
@@ -1924,6 +2086,7 @@ mod tests {
         let mut debt_payment_audit = Vec::new();
         let mut bank_repayment_audit = Vec::new();
         let mut issuer_repayment_audit = Vec::new();
+        let mut tax_audit = Vec::new();
         super::settle_due_debts_m3(DebtSettlementM3Context {
             agents,
             debts,
@@ -1934,9 +2097,11 @@ mod tests {
             public_debt_tender: PublicDebtTender::ParAll,
             bank_repayment_tender: BankRepaymentTender::ParAll,
             issuer_repayment_tender: IssuerRepaymentTender::FiatOnly,
+            tax_receivability: TaxReceivability::SpecieOnly,
             debt_payment_audit: &mut debt_payment_audit,
             bank_repayment_audit: &mut bank_repayment_audit,
             issuer_repayment_audit: &mut issuer_repayment_audit,
+            tax_audit: &mut tax_audit,
         })
     }
 
@@ -2024,6 +2189,10 @@ mod tests {
                 loan_horizon: 4,
                 loan_future_due: Gold(1),
             },
+            taxes_levied: Gold::ZERO,
+            tax_receipts_fiat: Gold::ZERO,
+            tax_receipts_specie: Gold::ZERO,
+            taxes_defaulted: Gold::ZERO,
         }
     }
 
