@@ -6,9 +6,11 @@ civilization, built around praxsim's emergent-economy engine. This document
 specifies what carries over, what must be built, the architecture, the
 gameplay-to-mechanism mapping, and a phased roadmap with definitions of done.
 
-Status: design spec (pre-G0). Companion to `plan.md` (the lab's architecture)
-and `impl-01..19.md` (the lab's milestones). The praxsim repo remains the
-**laboratory**; the game is a **separate workspace** that forks the engine.
+Status: design spec, revision 2 (pre-G0). Companion to `plan.md` (the lab's
+architecture) and `impl-01..19.md` (the lab's milestones). The praxsim repo
+remains the **laboratory**; the game is a **separate workspace** that forks
+the engine. Revision 2 (2026-06-12) incorporates an independent codex spec
+review; disposition of its findings is logged in §15.
 
 ---
 
@@ -48,25 +50,34 @@ determinism design keeps the door open), 3D.
 
 ## 2. Asset inventory — what carries over from praxsim
 
-| praxsim module | game role | carry-over |
-|---|---|---|
-| `agent.rs` ordinal `Want` scale + rank-walk reservation pricing | colonist decision core | **as-is** (scale *generation* is new, §5.2) |
-| `market.rs` CDA order book, price-then-seq, resting-limit settlement | marketplace clearing | **as-is**, instanced per settlement (§5.4) |
-| `barter.rs` BarterBook + `would_accept_barter_swap` | pre-money exchange at the campfire | **as-is** |
-| `menger.rs` SaleabilityTracker + `IndirectFor` + money promotion | the money-emergence set-piece; merchant behavior | **as-is**; `IndirectFor` generalizes to trader AI |
-| `money.rs` `MoneyRegime::current_money_good()`, tender enums | dynamic money good; policy levers | **as-is** (M5 already made the money good dynamic) |
-| `ledger.rs` BaseLedger/ClaimsLedger, integer conservation | the un-dupeable game economy | **as-is**; mining flow via existing `mining_per_period` concept |
-| `bank.rs`, `issuer.rs`, `cantillon.rs` | late-game finance: charters, credit, fiat, first receivers | **as-is** behind era gates |
-| `project.rs` + M2 project machinery (`fill_labor_pair`, abandonment, salvage) | construction sites & multi-tick production | **as-is**; a building under construction IS a Project |
-| `factor.rs` LaborBook | the jobs market, per settlement | **as-is**, instanced |
-| `expect.rs` adaptive PriceBelief | colonist price memory | **as-is** |
-| `timemarket.rs` loans, debt settlement, all six tender surfaces | credit gameplay | **as-is** behind era gates |
-| `record.rs`/`report.rs` tapes | the inspector/explanation UI's data source | **adapted**: ring buffers + spill (§9) |
-| `metrics.rs` Gini/Lorenz/dispersion/idle-labor | the in-game statistics bureau | **as-is** (read-only discipline kept) |
-| `scenario.rs` EventKind + event application | **the player command protocol** (§7) | **adapted**: events become live commands |
-| `shadow.rs` credit-disabled counterfactual | the "court economist" advisor feature (§8) | **adapted**: on-demand, not per-tick |
-| `rng.rs` xorshift64*, determinism discipline | world-gen + replay/save system | **as-is** |
-| `sweep.rs` | balance/robustness CI harness | **as-is**, headless |
+The labels below grade the MECHANISM (the algorithm/data model) separately
+from the INTEGRATION (how it is wired into the engine today). The honest
+headline: most mechanisms carry over intact; most integrations do not,
+because `Society` is a global monolith — one runner owning all books, tapes,
+projects, ledgers, events, and scenario-kind switches. Extracting
+settlement-scoped services from it is a named refactor (G2), not
+configuration. Where revision 1 said "as-is" it meant the mechanism; this
+table now prices both.
+
+| praxsim module | game role | mechanism | integration cost |
+|---|---|---|---|
+| `agent.rs` ordinal `Want` scale + rank-walk reservation pricing | colonist decision core | as-is | scale *generation* is new (§5.2); `AgentId(u32)` → generational arena is a wide migration (G0b) — the id is embedded in ledgers, tapes, debts, banks, metrics, barter, factor, market records |
+| `market.rs` CDA order book, price-then-seq, resting-limit settlement | marketplace clearing | as-is | per-settlement instancing requires the Society-monolith extraction (G2) |
+| `barter.rs` BarterBook + `would_accept_barter_swap` | pre-money exchange at the campfire | as-is | same instancing dependency |
+| `menger.rs` SaleabilityTracker + `IndirectFor` + money promotion | the money-emergence set-piece | as-is | `IndirectFor` is the SEED of trader behavior only — route arbitrage, transport cost, capacity, and price memory across settlements are new (§5.4) |
+| `money.rs` `MoneyRegime::current_money_good()`, tender enums | dynamic money good; policy levers | as-is | the dynamic seam exists, but the engine runs TWO paths (`step_v2` for emergent-money societies, the M3 path for designated money) joined today only by a static bridge seed — banking on runtime-emerged money needs the V2→M3 runtime bridge (§13) |
+| `ledger.rs` BaseLedger/ClaimsLedger, integer conservation | the un-dupeable game economy | as-is | mining inflow is NEW work — `mining_per_period` exists in docs only, not in `src/` |
+| `bank.rs`, `issuer.rs`, `cantillon.rs` | late-game finance | as-is | era gates are NOT enough for generated worlds: solvency/error rules for bank failure, dead borrowers, multi-bank interactions are new (G8) |
+| `project.rs` (Crusoe) + `capital.rs` M2 lines (`apply_labor_trade`, abandonment, salvage) | construction sites & multi-tick production | as-is | spatial sites, multi-worker delivery failure, buildings as persistent service providers, stockpile ownership are all new (§5.5) |
+| `factor.rs` LaborBook | the jobs market | as-is | per-settlement instancing (G2); wage escrow for the two-rate loop (§4.3) |
+| `expect.rs` adaptive PriceBelief | colonist price memory | as-is | none significant |
+| `timemarket.rs` loans, debt settlement, tender surfaces | credit gameplay | as-is | same G8 solvency caveat |
+| `record.rs`/`report.rs` tapes | the inspector UI's data source | as-is | ring buffers + spill (§9); unbounded vecs fixed at G0a |
+| `metrics.rs` Gini/Lorenz/dispersion/idle-labor | the statistics bureau | as-is | none significant (read-only discipline kept) |
+| `scenario.rs` EventKind + event application | the player command protocol (§7) | pattern carries | lab events are scheduled mutations with SILENT no-ops; commands need result/error semantics — new contract (§7) |
+| `shadow.rs` credit-disabled counterfactual | the "court economist" advisor (§8) | as-is | shadow replays from a `MarketScenario`, not live state; the advisor is implemented as command-log replay from genesis (§8), which determinism makes exact but not cheap |
+| `rng.rs` xorshift64*, determinism discipline | world-gen + replay/save | as-is | none |
+| `sweep.rs` | balance/robustness CI harness | as-is | none (headless) |
 
 What is explicitly **left in the lab**: the built-in scenarios, the M0–M17
 acceptance suites (they become the engine's conformance suite, §10), the
@@ -141,9 +152,28 @@ All money state mutates ONLY inside the economic tick (conservation checks
 stay per-econ-tick and exact). The fast loop produces inputs (labor actually
 delivered at the worksite, goods hauled to the stockpile) that the econ tick
 consumes; the econ tick produces assignments (you were hired at wage w at
-site s) that the fast loop executes. A labor trade that the fast loop fails
-to deliver (path blocked, colonist died) is reconciled at the next econ tick
-as a short delivery — the same partial-fill machinery projects already use.
+site s) that the fast loop executes.
+
+**The delivery-escrow contract** (the lab's labor settlement pays and
+advances synchronously, which a two-rate loop breaks — so the boundary gets
+an explicit contract, not a hand-wave):
+
+1. When a labor trade clears at econ tick T, the wage is moved into ESCROW
+   (a ledger bucket on the employer side; conserved, auditable, not
+   spendable by either party). No project progress is recorded yet.
+2. During the fast interval, the fast loop logs delivered labor units per
+   assignment (path-blocked, interrupted, or dead colonists simply deliver
+   less, possibly zero).
+3. At econ tick T+1, settlement is pro-rata on delivery: delivered fraction
+   → wage released to the worker and project progress advanced by exactly
+   the delivered units; undelivered fraction → escrow refunded to the
+   employer, no progress. Death and path-block are not special cases; they
+   are short deliveries.
+4. All escrow transitions happen inside econ ticks; the conservation
+   invariant covers the escrow bucket; the wage tape records both legs.
+
+The same escrow pattern covers hauling contracts and caravan trips (goods
+in transit are an escrowed claim, released or refunded on arrival/loss).
 
 ### 4.4 Determinism contract
 
@@ -151,8 +181,17 @@ as a short delivery — the same partial-fill machinery projects already use.
   fractions are needed, as `Gold(u64)` already does). Floats exist only in
   `ui`.
 - One seed; `BTreeMap`/`Vec` only (praxsim rule); fixed iteration orders.
-- Save file = world seed + content hash + command log (+ periodic state
-  snapshot for fast load). Replay verification is a CI golden test.
+- Save file = world seed + content hash + command log + ENGINE SCHEMA
+  VERSION (+ periodic state snapshots, which also carry the version).
+  Replay verification is a CI golden test.
+- Versioning policy (replay is version-scoped, by design): a command log
+  replays exactly only under the engine version and content hash that
+  produced it. Balance patches and bug fixes bump the schema version and
+  break replay compatibility deliberately; cross-version loading goes
+  through state snapshots plus a deterministic migration step, never
+  through re-running an old log on a new engine. Derived caches
+  (pathfinding flow fields etc.) are never serialized — they rebuild from
+  state, so they cannot desync a load.
 - `Date::now()`-class calls banned in sim crates.
 
 ### 4.5 Purism: where it stays law and where it relaxes
@@ -227,10 +266,13 @@ to goods: produced − consumed − rotted == Δstock, exact, per econ tick.
 Each settlement owns one `BarterBook` (pre-money), one `OrderBook` per
 traded good (post-money), and one `LaborBook`. Market *access* is spatial;
 prices in different settlements diverge naturally. Inter-settlement trade
-is performed by agents in the existing `Role::Trader` whose acquisition
-logic is the M5 `IndirectFor{target}` pattern — buying where cheap to sell
-where dear is instrumental holding, already modeled. Caravans are trader
-trips on the fast loop with carrying capacity and risk. Roads (public
+is performed by agents in the existing `Role::Trader`. The M5
+`IndirectFor{target}` pattern supplies the praxeological SEED — holding a
+good instrumentally rather than as a final want — but trader AI proper is
+new work: route selection over price-belief differentials across
+settlements, transport cost and capacity, spoilage in transit, and trip
+risk (G7 scope, priced as such). Caravans are trader trips on the fast
+loop under the escrow contract of §4.3. Roads (public
 projects) cut trip cost → price convergence along routes is an emergent,
 measurable phenomenon (and a great visualization).
 
@@ -252,9 +294,13 @@ measurable phenomenon (and a great visualization).
 Births when household need-security clears a threshold (food margin,
 shelter); deaths by age/starvation/exposure. Children inherit
 `CultureParams` with bounded mutation → cultural/time-preference drift
-under selection. New colonists enter the arena; dead colonists' estates
-settle through the existing debt machinery (debts die with defaults
-recorded; goods pass to household). Target band stability is a G4 gate:
+under selection. New colonists enter the arena; estate settlement has a
+defined timing: the fast loop only RECORDS a death; at the next econ tick
+the estate settles atomically — open hire/ask orders cancelled and
+reservations released, escrowed wages resolved per §4.3, debts settled or
+defaulted through the existing debt machinery, money and stockpile claims
+passing to the household (or to the settlement commons when none exists).
+No ownership changes hands in the fast loop. Target band stability is a G4 gate:
 across 100 seeds, no extinction and no Malthusian blowup inside the tuned
 parameter envelope.
 
@@ -297,12 +343,19 @@ interesting, visible, and true.
   deterministic redemption runs.
 - The state: the player's government is an in-ledger agent with a treasury.
   Taxation requires the **tax receivability mechanism — to be proven in the
-  lab first** (it is already on praxsim's open list; the game makes it
-  urgent, §13). Spending is Cantillon-routed to named contractors by
-  construction (the player literally picks first receivers when
-  commissioning public works).
-- Fiat and the cycle: the full regime ladder and all seven tender surfaces
-  (M11–M17) are late-game policy levers. The M17 result is, verbatim, a
+  lab first** (§13), and this blocks more than late-game finance: the FIRST
+  state-funded public work needs a funded treasury. The funding ladder is
+  therefore explicit per era: Forager-era community projects use direct
+  labor (no money exists); money-era public works are commissioned as
+  community projects funded by voluntary project-purpose contributions (the
+  M2.5 bundle machinery) or by a named private payer the player recruits;
+  STATE-funded works — treasury spending, Cantillon-routed to named
+  contractors the player picks — unlock only once taxation exists. The
+  game never conjures a treasury from nowhere.
+- Fiat and the cycle: the full regime ladder and the M11–M17 tender
+  policies are late-game policy levers (seven surfaces, with one known
+  hole: the wage surface ships fiat-only until the lab's bank-claim wage
+  tender milestone lands, §13). The M17 result is, verbatim, a
   gameplay truth: mandate fiat wage acceptance and printing transmits into
   booms and busts; leave wages free and printing is inert. Busts present as
   abandoned construction sites — capital consumption the player can walk
@@ -360,6 +413,14 @@ The anti-command list is pillar 1 made concrete: the player cannot set a
 price, a wage, an interest rate, or a colonist's job. They can always see
 why the economy did what it did (§8) and reshape institutions/environment.
 
+Commands differ from lab events in one load-bearing way: lab `EventKind`
+application tolerates SILENT no-ops (an event naming a missing debt id
+simply does nothing — fine for authored scenarios, unacceptable for player
+input). Every `Command` application returns a result —
+`Applied | Rejected(reason)` — validated at the tick boundary (era gate,
+target existence, treasury balance, zone legality), and rejections surface
+in the UI with the reason. No command ever silently does nothing.
+
 ---
 
 ## 8. Legibility: turning tapes into UX
@@ -377,18 +438,26 @@ feature that makes an emergent economy playable:
 - **The Statistics Bureau**: metrics.rs as an in-game building the player
   constructs to *unlock* aggregate dashboards (Gini, price dispersion,
   idle labor) — diegetic justification for the read-only layer.
-- **The Court Economist (advisor)**: on demand, runs the shadow
-  counterfactual from the current state ("had there been no credit
-  expansion, the natural rate would be ~X; your gap is Y") — the lab's
-  authoritative ABCT signal as a hireable, era-gated feature. Expensive →
-  player-triggered with cooldown.
+- **The Court Economist (advisor)**: on demand, computes the credit-disabled
+  counterfactual ("had there been no credit expansion, the natural rate
+  would be ~X; your gap is Y") — the lab's authoritative ABCT signal as a
+  hireable, era-gated feature. Implementation note: the lab's shadow
+  replays from a `MarketScenario`, not from live state; the advisor is
+  therefore implemented as a COMMAND-LOG REPLAY from genesis with credit
+  origination disabled, which determinism makes exact. Cost scales with
+  run length, so it runs async with a progress bar and an in-fiction
+  cooldown ("the economist needs a season to prepare the report"), and
+  memoizes up to its last computed tick.
 
 ---
 
 ## 9. Performance and scale plan
 
 Target: 500 colonists, 3 settlements, 60 econ-ticks/min headless on one
-core (UI separate). Knowns from the lab (Concern 5 list) and new costs:
+core (UI separate). This target is a budget to be defended, not an
+assumption: CI perf checks run from G3 onward (§11) so drift is caught per
+milestone, not discovered at the end. Knowns from the lab (Concern 5 list)
+and new costs:
 
 - Per-settlement books bound matching cost; CDA is cheap (BTreeMap ladders).
 - Scale regeneration is the hot loop: pure function over ~500 colonists
@@ -419,11 +488,25 @@ core (UI separate). Knowns from the lab (Concern 5 list) and new costs:
    tool adoption → output per worker rises; credit expansion with fiat
    wage tender → structure lengthens (and does NOT without it — the M17
    pair as a permanent game property test).
-3. **Robustness gates** (the de-risking instrument for §3.7): at G5, money
-   must emerge in ≥80% of 200 randomized worlds within the era-3 time
-   budget, with ≥3 distinct winning goods across the corpus; promotion
-   flapping <1%. Failure here pauses content work and redirects to
-   mechanism tuning — this gate is the project's go/no-go.
+3. **Robustness gates** (the de-risking instrument for §3.7): the G5 gate
+   is scoped to a DECLARED WORLDGEN ENVELOPE, so it cannot be gamed by
+   cherry-picked worlds or failed by degenerate ones. The envelope is
+   published as content parameters and versioned with the gate; the
+   initial envelope: population 30–200; at least two goods with tradeable
+   surplus beyond subsistence; barter-encounter rate above a stated floor
+   (settlement layout cannot isolate every household); spoilage and
+   transport friction below stated ceilings. Inside the envelope: money
+   emerges in ≥80% of 200 randomized worlds within the era-3 time budget,
+   with ≥3 distinct winning goods across the corpus. Outside the envelope
+   the REQUIRED result inverts where appropriate: worlds with no tradeable
+   surplus must NOT promote a money good (true negatives are part of the
+   gate). Promotion is one-way in the engine, so "flapping" is not a
+   meaningful metric (rev-1 error); the stability metrics are instead the
+   time-to-promotion distribution (no long degenerate tail inside the
+   envelope) and zero spurious promotions outside it. Demotion/competing
+   re-monetization is explicitly out of scope for v1. Failure here pauses
+   content work and redirects to mechanism tuning — this gate is the
+   project's go/no-go.
 4. **Golden replays**: every milestone pins seed+command-log replays;
    byte-identical `TickReport` streams in CI.
 5. **Balance CI**: `tools/` sweeps (the lab's sweep.rs) over content
@@ -437,38 +520,74 @@ core (UI separate). Knowns from the lab (Concern 5 list) and new costs:
 Each milestone is shippable headless (UI lags by design) and gated on its
 DoD. Rough sizing assumes one focused developer + agent orchestration.
 
-- **G0 — Fork & de-lab the engine.** Fork praxsim-core → `econ`; dynamic
-  `GoodRegistry`; generational `AgentId` arena; tape ring buffers + spill;
-  fix known O(N²) spots; conformance suite + lab-golden compat harness
-  green. *DoD: lab goldens replay byte-identical through the fork.*
-- **G1 — Needs → wants.** `life` crate: NeedState, CultureParams,
-  `regenerate_scale`; food/warmth/rest loop; death by starvation. *DoD: a
-  50-colonist headless camp survives 5 years; harvest-shock property test
-  (food price sign response) passes across 50 seeds.*
-- **G2 — Space.** `world` crate: tile map, resource nodes, movement, work
-  delivery, stockpiles, one exchange site; two-rate loop integrated. *DoD:
-  spatial delivery reconciles into econ ticks with exact conservation;
-  distance measurably affects realized prices.*
-- **G3 — Production & construction.** Buildings-as-Projects, recipes from
-  `content/`, tools as productivity capital. *DoD: a grain→flour→bread
-  chain emerges from price spreads with no scripted assignment (the G3
-  signature test).*
-- **G4 — Demography.** Births/deaths/aging/households; culture inheritance.
-  *DoD: 100-seed population-stability band; patient-lineage capital
-  accumulation measurable.*
+- **G0a — Fork & behavior-preserving cleanup.** Fork praxsim-core → `econ`;
+  port the conformance suite + lab-golden compat harness; tape ring
+  buffers + spill; fix known O(N²) spots (behavior-preserving only). NO
+  data-model migrations in G0a. *DoD: lab goldens replay byte-identical
+  through the fork.*
+- **G0b — Engine migrations behind a compat layer.** Dynamic
+  `GoodRegistry`; generational `AgentId` arena (priced honestly: the id is
+  embedded in ledgers, tapes, debts, banks, metrics, barter, factor, and
+  market records — this is a wide, mechanical migration); `Command`
+  result/error semantics over the event machinery (§7). A COMPAT SHIM maps
+  the lab's static goods and bare-u32 ids onto the new types so the golden
+  harness keeps running through it — rev-1's G0 demanded byte-identical
+  goldens AND the migrations that break them, which was self-contradictory.
+  *DoD: conformance suite green natively; lab goldens byte-identical
+  through the shim.*
+- **G1 — Needs → wants (mechanism only).** `life` crate: NeedState,
+  CultureParams, `regenerate_scale`; food/warmth/rest loop; death by
+  starvation. Deliberately PRE-SPATIAL: the DoD asserts mechanism
+  properties, not balance — balance tuning before space exists would tune
+  a model G2 throws away. *DoD: scale-generation property tests (satiation
+  monotonicity, leisure present, no empty scales, deterministic) across 50
+  seeds; a 50-colonist headless camp survives 5 years as a smoke test
+  only; harvest-shock food-price sign response. All numeric tuning
+  deferred to G2+.*
+- **G2 — Space + the monolith extraction.** `world` crate: tile map,
+  resource nodes, movement, work delivery, stockpiles, one exchange site;
+  two-rate loop with the §4.3 escrow contract. The named engine work:
+  extract settlement-scoped market/labor/barter services from the
+  `Society` monolith (the prerequisite for everything multi-settlement).
+  The REQUIRED debug viewer ships here and includes the first two
+  inspectors (price → trades, colonist → scale/why) — legibility is the
+  fun-risk mitigation and cannot wait for G9. *DoD: spatial delivery
+  reconciles through escrow with exact conservation; distance measurably
+  affects realized prices; inspectors answer "why" from live tapes.*
+- **G3 — Production & construction (an EMERGENCE milestone).** Buildings-
+  as-Projects, recipes from `content/`, tools as productivity capital.
+  Flagged honestly: the signature test demands entrepreneurship, input
+  procurement, job selection, and pricing to compose — harder than
+  anything before it, so it gates in two steps. *DoD: (G3a) a
+  grain→flour→bread chain operates end-to-end with seeded recipe knowledge
+  and a hand-placed first entrepreneur; (G3b) the same chain ARISES from
+  price spreads with no scripted assignment on ≥60% of 50 seeds. Perf
+  budget checks begin here (headless econ-ticks/min on a reference world,
+  tracked in CI from G3 on).*
+- **G4 — Demography.** Births/deaths/aging/households; culture inheritance;
+  estate settlement per §5.6. *DoD: 100-seed population-stability band;
+  patient-lineage capital accumulation measurable.*
 - **G5 — Money at scale.** Menger machinery on generated worlds; mint.
-  *DoD: the §10.3 robustness gate. GO/NO-GO checkpoint.*
+  *DoD: the §10.3 envelope-scoped robustness gate, including the
+  true-negative requirement. GO/NO-GO checkpoint.*
 - **G6 — Tech & eras.** Research projects, tier unlocks, era detection with
   hysteresis. *DoD: stone→capital-era progression driven by measured
   saving, not timers, on ≥70% of seeds in budget.*
-- **G7 — Trade.** Second settlement, traders/caravans via `IndirectFor`,
-  roads. *DoD: price convergence along a built road is measurable and
-  visualized.*
+- **G7 — Trade.** Second settlement, trader AI seeded by `IndirectFor`
+  (route choice, transport cost, capacity — new work, §5.4), caravans
+  under escrow, roads. *DoD: price convergence along a built road is
+  measurable and visualized.*
 - **G8 — Institutions & finance.** Charters, credit, regime ladder, tender
   policies, taxation (after the lab proves receivability, §13), the
-  advisor/shadow query. *DoD: the M17 wage-tender experiment reproducible
-  in-game by a player using only Commands.*
-- **G9 — Game shell.** Bevy UI (a debug viewer should exist from G2),
+  advisor query (§8). Era gates are necessary but NOT sufficient: before
+  any gate opens in generated worlds, the solvency/error ruleset must be
+  specified and tested — bank insolvency and closure, issuer default,
+  debts of dead agents (§5.6), multi-bank claim interactions, and what
+  happens to depositors in each case. Requires the V2→M3 runtime bridge
+  (§13) so banking runs on the money the world actually monetized. *DoD:
+  the M17 wage-tender experiment reproducible in-game by a player using
+  only Commands; a forced bank insolvency resolves by rule, not panic.*
+- **G9 — Game shell.** Full Bevy UI over the G2 viewer, remaining
   inspectors (§8), save/replay UX, scenario starts, tutorial era. *DoD:
   a stranger reaches the money moment unassisted.*
 
@@ -495,13 +614,23 @@ The lab stays the clean-room: mechanisms are proven there against the
 invariant suite, then ported into `econ`. Lab milestones the game needs,
 in order of urgency:
 
-1. **Tax receivability** (blocks G8 taxation; already on the lab's open
-   list — the chartalist experiment is also scientifically next).
-2. **Population scaling / robustness harness** (feeds G5's gate directly).
-3. **Endogenous acceptance/panic** (upgrades tender laws and bank runs from
+1. **Tax receivability** (blocks the first STATE-funded public work, not
+   just G8 finance — see §5.9's funding ladder; already on the lab's open
+   list, and the chartalist experiment is scientifically next anyway).
+2. **Runtime V2→M3 bridge** (blocks G8): today the engine joins the
+   emergent-money runtime (`step_v2`) to the banking/finance runtime only
+   through a static bridge seed. The game's whole arc — the world
+   monetizes a good, then banks form ON that money — requires the live
+   handoff. Rev 1 omitted this item; it is the largest single piece of
+   engine work hiding behind §2's money-row caveat.
+3. **Population scaling / robustness harness** (feeds G5's gate directly).
+4. **Endogenous acceptance/panic** (upgrades tender laws and bank runs from
    policy gates to behavior — the game wants this for realism; the lab
-   wants it for the next falsification rung).
-4. **Bank-claim wage tender** (completes the wage surface; G8 polish).
+   wants it for the next falsification rung; also feeds G8's solvency
+   ruleset).
+5. **Bank-claim wage tender** (completes the wage surface; G8 polish).
+6. **Mining inflow** (`mining_per_period` is a documented concept with no
+   implementation in `src/` — small, but it must be built, not ported).
 
 ## 14. Open decisions (user input wanted, none blocking before G2)
 
@@ -512,3 +641,43 @@ in order of urgency:
 - Raids/external pressure: include as v1 shock source or cut entirely.
 - New-repo name and whether `econ` should eventually be published as a
   standalone crate (the emergent-economy engine has standalone value).
+
+## 15. Review log
+
+**Codex spec review, 2026-06-12** (independent second-model review; codex
+read the spec and spot-checked its claims against `praxsim-core/src`;
+~555k tokens). Disposition:
+
+- **Accepted and folded into revision 2:** the §2 "as-is" labels graded
+  mechanism and integration separately (Society is a monolith; per-
+  settlement instancing is the G2 extraction); `fill_labor_pair` corrected
+  to `apply_labor_trade` (factor.rs:586); `mining_per_period` reclassified
+  from carry-over to new work (docs-only, no implementation); generational
+  `AgentId` repriced as a wide migration (G0b); G0 split into G0a/G0b with
+  a compat shim — rev 1 demanded byte-identical goldens and the migrations
+  that break them in the same milestone; the §4.3 delivery-escrow contract
+  replacing the short-delivery hand-wave; estate-settlement timing
+  (§5.6); the era-indexed public-works funding ladder and the earlier
+  blocking scope of tax receivability (§5.9, §13); `Command`
+  result/error semantics vs the lab's silent-no-op events (§7); the
+  advisor reimplemented as command-log replay from genesis (§8); the G5
+  gate scoped to a declared worldgen envelope with true-negative
+  requirements, and the incoherent "promotion flapping" metric replaced
+  (promotion is one-way) (§10.3); G3 reframed as an emergence milestone
+  with a two-step gate; G8 gated on an explicit solvency/error ruleset,
+  not era gates alone; save/replay schema versioning (§4.4); CI perf
+  budgets from G3 (§9, §11); the V2→M3 runtime bridge added to §13 as
+  the largest hidden engine dependency; `IndirectFor` demoted from
+  "trader AI" to "seed of trader AI" (§5.4); inspectors pulled forward
+  into the G2 debug viewer.
+- **Refuted:** "`step_v2()` exists but is not reached" — the emergent-money
+  scenarios (`menger-salt-money`, `menger-gold-money`) demonstrably run
+  and promote through `step_v2` (`Society::step` routes there after
+  `try_step` defers). The substance behind the misread — that banking
+  never runs on runtime-emerged money — is real and is exactly the §13
+  bridge item.
+- **Pushed back with adjustment:** G1-before-G2 ordering kept, but G1's
+  DoD narrowed to mechanism properties with all balance tuning deferred
+  (codex's "tuning a fake model" risk was the real content of the
+  objection); UI timing kept at G9 for the full shell, but the
+  legibility-critical inspectors moved into the mandatory G2 viewer.
