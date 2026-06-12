@@ -514,8 +514,8 @@ whitelist (`issuer-credit-per-tick`, `bank-credit-per-tick`, `reserve-ratio-bps`
 `fiscal-print`). Bank/issuer credit origination got a pre-commit overflow guard
 (Concern 6). New CLI: `prax metrics <m3-scenario>` (table + stable CSV, rejects non-M3),
 `prax sweep <m3-scenario> --vary KEY=VALUES`, and `--money-tape` / `--bank-tape` audit
-exports (CSV, M3-only, mutually exclusive with the other tapes). `export-serde` and
-population scaling remain deferred.
+exports (CSV, M3-only, mutually exclusive with the other tapes). `export-serde` remains
+deferred; population scaling later got its lab-side instrument in M18 (`prax emergence`).
 **DoD met:** deterministic sweep matrix (two runs byte-identical); `prax metrics` reports
 the per-tick distributional series; ~63 new M4 tests green; all 11 M3 invariants still hold
 and the M3 golden series (`0x27c2_820c_7db0_795a`) is unchanged — proving the capture is
@@ -748,10 +748,62 @@ issuer fiat-credit repayment (M16 fiat), and labor wages (M17 fiat) — each cle
 separating *who must accept what* from money creation, and distinguishing public transfer
 (M13/M14/M17) from credit contraction (M15/M16).
 
+**Phase 2M (M18) — emergence-robustness harness — IMPLEMENTED.** A measurement
+milestone in the M4 tradition, not a tuning milestone. Every Mengerian result so far
+(M5 salt, M6 gold) ran on a hand-built ten-agent cast; M18 builds the instrument that
+asks whether commodity money emerges from the *unchanged* barter/saleability/promotion
+machinery on worlds nobody tuned — and correctly fails to emerge where it shouldn't.
+
+Two new instrument modules, no change to any promotion rule, config default, scenario,
+tape, or record. `worldgen.rs` deterministically generates randomized V2 casts: per
+world it draws a candidate subset of the static pool `{gold, food, wood, salt, cloth,
+ore}` and distributes endowments and wants across the draw uniformly — no per-good bias
+constant exists (the `generator_designates_no_winner` test is the grep-able guard). All
+randomness is consumed from `Rng` (xorshift64*) at generation time, sub-seeded per world
+index; the tick loop draws nothing, so two runs with the same arguments are
+byte-identical. The `random` family seeds gains from trade by construction of preferences
+(wants sit on non-held goods, a `future_want_share_bps` fraction get a larger
+`Later`-horizon store-of-value want on a randomly drawn good); the `degenerate` family is
+the true-negative control — identical endowments and self-satisfied wants, zero gains
+from barter, never promotes. Worlds are classified, never resampled: `InEnvelope` iff
+`surplus_goods >= 2`. The generated `MengerianConfig` is the salt config with two floors
+scaled to population (pinned): `min_total_acceptances = max(12, population)` and
+`min_acceptor_agents = max(3, population * 3 / 10)`, so a 40-agent world cannot promote
+on a 6-agent quorum. `emergence.rs` runs each world 40 ticks, extracts an
+`EmergenceOutcome` from the public V2 surfaces only (`v2_records`, the barter and spot
+tapes), and computes a corpus summary; `prax emergence` exposes it (table + CSV). A
+source gate keeps `worldgen`/`emergence` out of every decision module, exactly as
+`metrics`/`sweep` are gated.
+
+**Calibration baseline (`prax emergence --worlds 200 -s 18`, default envelope —
+population 6–40, candidates 3–6, endowed goods 1–2, endowment qty 1–4, wants 1–6,
+future-want share 3000 bps):** 200/200 worlds in-envelope; **21 promotions →
+emergence rate 1050 bps (10.5%)**; **5 distinct winners** (gold 9, food 5, wood 4,
+cloth 2, salt 1; ore 0); promotion-tick median 4, p90 6; **0 degenerate promotions,
+0 conservation failures.** The degenerate control (`--family degenerate --worlds 50`)
+yields 0 promotions, 0 in-envelope worlds. These numbers are the BASELINE the game's
+G5 tuning will be measured against; M18 chases no target and asserts nothing on the
+rate. The harness also reproduces the hand-built anchors exactly (salt and gold promote
+at tick 3 with 16 conserved money units), proving the extractor against known truth.
+**DoD met:** 10 acceptance tests in `m18_emergence_robustness.rs` (determinism,
+seed-purity, no-winner-bias, degenerate true-negatives, conservation, winner diversity,
+anchor reproduction, post-promotion settlement, classification partition, pinned
+baseline); full suite green; M3 golden `0x27c2_820c_7db0_795a` and the M5/M6 pins
+unchanged. Example:
+```
+prax emergence --worlds 200 -s 18 -f table
+prax emergence --worlds 50 --family degenerate -f table
+prax emergence --worlds 200 -s 18 -f csv -o emergence-baseline.csv
+```
+
 **Possible later phases.** Tax receivability, bank-claim wage tender, endogenous
 depositor-panic / bank-closure reactions, a combined emerged-gold bank+fiat crisis
-scenario, a runtime V2→M3 bridge, and population scaling with `export-serde` remain open,
-deliberately out of scope so far.
+scenario, a runtime V2→M3 bridge, and `export-serde` remain open, deliberately out of
+scope so far. The lab-side population-scaling question now has its instrument — M18's
+`prax emergence` harness measures emergence over untuned multi-agent casts — so what
+remains is the game's spatial-scale gate (`game-spec.md` §10.3's G5), which re-runs this
+measurement under encounter topology, spoilage, and transport frictions the lab kernel
+does not model.
 
 ---
 

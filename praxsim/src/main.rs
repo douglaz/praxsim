@@ -2,6 +2,7 @@ use std::env;
 use std::fs;
 use std::process;
 
+use praxsim_core::emergence::{render_emergence, run_emergence_corpus, EmergenceFormat};
 use praxsim_core::metrics::build_m4_records;
 use praxsim_core::report::{
     render, render_bank_repayment_tape, render_bank_tape, render_barter_tape,
@@ -16,6 +17,7 @@ use praxsim_core::scenario::{
 use praxsim_core::sim::World;
 use praxsim_core::society::{run_m3_with_shadow, run_m3_with_shadow_without_metrics, Society};
 use praxsim_core::sweep::{run_sweep as run_core_sweep, SweepAxis, SweepKey};
+use praxsim_core::worldgen::{WorldEnvelope, WorldFamily};
 
 fn main() {
     if let Err(message) = run_cli(env::args().skip(1).collect()) {
@@ -48,6 +50,7 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
         "run" => run_scenario(&args[1..]),
         "metrics" => run_metrics(&args[1..]),
         "sweep" => run_sweep(&args[1..]),
+        "emergence" => run_emergence(&args[1..]),
         other => Err(format!("unknown command '{other}'")),
     }
 }
@@ -197,6 +200,69 @@ fn run_sweep(args: &[String]) -> Result<(), String> {
     }
     let records = run_core_sweep(scenario, &axes)?;
     let rendered = render_sweep(&records, format);
+
+    if let Some(path) = output_file {
+        fs::write(path, rendered).map_err(|err| err.to_string())?;
+    } else {
+        print!("{rendered}");
+    }
+
+    Ok(())
+}
+
+fn run_emergence(args: &[String]) -> Result<(), String> {
+    let mut worlds = 200u32;
+    let mut seed = 18u64;
+    let mut family = WorldFamily::Random;
+    let mut format = EmergenceFormat::Table;
+    let mut output_file = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--worlds" => {
+                let value = take_value(args, i, "--worlds", false)?;
+                worlds = value
+                    .parse::<u32>()
+                    .map_err(|_| "invalid world count".to_string())?;
+                if worlds == 0 {
+                    return Err("world count must be positive".to_string());
+                }
+                i += 2;
+            }
+            "-s" => {
+                let value = take_value(args, i, "-s", false)?;
+                seed = value
+                    .parse::<u64>()
+                    .map_err(|_| "invalid seed".to_string())?;
+                i += 2;
+            }
+            "--family" => {
+                let value = take_value(args, i, "--family", false)?;
+                family =
+                    WorldFamily::parse(value).ok_or_else(|| format!("unknown family '{value}'"))?;
+                i += 2;
+            }
+            "-f" => {
+                let value = take_value(args, i, "-f", false)?;
+                format = match value.as_str() {
+                    "table" => EmergenceFormat::Table,
+                    "csv" => EmergenceFormat::Csv,
+                    _ => return Err("invalid format".to_string()),
+                };
+                i += 2;
+            }
+            "-o" => {
+                output_file = Some(take_value(args, i, "-o", true)?.clone());
+                i += 2;
+            }
+            flag => return Err(format!("unknown flag '{flag}'")),
+        }
+    }
+
+    let envelope = WorldEnvelope::default();
+    let (outcomes, summary) = run_emergence_corpus(seed, worlds, family, &envelope);
+    let rendered = render_emergence(&outcomes, &summary, format);
 
     if let Some(path) = output_file {
         fs::write(path, rendered).map_err(|err| err.to_string())?;
@@ -592,6 +658,7 @@ fn help_text() -> String {
         "  prax run <scenario> [-p PERIODS] [-s SEED] [-f table|csv] [--tape] [--loan-tape] [--labor-tape] [--spot-tape] [--money-tape] [--bank-tape] [--redemption-tape] [--payment-tape] [--wage-payment-tape] [--debt-payment-tape] [--bank-repayment-tape] [--issuer-repayment-tape] [--barter-tape] [--saleability-tape] [-o FILE]",
         "  prax metrics <scenario> [-p PERIODS] [-s SEED] [-f table|csv] [-o FILE]",
         "  prax sweep <scenario> --vary KEY=VALUES [--vary KEY=VALUES ...] [-p PERIODS] [-s SEED] [-f table|csv] [-o FILE]",
+        "  prax emergence [--worlds N] [-s SEED] [--family random|degenerate] [-f table|csv] [-o FILE]",
         "  sweep keys: issuer-credit-per-tick, bank-credit-per-tick, reserve-ratio-bps, fiscal-print",
         "  note: built-ins do not draw random numbers; -s is accepted for seed plumbing.",
         "",
@@ -643,6 +710,9 @@ fn help_text() -> String {
         "  prax sweep emerged-gold-suspension-of-convertibility --vary bank-credit-per-tick=0,1,3 -f csv",
         "  prax sweep emerged-gold-fiat-credit-expansion --vary issuer-credit-per-tick=0,1,2,3 -f csv",
         "  prax sweep fiat-credit-expansion --vary issuer-credit-per-tick=0,1,2,3 -f csv",
+        "  prax emergence --worlds 200 -s 18 -f table",
+        "  prax emergence --worlds 50 --family degenerate -f table",
+        "  prax emergence --worlds 200 -s 18 -f csv -o emergence-baseline.csv",
         "",
     ]
     .join("\n")
@@ -2437,5 +2507,100 @@ mod tests {
             third[final_fiduciary].parse::<u64>().unwrap()
                 > second[final_fiduciary].parse::<u64>().unwrap()
         );
+    }
+
+    #[test]
+    fn emergence_csv_has_stable_header_and_summary() {
+        let output = run_to_temp(
+            &["emergence", "--worlds", "12", "-s", "18", "-f", "csv"],
+            "emergence-csv",
+        );
+        let mut lines = output.lines();
+        assert_eq!(
+            lines.next(),
+            Some("world_index,world_seed,family,class,population,candidate_goods,surplus_goods,promoted,winner,promotion_tick,winner_share_bps,runner_up_share_bps,money_units,money_conserved,barter_trades,post_promotion_spot_trades")
+        );
+        assert!(output.contains(
+            "\nworlds,in_envelope,out_of_envelope,degenerate,promoted_in_envelope,emergence_rate_bps,distinct_winners,promotion_tick_median,promotion_tick_p90,degenerate_promotions,conservation_failures\n"
+        ));
+        assert!(output.contains("\nwinner,promotions\n"));
+        // First data row carries the random family and the index 0.
+        let first_data = output.lines().nth(1).expect("data row");
+        assert!(first_data.starts_with("0,"));
+        assert!(first_data.contains(",random,"));
+    }
+
+    #[test]
+    fn emergence_defaults_to_random_table() {
+        let output = run_to_temp(&["emergence", "--worlds", "8"], "emergence-table");
+        let header = output.lines().next().expect("table header");
+        assert!(header.contains("family"));
+        assert!(!header.contains(','));
+        assert!(output.contains("summary:"));
+        assert!(output.contains("  emergence_rate_bps:"));
+        assert!(output
+            .lines()
+            .any(|line| line.contains("random") && line.contains("in-envelope")));
+    }
+
+    #[test]
+    fn emergence_degenerate_family_is_accepted() {
+        let output = run_to_temp(
+            &["emergence", "--worlds", "6", "--family", "degenerate"],
+            "emergence-degenerate",
+        );
+        assert!(output.lines().any(|line| line.contains("degenerate")));
+        assert!(output.contains("  degenerate_promotions: 0 (must be 0)"));
+    }
+
+    #[test]
+    fn emergence_rejects_tape_flags() {
+        for flag in [
+            "--tape",
+            "--barter-tape",
+            "--saleability-tape",
+            "--spot-tape",
+            "--money-tape",
+        ] {
+            assert_eq!(
+                run_cli(args(&["emergence", flag])),
+                Err(format!("unknown flag '{flag}'"))
+            );
+        }
+    }
+
+    #[test]
+    fn emergence_rejects_scenario_argument() {
+        assert_eq!(
+            run_cli(args(&["emergence", "menger-salt-money"])),
+            Err("unknown flag 'menger-salt-money'".to_string())
+        );
+    }
+
+    #[test]
+    fn emergence_rejects_invalid_flag_values() {
+        assert_eq!(
+            run_cli(args(&["emergence", "--family", "tuned"])),
+            Err("unknown family 'tuned'".to_string())
+        );
+        assert_eq!(
+            run_cli(args(&["emergence", "-f", "json"])),
+            Err("invalid format".to_string())
+        );
+        assert_eq!(
+            run_cli(args(&["emergence", "--worlds", "0"])),
+            Err("world count must be positive".to_string())
+        );
+        assert_eq!(
+            run_cli(args(&["emergence", "--worlds", "-5"])),
+            Err("missing value for --worlds".to_string())
+        );
+    }
+
+    #[test]
+    fn help_lists_emergence_command() {
+        assert!(help_text().contains(
+            "prax emergence [--worlds N] [-s SEED] [--family random|degenerate] [-f table|csv] [-o FILE]"
+        ));
     }
 }

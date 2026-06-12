@@ -75,6 +75,12 @@ directory's `plan.md`; this repository is the executable kernel.
 - M17 adds explicit labor-wage tender: fiat-credit employers either cannot pay
   workers with fiat at the wage surface, severing the credit-to-structure boom,
   or can pay fiat wages exactly as in the base run.
+- M18 adds the emergence-robustness harness: a deterministic randomized world
+  generator plus a batch runner that measures whether commodity money emerges
+  from the unchanged barter/promotion machinery on untuned multi-agent casts,
+  and correctly fails to emerge on degenerate worlds. Measurement only — it
+  changes no promotion rule and asserts no target on the rate (see
+  [Emergence robustness](#emergence-robustness)).
 
 ## V2 scenario
 
@@ -107,6 +113,80 @@ cargo run -p praxsim -- run menger-gold-money --barter-tape
 cargo run -p praxsim -- run menger-gold-money --saleability-tape
 cargo run -p praxsim -- run menger-gold-money --spot-tape
 ```
+
+## Emergence robustness
+
+The M5/M6 results above run on a hand-built ten-agent cast authored so the proof
+is clean. The `prax emergence` harness asks the harder question: does commodity
+money emerge from the **unchanged** barter / saleability / promotion machinery on
+worlds nobody tuned, and does it correctly **fail** to emerge where it shouldn't?
+It is a measurement instrument in the M4 tradition — it changes no promotion rule,
+no `MengerianConfig` default, and no existing scenario, and it asserts no target on
+the emergence rate. The rate is reported as the baseline.
+
+**What it measures.** A deterministic randomized generator builds many V2 casts and
+runs each 40 ticks through the existing machinery, then extracts a per-world outcome
+(promoted? which good? at which tick? money units conserved?) from the public V2
+surfaces only. All randomness is consumed at world-generation time from the
+`Rng` (xorshift64\*), sub-seeded per world index; the tick loop draws nothing, so two
+runs with the same arguments are byte-identical. The generator privileges no good: it
+draws a candidate subset of the static pool `{gold, food, wood, salt, cloth, ore}` and
+distributes endowments and wants across the draw uniformly — there is no per-good bias
+constant anywhere in it.
+
+**The envelope** (default parameter ranges, drawn uniformly per world):
+
+| Parameter | Range |
+| --- | --- |
+| population | 6–40 |
+| candidate goods | 3–6 |
+| endowed goods per agent | 1–2 |
+| endowment quantity | 1–4 |
+| wants per agent | 1–6 |
+| future-want share | 3000 bps |
+
+The generated `MengerianConfig` is the salt config with two floors scaled to
+population so a 40-agent world cannot promote on a 6-agent quorum:
+`min_total_acceptances = max(12, population)` and
+`min_acceptor_agents = max(3, population * 3 / 10)`.
+
+**The two families.** `random` seeds gains from trade by construction of preferences
+(wants sit on non-held goods; a `future_want_share` fraction of agents carry a larger
+`Later`-horizon store-of-value want on a randomly drawn good). `degenerate` is the
+true-negative control: identical endowments and self-satisfied wants, zero gains from
+barter — a mechanically valid world in which no good should ever promote. Worlds are
+classified, never resampled (`InEnvelope` iff `surplus_goods >= 2`); the rate is
+computed over the in-envelope subset.
+
+**Calibration baseline** (`cargo run -p praxsim -- emergence --worlds 200 -s 18`):
+
+| Metric | Value |
+| --- | --- |
+| worlds / in-envelope / out-of-envelope | 200 / 200 / 0 |
+| promotions (in-envelope) | 21 |
+| emergence rate | 1050 bps (10.5%) |
+| distinct winners | 5 (gold 9, food 5, wood 4, cloth 2, salt 1; ore 0) |
+| promotion tick — median / p90 | 4 / 6 |
+| degenerate promotions | 0 (must be 0) |
+| conservation failures | 0 (must be 0) |
+
+The degenerate control (`emergence --worlds 50 --family degenerate`) yields 0
+in-envelope worlds and 0 promotions. The harness also reproduces the hand-built
+anchors exactly — salt and gold each promote at tick 3 with 16 conserved money units —
+proving the extractor against known truth.
+
+```bash
+cargo run -p praxsim -- emergence --worlds 200 -s 18 -f table
+cargo run -p praxsim -- emergence --worlds 50 --family degenerate -f table
+cargo run -p praxsim -- emergence --worlds 200 -s 18 -f csv -o emergence-baseline.csv
+```
+
+**Caveat.** This is a mechanism-level measurement on a single shared barter book with
+no spatial structure, encounter topology, spoilage, or transport frictions. The
+baseline rate is therefore a property of the kernel's preference/saleability mechanics,
+not a prediction about a spatial economy. Its game-side analogue is `game-spec.md`
+§10.3's G5 gate, which re-runs this same emergence measurement under those frictions and
+applies a post-tuning acceptance target (M18 itself applies none).
 
 ## M3 scenarios
 
@@ -530,7 +610,13 @@ cargo run -p praxsim -- sweep emerged-gold-fractional-reserve --vary bank-credit
 cargo run -p praxsim -- sweep emerged-gold-suspension-of-convertibility --vary bank-credit-per-tick=0,1,3 -f csv
 cargo run -p praxsim -- sweep emerged-gold-fiat-credit-expansion --vary issuer-credit-per-tick=0,1,2,3 -f csv
 cargo run -p praxsim -- sweep fiat-credit-expansion --vary issuer-credit-per-tick=0,1,2,3 -f csv
+cargo run -p praxsim -- emergence --worlds 200 -s 18 -f table
+cargo run -p praxsim -- emergence --worlds 50 --family degenerate -f table
+cargo run -p praxsim -- emergence --worlds 200 -s 18 -f csv -o emergence-baseline.csv
 ```
 
 Sweep keys are `issuer-credit-per-tick`, `bank-credit-per-tick`,
-`reserve-ratio-bps`, and `fiscal-print`.
+`reserve-ratio-bps`, and `fiscal-print`. The `emergence` command takes no
+scenario argument — it owns its world generation — and rejects the `run` tape
+flags; its envelope, families, and calibration baseline are documented under
+[Emergence robustness](#emergence-robustness).

@@ -11,6 +11,7 @@ pub mod barter;
 pub mod bundle;
 pub mod cantillon;
 pub mod capital;
+pub mod emergence;
 pub mod expect;
 pub mod factor;
 pub mod good;
@@ -31,6 +32,7 @@ pub mod sim;
 pub mod society;
 pub mod sweep;
 pub mod timemarket;
+pub mod worldgen;
 
 #[cfg(test)]
 mod tests {
@@ -130,6 +132,24 @@ mod tests {
                 function_source(society_source, signature),
                 &promotion_patterns,
                 "M6 reporting or metrics feedback",
+            );
+        }
+    }
+
+    #[test]
+    fn m18_source_gate_keeps_worldgen_and_emergence_out_of_decisions() {
+        let harness_import_patterns = [
+            concat!("crate", "::", "worldgen").to_string(),
+            concat!("worldgen", "::").to_string(),
+            concat!("crate", "::", "emergence").to_string(),
+            concat!("emergence", "::").to_string(),
+        ];
+        for (module, source) in m4_decision_sources() {
+            assert_no_patterns(
+                module,
+                source,
+                &harness_import_patterns,
+                "M18 worldgen or emergence import",
             );
         }
     }
