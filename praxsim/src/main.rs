@@ -688,6 +688,7 @@ fn help_text() -> String {
         "  prax emergence --vary KEY=VALUES [--vary KEY=VALUES ...] [--worlds N] [-s SEED] [-f table|csv] [-o FILE]",
         "  sweep keys: issuer-credit-per-tick, bank-credit-per-tick, reserve-ratio-bps, fiscal-print",
         "  emergence --vary keys: promotion-threshold-bps, lead-margin-bps, min-counterpart-goods, stability-ticks, indirect-min-share-bps, min-total-acceptances-floor, min-acceptor-share-bps, future-want-share-bps, demand-breadth-skew-bps, periods",
+        "  emergence default: demand-breadth-skew-bps=7500 (M20 envelope); --vary demand-breadth-skew-bps=0 reproduces the M18 symmetric baseline",
         "  note: built-ins do not draw random numbers; -s is accepted for seed plumbing.",
         "",
         "examples:",

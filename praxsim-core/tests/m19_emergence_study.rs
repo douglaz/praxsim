@@ -1,10 +1,12 @@
 //! M19 emergence-conditions study acceptance tests.
 //!
-//! These pin the M19 instrument: the M18 baseline reproduces EXACTLY under the
-//! tuned code path (default = no change), the new `demand_breadth_skew_bps` axis
-//! consumes zero RNG draws at skew 0, the `--vary` sweep is deterministic and
-//! parser-disciplined, and the two quality aggregates are well-formed (empty
-//! statistics stay empty). They assert NO emergence-rate target — M19 measures.
+//! These pin the M19 instrument: the M18 baseline reproduces EXACTLY at an
+//! explicit skew 0 (since M20 the DEFAULT skew is
+//! `DEFAULT_DEMAND_BREADTH_SKEW_BPS` per the accepted study recommendation,
+//! and the M20 default corpus has its own golden), the `demand_breadth_skew_bps`
+//! axis consumes zero RNG draws at skew 0, the `--vary` sweep is deterministic
+//! and parser-disciplined, and the two quality aggregates are well-formed
+//! (empty statistics stay empty). They assert NO emergence-rate target.
 
 use praxsim_core::agent::{Want, WantKind};
 use praxsim_core::emergence::{
@@ -22,10 +24,22 @@ use praxsim_core::worldgen::{
 const BASELINE_SEED: u64 = 18;
 const BASELINE_WORLDS: u32 = 200;
 
-/// Pinned FNV-1a/64 hash over the default 200-world per-world CSV rows. This is
+/// Pinned FNV-1a/64 hash over the skew-0 200-world per-world CSV rows. This is
 /// the RNG-stream tripwire: if it moves, the generator changed and every M18
-/// baseline world changed with it.
+/// baseline world changed with it. Reached via an explicit skew-0 override
+/// since M20 moved the default.
 const M18_BASELINE_PERWORLD_FNV1A: u64 = 0x8d55_0e81_49cc_0c2e;
+
+/// Pinned FNV-1a/64 hash over the M20 DEFAULT 200-world per-world CSV rows
+/// (skew = `DEFAULT_DEMAND_BREADTH_SKEW_BPS`). Pinned at M20 adoption.
+const M20_BASELINE_PERWORLD_FNV1A: u64 = 0xf62a_0aa2_10d1_cf0e;
+
+fn skew_zero() -> EmergenceTuning {
+    EmergenceTuning {
+        demand_breadth_skew_bps: Some(0),
+        ..EmergenceTuning::default()
+    }
+}
 
 fn envelope() -> WorldEnvelope {
     WorldEnvelope::default()
@@ -118,12 +132,13 @@ fn candidates_of(world: &GeneratedWorld) -> Vec<GoodId> {
 //    semantic calibration. This is the test that makes "no default changed"
 //    mechanical.
 #[test]
-fn default_run_reproduces_m18_baseline() {
-    let (outcomes, summary) = run_emergence_corpus(
+fn skew_zero_reproduces_m18_baseline() {
+    let (outcomes, summary) = run_emergence_corpus_tuned(
         BASELINE_SEED,
         BASELINE_WORLDS,
         WorldFamily::Random,
         &envelope(),
+        &skew_zero(),
     );
 
     let csv = render_emergence(&outcomes, &summary, EmergenceFormat::Csv);
@@ -132,7 +147,7 @@ fn default_run_reproduces_m18_baseline() {
     assert_eq!(
         fnv1a64(rows.as_bytes()),
         M18_BASELINE_PERWORLD_FNV1A,
-        "the M18 baseline worlds changed: the default 200-world per-world rows no \
+        "the M18 baseline worlds changed: the skew-0 200-world per-world rows no \
          longer hash to the pinned golden, so an RNG draw shifted the generator"
     );
 
@@ -148,6 +163,42 @@ fn default_run_reproduces_m18_baseline() {
     );
     assert_eq!(summary.promotion_tick_median, Some(4));
     assert_eq!(summary.promotion_tick_p90, Some(6));
+    assert_eq!(summary.degenerate_promotions, 0);
+    assert_eq!(summary.conservation_failures, 0);
+}
+
+// 1b (M20). The DEFAULT corpus runs at the adopted envelope
+// (skew = DEFAULT_DEMAND_BREADTH_SKEW_BPS) and is pinned by its own golden
+// plus the semantic calibration recorded at adoption.
+#[test]
+fn default_run_matches_m20_baseline() {
+    let (outcomes, summary) = run_emergence_corpus(
+        BASELINE_SEED,
+        BASELINE_WORLDS,
+        WorldFamily::Random,
+        &envelope(),
+    );
+
+    let csv = render_emergence(&outcomes, &summary, EmergenceFormat::Csv);
+    let rows = per_world_rows(&csv);
+    assert_eq!(rows.lines().count(), BASELINE_WORLDS as usize);
+    assert_eq!(
+        fnv1a64(rows.as_bytes()),
+        M20_BASELINE_PERWORLD_FNV1A,
+        "the M20 default worlds changed: the default 200-world per-world rows no \
+         longer hash to the pinned golden"
+    );
+
+    // Semantic M20 calibration (recorded at envelope adoption).
+    assert_eq!(summary.worlds, 200);
+    assert_eq!(summary.in_envelope, 200);
+    assert_eq!(summary.promoted_in_envelope, 45);
+    assert_eq!(summary.emergence_rate_bps, 2_250);
+    assert_eq!(summary.distinct_winners, 5);
+    assert_eq!(summary.promotion_tick_median, Some(3));
+    assert_eq!(summary.promotion_tick_p90, Some(4));
+    assert_eq!(summary.money_use_share_bps, Some(10_000));
+    assert_eq!(summary.winner_share_median_bps, Some(5_000));
     assert_eq!(summary.degenerate_promotions, 0);
     assert_eq!(summary.conservation_failures, 0);
 }
@@ -407,9 +458,11 @@ fn paired_worlds_differ_only_by_swept_params() {
     }
 }
 
-// 6. The skew axis at 0 consumes ZERO extra draws: a skew-0 world is byte-
-//    identical to the pre-M19 (default) construction. (Test 1's golden is the
-//    corpus-level form of this.)
+// 6. The skew axis at an explicit 0 consumes ZERO extra draws (test 1's M18
+//    golden is the corpus-level proof), and the forked-stream design keeps
+//    skew levels PAIRED: the M20 default (skewed) world and the skew-0 world
+//    share the same seed, population, candidate subset, and endowments —
+//    only the want boost and the recorded target differ.
 #[test]
 fn skew_zero_draws_nothing() {
     let env = envelope();
@@ -418,16 +471,35 @@ fn skew_zero_draws_nothing() {
         ..Default::default()
     };
     for &index in &[0u32, 1, 5, 13, 29, 50, 99] {
-        let baseline = generate_world(BASELINE_SEED, index, WorldFamily::Random, &env);
+        let default_world = generate_world(BASELINE_SEED, index, WorldFamily::Random, &env);
         let tuned =
             generate_world_tuned(BASELINE_SEED, index, WorldFamily::Random, &env, &skew_zero);
-        assert_eq!(baseline.world_seed, tuned.world_seed);
-        assert_eq!(baseline.profile, tuned.profile);
+        assert_eq!(default_world.world_seed, tuned.world_seed);
         assert_eq!(
-            endowments_and_wants(&baseline),
-            endowments_and_wants(&tuned)
+            default_world.profile.population, tuned.profile.population,
+            "main-stream pairing broke: population differs across skew levels"
+        );
+        assert_eq!(
+            default_world.profile.candidate_goods,
+            tuned.profile.candidate_goods
+        );
+        let default_endowments: Vec<Stock> = endowments_and_wants(&default_world)
+            .into_iter()
+            .map(|(stock, _)| stock)
+            .collect();
+        let tuned_endowments: Vec<Stock> = endowments_and_wants(&tuned)
+            .into_iter()
+            .map(|(stock, _)| stock)
+            .collect();
+        assert_eq!(
+            default_endowments, tuned_endowments,
+            "main-stream pairing broke: endowments differ across skew levels"
         );
         assert_eq!(tuned.profile.skew_target, None);
+        assert!(
+            default_world.profile.skew_target.is_some(),
+            "the M20 default must skew (DEFAULT_DEMAND_BREADTH_SKEW_BPS > 0)"
+        );
     }
 }
 

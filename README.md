@@ -164,17 +164,31 @@ barter — a mechanically valid world in which no good should ever promote. Worl
 classified, never resampled (`InEnvelope` iff `surplus_goods >= 2`); the rate is
 computed over the in-envelope subset.
 
-**Calibration baseline** (`cargo run -p praxsim -- emergence --worlds 200 -s 18`):
+**Default baseline (M20 envelope: demand-breadth skew 7500 bps, all floors
+unchanged)** — adopted from the M19 study's recommendation
+(`docs/emergence-study.md`): asymmetry is the Goodhart-safe lever, raising
+the rate while *improving* quality. (`cargo run -p praxsim -- emergence
+--worlds 200 -s 18`):
 
 | Metric | Value |
 | --- | --- |
 | worlds / in-envelope / out-of-envelope | 200 / 200 / 0 |
-| promotions (in-envelope) | 21 |
-| emergence rate | 1050 bps (10.5%) |
-| distinct winners | 5 (gold 9, food 5, wood 4, cloth 2, salt 1; ore 0) |
-| promotion tick — median / p90 | 4 / 6 |
+| promotions (in-envelope) | 45 |
+| emergence rate | 2250 bps (22.5%) |
+| distinct winners | 5 (gold 27, food 10, wood 5, cloth 2, salt 1; ore 0) |
+| promotion tick — median / p90 | 3 / 4 |
+| money-use share / winner-share median | 10000 bps / 5000 bps |
 | degenerate promotions | 0 (must be 0) |
 | conservation failures | 0 (must be 0) |
+
+**The M18 symmetric baseline remains reachable** with an explicit
+`--vary demand-breadth-skew-bps=0` (the skew target is drawn from a forked
+per-world stream, so skew 0 reproduces the M18 worlds byte-identically):
+1050 bps (21/200), winners gold 9 / food 5 / wood 4 / cloth 2 / salt 1,
+tick median 4 / p90 6 — golden-pinned in `m19_emergence_study.rs`.
+Reproduction note: the M19 study's H1/H2/H4 tables were measured against
+the skew-0 baseline; reproducing them after M20 requires adding
+`--vary demand-breadth-skew-bps=0` to those commands.
 
 The degenerate control (`emergence --worlds 50 --family degenerate`) yields 0
 in-envelope worlds and 0 promotions. The harness also reproduces the hand-built

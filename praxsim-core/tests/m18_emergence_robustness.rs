@@ -8,12 +8,15 @@
 
 use praxsim_core::agent::WantKind;
 use praxsim_core::emergence::{
-    promotion_facts, render_emergence, run_emergence_corpus, run_generated_world, EmergenceFormat,
+    promotion_facts, render_emergence, run_emergence_corpus, run_emergence_corpus_tuned,
+    run_generated_world, EmergenceFormat,
 };
 use praxsim_core::good::{GoodId, GOLD, SALT};
 use praxsim_core::scenario::{builtin_market_scenario, ScenarioName};
 use praxsim_core::society::Society;
-use praxsim_core::worldgen::{generate_world, WorldClass, WorldEnvelope, WorldFamily, GOOD_POOL};
+use praxsim_core::worldgen::{
+    generate_world, EmergenceTuning, WorldClass, WorldEnvelope, WorldFamily, GOOD_POOL,
+};
 
 const BASELINE_SEED: u64 = 18;
 const BASELINE_WORLDS: u32 = 200;
@@ -291,16 +294,24 @@ fn classification_partitions_the_corpus() {
     assert_eq!(u64::from(summary.emergence_rate_bps), expected_rate);
 }
 
-// 10. Baseline calibration is pinned (the M18 regression tripwire), and the
-//     population-scaled config floors hold. The existing M3 golden and M5/M6
-//     pinned anchors are guarded by their own suites; this pins the harness.
+// 10. The M18 baseline calibration is pinned (the regression tripwire), and
+//     the population-scaled config floors hold. Since M20 the harness DEFAULT
+//     is the adopted skew envelope, so the M18 symmetric baseline is reached
+//     via an explicit skew-0 override (the forked-stream design guarantees
+//     identical worlds). The M3 golden and M5/M6 anchors are guarded by their
+//     own suites; this pins the harness.
 #[test]
-fn baseline_calibration_is_pinned() {
-    let (_outcomes, summary) = run_emergence_corpus(
+fn baseline_calibration_is_pinned_at_skew_zero() {
+    let skew_zero = EmergenceTuning {
+        demand_breadth_skew_bps: Some(0),
+        ..EmergenceTuning::default()
+    };
+    let (_outcomes, summary) = run_emergence_corpus_tuned(
         BASELINE_SEED,
         BASELINE_WORLDS,
         WorldFamily::Random,
         &envelope(),
+        &skew_zero,
     );
 
     assert_eq!(summary.worlds, 200);

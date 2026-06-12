@@ -846,6 +846,23 @@ prax emergence --vary promotion-threshold-bps=1500,2500,3500,4500 --vary lead-ma
 prax emergence --worlds 500 -s 18 --vary demand-breadth-skew-bps=0,5000,7500 -f csv
 ```
 
+**Phase 2O (M20) — adopt the recommended emergence envelope — IMPLEMENTED.** The
+deliberately tiny re-defaulting milestone M19 deferred, taken after the project owner
+accepted the study's recommendation (2026-06-12). One constant moves:
+`DEFAULT_DEMAND_BREADTH_SKEW_BPS = 7500` becomes the `demand_breadth_skew_bps` fallback
+(`worldgen.rs`) — every promotion floor, formula, envelope range, and the 40-tick budget
+stay untouched, and no M0–M17 surface changes (all four series goldens hold). The new
+default calibration (200 worlds, seed 18): **45 promotions → 2250 bps (22.5%)**, 5
+distinct winners (gold 27, food 10, wood 5, cloth 2, salt 1), tick median 3 / p90 4,
+money-use 10000 bps, winner-share median 5000 bps, 0 degenerate promotions, 0
+conservation failures — pinned by a new per-world golden
+(`default_run_matches_m20_baseline`). The M18 symmetric baseline remains first-class:
+`--vary demand-breadth-skew-bps=0` reproduces it byte-identically (forked-stream
+pairing), and its golden + semantic calibration moved intact to
+`skew_zero_reproduces_m18_baseline` / `baseline_calibration_is_pinned_at_skew_zero`.
+Reproduction note: the M19 study's H1/H2/H4 tables were measured against the skew-0
+baseline; after M20 those commands need an explicit `--vary demand-breadth-skew-bps=0`.
+
 **Possible later phases.** Tax receivability, bank-claim wage tender, endogenous
 depositor-panic / bank-closure reactions, a combined emerged-gold bank+fiat crisis
 scenario, a runtime V2→M3 bridge, and `export-serde` remain open, deliberately out of

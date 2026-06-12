@@ -31,6 +31,18 @@ pub const GENERATED_WORLD_NAME: &str = "emergence-world";
 /// tick counts as non-emergent).
 pub const WORLD_PERIODS: u64 = 40;
 
+/// Default demand-breadth skew (M20). The M19 study
+/// (`docs/emergence-study.md`, "Recommended G5 worldgen envelope") found
+/// asymmetry to be the Goodhart-safe lever: at 7500 bps the emergence rate
+/// roughly doubles while quality IMPROVES (money-use 10000 bps,
+/// winner-share median 5000) and false positives stay at zero. Symmetric
+/// worlds are Mengerian deserts; a world with a saleability differential is
+/// the representative case. The M18 symmetric baseline remains reachable
+/// with an explicit `--vary demand-breadth-skew-bps=0` (the skew target is
+/// drawn from a forked per-world stream, so skew 0 reproduces the M18
+/// worlds byte-identically).
+pub const DEFAULT_DEMAND_BREADTH_SKEW_BPS: u16 = 7_500;
+
 /// Internal generator constants for the store-of-value (future-horizon) demand.
 /// These are NOT envelope knobs; they shape the patience ingredient the salt
 /// cast hand-authored, here randomized so no good is privileged.
@@ -85,9 +97,11 @@ pub struct EmergenceTuning {
     pub min_acceptor_share_bps: Option<u16>,
     // Envelope overrides.
     pub future_want_share_bps: Option<u16>,
-    /// NEW axis (H3): per-world demand-breadth skew toward one randomly drawn
-    /// good. Pinned `0`. At `0` the generator consumes ZERO additional RNG
-    /// draws, so every M18 world is byte-identical (golden-guarded).
+    /// H3 axis: per-world demand-breadth skew toward one randomly drawn
+    /// good. Defaults to [`DEFAULT_DEMAND_BREADTH_SKEW_BPS`] (M20, per the
+    /// M19 study). At an explicit `0` the generator consumes ZERO
+    /// additional RNG draws, so every M18 world is byte-identical
+    /// (golden-guarded via the skew-zero path).
     pub demand_breadth_skew_bps: Option<u16>,
     // Run budget.
     pub periods: Option<u64>,
@@ -138,9 +152,11 @@ pub struct WorldProfile {
     pub surplus_goods: u8,
     pub class: WorldClass,
     /// The randomly drawn demand-breadth skew target (H3), or `None` when
-    /// `demand_breadth_skew_bps == 0` (the default). It is per-world random,
-    /// drawn from this world's own candidate subset; no good is designated
-    /// globally. At skew 0 it is always `None` and no draw is consumed.
+    /// the effective skew is `0` (the explicit M18-baseline override; the
+    /// M20 default is [`DEFAULT_DEMAND_BREADTH_SKEW_BPS`]). It is per-world
+    /// random, drawn from this world's own candidate subset; no good is
+    /// designated globally. At skew 0 it is always `None` and no draw is
+    /// consumed.
     pub skew_target: Option<GoodId>,
 }
 
@@ -220,7 +236,9 @@ pub(crate) fn generate_world_from_seed_tuned(
         .future_want_share_bps
         .unwrap_or(envelope.future_want_share_bps);
     let future_want_share_is_swept = tuning.future_want_share_bps.is_some();
-    let skew_bps = tuning.demand_breadth_skew_bps.unwrap_or(0);
+    let skew_bps = tuning
+        .demand_breadth_skew_bps
+        .unwrap_or(DEFAULT_DEMAND_BREADTH_SKEW_BPS);
 
     let agent_stock_slots = max_good_id(&GOOD_POOL);
     let (agents, skew_target) = match family {

@@ -343,3 +343,27 @@ the default no-vary per-world output is frozen byte-for-byte against the M18 gol
 combo's skew level is its key column). The "winner == skew target" figures above
 are computed from the struct for this writeup; CI pins that skew targets are
 per-world random and drawn from each world's candidate subset.
+
+---
+
+## Addendum — recommendation accepted (M20, 2026-06-12)
+
+The project owner accepted the recommended envelope and M20 (impl-22)
+re-defaulted `demand_breadth_skew_bps` to **7500**
+(`worldgen::DEFAULT_DEMAND_BREADTH_SKEW_BPS`), keeping every floor, formula,
+and the 40-tick budget unchanged. New default calibration (200 worlds,
+seed 18): **45 promotions → 2250 bps**, 5 distinct winners (gold 27,
+food 10, wood 5, cloth 2, salt 1), tick median 3 / p90 4, money-use
+10000 bps, winner-share median 5000 bps, 0/0 on the must-be-zero guards.
+
+Two consequences for reproducing this document's tables after M20:
+
+1. The H1/H2/H4 tables (and every "baseline 1050 bps" reference) were
+   measured against the SKEW-0 baseline. Add
+   `--vary demand-breadth-skew-bps=0` to those commands to reproduce them;
+   the forked-stream design makes the skew-0 worlds byte-identical to the
+   originals (golden: `skew_zero_reproduces_m18_baseline`).
+2. The "Note on the `skew_target` column" above predates M20: the
+   FROZEN-against-the-M18-golden output is now the explicit skew-0 run;
+   the default no-vary output is pinned by its own M20 golden
+   (`default_run_matches_m20_baseline`).
