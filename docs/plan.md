@@ -796,7 +796,7 @@ prax emergence --worlds 50 --family degenerate -f table
 prax emergence --worlds 200 -s 18 -f csv -o emergence-baseline.csv
 ```
 
-**Phase 2N (M19) — emergence-conditions study — IMPLEMENTED.** A STUDY milestone, not
+**Phase 2N (M19) — emergence-conditions study — IMPLEMENTED (`576f0fa`).** A STUDY milestone, not
 a tuning one: it extends the M18 instrument with a `--vary` Cartesian sweep mode and one
 new worldgen axis (`demand-breadth-skew-bps`), runs a structured dose-response experiment
 over four falsification-shaped hypotheses, and writes up the findings with a recommended
